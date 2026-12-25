@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from skylin import __version__
-from skylin.protocol import send_request
+from skylin.protocol import compute_tool_timeout, send_request
 from skylin.tools import TOOL_SCHEMAS
 
 SKILL_URI = "skill://skylin/SKILL.md"
@@ -71,7 +71,11 @@ def handle_message(
 
     if dispatcher is None:
         def dispatcher(name: str, args: dict[str, Any]) -> Any:
-            return send_request("tool", {"name": name, "args": args})
+            return send_request(
+                "tool",
+                {"name": name, "args": args},
+                timeout=compute_tool_timeout(name, args),
+            )
 
     if method == "initialize":
         proto = params.get("protocolVersion") or "2024-11-05"

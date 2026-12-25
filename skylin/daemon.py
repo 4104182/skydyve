@@ -63,14 +63,19 @@ class SkyLinDaemon:
         if self._loop is not None:
             GLib.idle_add(self._loop.quit)
 
+    def _start_background_reconnect(self) -> bool:
+        """Schedule silent portal reconnect after GLib.MainLoop is active."""
+        threading.Thread(
+            target=lambda: self.backend.connect(interactive=False),
+            daemon=True,
+        ).start()
+        return False  # run once in GLib.idle_add
+
     def serve_forever(self) -> None:
         ensure_dirs()
         settings = load_settings()
         if settings.get("autoEnableA11y", True):
             enable_dbus_a11y_status(enable=True)
-
-        # Silent reconnect only (never pop up a prompt on background start)
-        self.backend.connect(interactive=False)
 
         if SOCKET_PATH.exists():
             try:
@@ -119,8 +124,10 @@ class SkyLinDaemon:
 
         try:
             if self._loop is not None:
+                GLib.idle_add(self._start_background_reconnect)
                 self._loop.run()
             else:
+                self._start_background_reconnect()
                 self._stop_event.wait()
         finally:
             self.backend.disconnect()

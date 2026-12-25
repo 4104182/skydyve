@@ -60,6 +60,7 @@ class WaylandPortalBackend(DesktopBackend):
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._io_lock = threading.Lock()
         self._bus: Any = None
         self._session_handle: str | None = None
         self._stream_id: int | None = None
@@ -291,14 +292,23 @@ class WaylandPortalBackend(DesktopBackend):
     def _start_pipeline_locked(self) -> None:
         if self._pipewire_fd is None or self._stream_id is None:
             raise BackendError("Missing PipeWire FD or stream ID.")
+        # Duplicate FD so GStreamer pipewiresrc owns its own descriptor and never double-closes ours.
+        gst_fd = os.dup(self._pipewire_fd)
         pipeline_desc = (
-            f"pipewiresrc fd={self._pipewire_fd} path={self._stream_id} do-timestamp=true "
+            f"pipewiresrc fd={gst_fd} path={self._stream_id} do-timestamp=true "
             f"! videoconvert ! video/x-raw,format=RGB "
             f"! appsink name=sink max-buffers=1 drop=true emit-signals=false enable-last-sample=true"
         )
-        self._pipeline = Gst.parse_launch(pipeline_desc)
-        self._appsink = self._pipeline.get_by_name("sink")
-        self._pipeline.set_state(Gst.State.PLAYING)
+        try:
+            self._pipeline = Gst.parse_launch(pipeline_desc)
+            self._appsink = self._pipeline.get_by_name("sink")
+            self._pipeline.set_state(Gst.State.PLAYING)
+        except Exception:
+            try:
+                os.close(gst_fd)
+            except OSError:
+                pass
+            raise
 
     def _teardown_locked(self) -> None:
         if self._pipeline is not None:
@@ -373,6 +383,10 @@ class WaylandPortalBackend(DesktopBackend):
         return self._bus, self._session_handle, self._stream_id
 
     def pointer_move(self, x: float, y: float) -> None:
+        with self._io_lock:
+            self._pointer_move_unlocked(x, y)
+
+    def _pointer_move_unlocked(self, x: float, y: float) -> None:
         bus, session, stream_id = self._require_connected()
         bus.call_sync(
             PORTAL_BUS,
@@ -387,6 +401,10 @@ class WaylandPortalBackend(DesktopBackend):
         )
 
     def pointer_button(self, button: str, pressed: bool) -> None:
+        with self._io_lock:
+            self._pointer_button_unlocked(button, pressed)
+
+    def _pointer_button_unlocked(self, button: str, pressed: bool) -> None:
         bus, session, _ = self._require_connected()
         code = _EVDEV_BUTTONS.get(button.lower(), 272)
         state = 1 if pressed else 0
@@ -402,6 +420,20 @@ class WaylandPortalBackend(DesktopBackend):
             None,
         )
 
+    def pointer_click(
+        self,
+        x: float | None = None,
+        y: float | None = None,
+        button: str = "left",
+        count: int = 1,
+    ) -> None:
+        with self._io_lock:
+            if x is not None and y is not None:
+                self._pointer_move_unlocked(x, y)
+            for _ in range(max(1, count)):
+                self._pointer_button_unlocked(button, True)
+                self._pointer_button_unlocked(button, False)
+
     def pointer_scroll(
         self,
         dx: float = 0.0,
@@ -409,48 +441,49 @@ class WaylandPortalBackend(DesktopBackend):
         x: float | None = None,
         y: float | None = None,
     ) -> None:
-        bus, session, _ = self._require_connected()
-        if x is not None and y is not None:
-            self.pointer_move(x, y)
-        try:
-            if dy:
-                steps = int(round(dy / 120.0)) if abs(dy) >= 120 else (1 if dy > 0 else -1)
+        with self._io_lock:
+            bus, session, _ = self._require_connected()
+            if x is not None and y is not None:
+                self._pointer_move_unlocked(x, y)
+            try:
+                if dy:
+                    steps = int(round(dy / 120.0)) if abs(dy) >= 120 else (1 if dy > 0 else -1)
+                    bus.call_sync(
+                        PORTAL_BUS,
+                        PORTAL_PATH,
+                        RD_IFACE,
+                        "NotifyPointerAxisDiscrete",
+                        GLib.Variant("(oa{sv}ui)", (session, {}, 0, steps)),
+                        None,
+                        Gio.DBusCallFlags.NONE,
+                        5000,
+                        None,
+                    )
+                if dx:
+                    steps = int(round(dx / 120.0)) if abs(dx) >= 120 else (1 if dx > 0 else -1)
+                    bus.call_sync(
+                        PORTAL_BUS,
+                        PORTAL_PATH,
+                        RD_IFACE,
+                        "NotifyPointerAxisDiscrete",
+                        GLib.Variant("(oa{sv}ui)", (session, {}, 1, steps)),
+                        None,
+                        Gio.DBusCallFlags.NONE,
+                        5000,
+                        None,
+                    )
+            except Exception:
                 bus.call_sync(
                     PORTAL_BUS,
                     PORTAL_PATH,
                     RD_IFACE,
-                    "NotifyPointerAxisDiscrete",
-                    GLib.Variant("(oa{sv}ui)", (session, {}, 0, steps)),
+                    "NotifyPointerAxis",
+                    GLib.Variant("(oa{sv}dd)", (session, {"finish": GLib.Variant("b", True)}, float(dx), float(dy))),
                     None,
                     Gio.DBusCallFlags.NONE,
                     5000,
                     None,
                 )
-            if dx:
-                steps = int(round(dx / 120.0)) if abs(dx) >= 120 else (1 if dx > 0 else -1)
-                bus.call_sync(
-                    PORTAL_BUS,
-                    PORTAL_PATH,
-                    RD_IFACE,
-                    "NotifyPointerAxisDiscrete",
-                    GLib.Variant("(oa{sv}ui)", (session, {}, 1, steps)),
-                    None,
-                    Gio.DBusCallFlags.NONE,
-                    5000,
-                    None,
-                )
-        except Exception:
-            bus.call_sync(
-                PORTAL_BUS,
-                PORTAL_PATH,
-                RD_IFACE,
-                "NotifyPointerAxis",
-                GLib.Variant("(oa{sv}dd)", (session, {"finish": GLib.Variant("b", True)}, float(dx), float(dy))),
-                None,
-                Gio.DBusCallFlags.NONE,
-                5000,
-                None,
-            )
 
     def pointer_drag(
         self,
@@ -461,16 +494,17 @@ class WaylandPortalBackend(DesktopBackend):
         button: str = "left",
         steps: int = 10,
     ) -> None:
-        self.pointer_move(x1, y1)
-        self.pointer_button(button, True)
-        n = max(2, steps)
-        try:
-            for i in range(1, n + 1):
-                t = i / n
-                self.pointer_move(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t)
-                time.sleep(0.015)
-        finally:
-            self.pointer_button(button, False)
+        with self._io_lock:
+            self._pointer_move_unlocked(x1, y1)
+            self._pointer_button_unlocked(button, True)
+            n = max(2, steps)
+            try:
+                for i in range(1, n + 1):
+                    t = i / n
+                    self._pointer_move_unlocked(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t)
+                    time.sleep(0.015)
+            finally:
+                self._pointer_button_unlocked(button, False)
 
     def _notify_keysym(self, keysym: int, pressed: bool) -> None:
         bus, session, _ = self._require_connected()
@@ -490,21 +524,23 @@ class WaylandPortalBackend(DesktopBackend):
         modifiers, main_key = parse_key_combo(combo)
         mod_syms = [resolve_keysym(m) for m in modifiers]
         key_sym = resolve_keysym(main_key)
-        for sym in mod_syms:
-            self._notify_keysym(sym, True)
-        try:
-            self._notify_keysym(key_sym, True)
-            self._notify_keysym(key_sym, False)
-        finally:
-            for sym in reversed(mod_syms):
-                self._notify_keysym(sym, False)
+        with self._io_lock:
+            for sym in mod_syms:
+                self._notify_keysym(sym, True)
+            try:
+                self._notify_keysym(key_sym, True)
+                self._notify_keysym(key_sym, False)
+            finally:
+                for sym in reversed(mod_syms):
+                    self._notify_keysym(sym, False)
 
     def type_text(self, text: str) -> None:
-        for ch in text:
-            sym = char_to_keysym(ch)
-            self._notify_keysym(sym, True)
-            self._notify_keysym(sym, False)
-            time.sleep(0.005)
+        with self._io_lock:
+            for ch in text:
+                sym = char_to_keysym(ch)
+                self._notify_keysym(sym, True)
+                self._notify_keysym(sym, False)
+                time.sleep(0.005)
 
     def screenshot(
         self,
@@ -512,15 +548,19 @@ class WaylandPortalBackend(DesktopBackend):
         region: tuple[int, int, int, int] | None = None,
         max_width: int | None = None,
     ) -> dict[str, Any]:
-        self._require_connected()
-        if self._appsink is None:
-            raise BackendError("PipeWire capture pipeline is not running.")
+        with self._io_lock:
+            self._require_connected()
+            if self._appsink is None:
+                raise BackendError("PipeWire capture pipeline is not running.")
 
-        sample = self._appsink.emit("try-pull-sample", 2 * Gst.SECOND)
-        if sample is None:
-            sample = self._appsink.get_property("last-sample")
-        if sample is None:
-            raise BackendError("No video frame received from PipeWire ScreenCast stream.")
+            # Non-blocking check avoids stalling 2s on idle damage-driven Wayland screens.
+            sample = self._appsink.emit("try-pull-sample", 0)
+            if sample is None:
+                sample = self._appsink.get_property("last-sample")
+            if sample is None:
+                sample = self._appsink.emit("try-pull-sample", 2 * Gst.SECOND)
+            if sample is None:
+                raise BackendError("No video frame received from PipeWire ScreenCast stream.")
 
         caps = sample.get_caps()
         struct = caps.get_structure(0)
@@ -574,12 +614,15 @@ class WaylandPortalBackend(DesktopBackend):
         }
 
     def clipboard_get(self) -> str:
-        proc = subprocess.run(
-            ["wl-paste", "--no-newline"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
+        try:
+            proc = subprocess.run(
+                ["wl-paste", "--no-newline"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except FileNotFoundError as exc:
+            raise BackendError("wl-clipboard is not installed. Run: sudo apt install wl-clipboard") from exc
         if proc.returncode != 0:
             # Empty clipboard exits 1 in wl-paste
             if "Nothing is copied" in (proc.stderr or ""):
@@ -588,15 +631,20 @@ class WaylandPortalBackend(DesktopBackend):
         return proc.stdout
 
     def clipboard_set(self, text: str) -> None:
-        proc = subprocess.run(
-            ["wl-copy"],
-            input=text,
-            text=True,
-            capture_output=True,
-            timeout=5,
-        )
+        # Redirect stdout/stderr to DEVNULL so wl-copy's forked daemon does not hold pipes open.
+        try:
+            proc = subprocess.run(
+                ["wl-copy"],
+                input=text,
+                text=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+        except FileNotFoundError as exc:
+            raise BackendError("wl-clipboard is not installed. Run: sudo apt install wl-clipboard") from exc
         if proc.returncode != 0:
-            raise BackendError(f"wl-copy failed: {proc.stderr.strip()}")
+            raise BackendError(f"wl-copy failed with exit code {proc.returncode}")
 
     def _ensure_notif_subscription(self) -> None:
         if self._notif_sub_id is not None:

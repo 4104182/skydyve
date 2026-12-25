@@ -236,9 +236,16 @@ def uninstall_a11y_session(
     if not apply_live:
         return result
 
+    if shutil.which("gsettings"):
+        proc = subprocess.run(
+            ["gsettings", "set", "org.gnome.desktop.interface", "toolkit-accessibility", "false"],
+            capture_output=True,
+            timeout=5,
+        )
+        result["gsettingsReverted"] = proc.returncode == 0
     if shutil.which("systemctl"):
         subprocess.run(
-            ["systemctl", "--user", "unset-environment", "ACCESSIBILITY_ENABLED"],
+            ["systemctl", "--user", "unset-environment", "ACCESSIBILITY_ENABLED", "QT_ACCESSIBILITY"],
             capture_output=True,
             timeout=5,
         )
@@ -307,7 +314,7 @@ def _patch_codex_toml(path: Path, command: str) -> bool:
     if not path.parent.exists():
         return False
     existing = path.read_text(encoding="utf-8") if path.exists() else ""
-    block = f'[mcp_servers.skylin]\ncommand = "{command}"\nargs = ["mcp"]\n'
+    block = f"[mcp_servers.skylin]\ncommand = {json.dumps(command)}\nargs = [\"mcp\"]\n"
     if _CODEX_SECTION_RE.search(existing):
         updated = _CODEX_SECTION_RE.sub(block + "\n", existing)
     else:

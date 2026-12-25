@@ -11,7 +11,7 @@ from skylin import __version__
 from skylin.daemon import run_daemon
 from skylin.installer import run_doctor, run_install, run_uninstall
 from skylin.mcp_server import run_stdio_server
-from skylin.protocol import send_request, start_daemon_background, stop_daemon
+from skylin.protocol import compute_tool_timeout, send_request, start_daemon_background, stop_daemon
 from skylin.tools import TOOL_SCHEMAS
 
 
@@ -26,7 +26,11 @@ def _print_result(data: Any, json_out: bool = False, raw_text_key: str | None = 
 
 
 def _call_tool(name: str, args: dict[str, Any], json_out: bool = False, raw_text_key: str | None = None) -> int:
-    res = send_request("tool", {"name": name, "args": args})
+    res = send_request(
+        "tool",
+        {"name": name, "args": args},
+        timeout=compute_tool_timeout(name, args),
+    )
     _print_result(res, json_out=json_out, raw_text_key=raw_text_key)
     if isinstance(res, dict) and res.get("ok") is False:
         return 1
@@ -76,12 +80,16 @@ def _build_parser() -> argparse.ArgumentParser:
     def add_json_flag(p: argparse.ArgumentParser) -> None:
         p.add_argument("--json", dest="json_arg", help="Pass arguments as a JSON object.")
 
+    def add_force_flag(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--force", action="store_true", help="Proceed even if user input was recently detected.")
+
     p_status = sub.add_parser("status", help="Report desktop, daemon, AT-SPI2, OCR, and portal status.")
     add_json_flag(p_status)
 
     p_win = sub.add_parser("windows", help="List or control desktop windows.")
     p_win.add_argument("action", nargs="?", default="list", choices=["list", "focus", "close", "minimize", "maximize"])
     p_win.add_argument("window", nargs="?")
+    add_force_flag(p_win)
     add_json_flag(p_win)
 
     p_launch = sub.add_parser("launch", help="Launch an app, command, file, or URL with accessibility enabled.")
@@ -112,6 +120,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_click.add_argument("--button", choices=["left", "right", "middle"], default="left")
     p_click.add_argument("--double", action="store_true")
     p_click.add_argument("--pointer", action="store_true")
+    add_force_flag(p_click)
     add_json_flag(p_click)
 
     p_fill = sub.add_parser("fill", help="Fill an input ref.")
@@ -120,6 +129,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_fill.add_argument("--window", "-w")
     p_fill.add_argument("--paste", action="store_true")
     p_fill.add_argument("--no-clear", action="store_true")
+    add_force_flag(p_fill)
     add_json_flag(p_fill)
 
     p_type = sub.add_parser("type", help="Type literal text.")
@@ -127,12 +137,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_type.add_argument("--ref")
     p_type.add_argument("--window", "-w")
     p_type.add_argument("--paste", action="store_true")
+    add_force_flag(p_type)
     add_json_flag(p_type)
 
     p_press = sub.add_parser("press", help="Press a key or shortcut combo.")
     p_press.add_argument("combo", nargs="?")
     p_press.add_argument("--ref")
     p_press.add_argument("--window", "-w")
+    add_force_flag(p_press)
     add_json_flag(p_press)
 
     p_hover = sub.add_parser("hover", help="Move pointer to a ref or coordinates.")
@@ -140,6 +152,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_hover.add_argument("--x", type=float)
     p_hover.add_argument("--y", type=float)
     p_hover.add_argument("--window", "-w")
+    add_force_flag(p_hover)
     add_json_flag(p_hover)
 
     p_drag = sub.add_parser("drag", help="Drag between coordinates or refs.")
@@ -151,6 +164,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_drag.add_argument("--to-ref")
     p_drag.add_argument("--window", "-w")
     p_drag.add_argument("--button", choices=["left", "right", "middle"], default="left")
+    add_force_flag(p_drag)
     add_json_flag(p_drag)
 
     p_scroll = sub.add_parser("scroll", help="Scroll vertically/horizontally.")
@@ -160,6 +174,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_scroll.add_argument("--y", type=float)
     p_scroll.add_argument("--ref")
     p_scroll.add_argument("--window", "-w")
+    add_force_flag(p_scroll)
     add_json_flag(p_scroll)
 
     p_shot = sub.add_parser("screenshot", help="Capture a screenshot (optional --grid / --labels).")
@@ -192,6 +207,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_clip = sub.add_parser("clipboard", help="Read, write, or copy focused text.")
     p_clip.add_argument("action", nargs="?", default="get", choices=["get", "set", "copy_focused"])
     p_clip.add_argument("text", nargs="?")
+    add_force_flag(p_clip)
     add_json_flag(p_clip)
 
     p_ho = sub.add_parser("handoff", help="Pause and notify the user to complete a manual step.")
@@ -278,6 +294,8 @@ def main(argv: list[str] | None = None) -> int:
             args = {"action": ns.action}
             if ns.window:
                 args["window"] = ns.window
+            if ns.force:
+                args["force"] = True
             return _call_tool("windows", _merge_json_arg(args, ns.json_arg), ns.json_out)
         if cmd == "launch":
             args = {
@@ -317,6 +335,8 @@ def main(argv: list[str] | None = None) -> int:
                 args["y"] = ns.y
             if ns.window:
                 args["window"] = ns.window
+            if ns.force:
+                args["force"] = True
             return _call_tool("click", _merge_json_arg(args, ns.json_arg), ns.json_out)
         if cmd == "fill":
             args = {"paste": ns.paste, "clear": not ns.no_clear}
@@ -326,6 +346,8 @@ def main(argv: list[str] | None = None) -> int:
                 args["text"] = ns.text
             if ns.window:
                 args["window"] = ns.window
+            if ns.force:
+                args["force"] = True
             return _call_tool("fill", _merge_json_arg(args, ns.json_arg), ns.json_out)
         if cmd == "type":
             args = {"paste": ns.paste}
@@ -335,6 +357,8 @@ def main(argv: list[str] | None = None) -> int:
                 args["ref"] = ns.ref
             if ns.window:
                 args["window"] = ns.window
+            if ns.force:
+                args["force"] = True
             return _call_tool("type", _merge_json_arg(args, ns.json_arg), ns.json_out)
         if cmd == "press":
             args = {}
@@ -344,6 +368,8 @@ def main(argv: list[str] | None = None) -> int:
                 args["ref"] = ns.ref
             if ns.window:
                 args["window"] = ns.window
+            if ns.force:
+                args["force"] = True
             return _call_tool("press", _merge_json_arg(args, ns.json_arg), ns.json_out)
         if cmd == "hover":
             args = {}
@@ -355,6 +381,8 @@ def main(argv: list[str] | None = None) -> int:
                 args["y"] = ns.y
             if ns.window:
                 args["window"] = ns.window
+            if ns.force:
+                args["force"] = True
             return _call_tool("hover", _merge_json_arg(args, ns.json_arg), ns.json_out)
         if cmd == "drag":
             args = {"button": ns.button}
@@ -369,12 +397,16 @@ def main(argv: list[str] | None = None) -> int:
             ):
                 if v is not None:
                     args[k] = v
+            if ns.force:
+                args["force"] = True
             return _call_tool("drag", _merge_json_arg(args, ns.json_arg), ns.json_out)
         if cmd == "scroll":
             args = {"dx": ns.dx, "dy": ns.dy}
             for k, v in (("x", ns.x), ("y", ns.y), ("ref", ns.ref), ("window", ns.window)):
                 if v is not None:
                     args[k] = v
+            if ns.force:
+                args["force"] = True
             return _call_tool("scroll", _merge_json_arg(args, ns.json_arg), ns.json_out)
         if cmd == "screenshot":
             args = {"grid": ns.grid, "gridStep": ns.grid_step, "labels": ns.labels}
@@ -414,6 +446,8 @@ def main(argv: list[str] | None = None) -> int:
             args = {"action": ns.action}
             if ns.text is not None:
                 args["text"] = ns.text
+            if ns.force:
+                args["force"] = True
             return _call_tool("clipboard", _merge_json_arg(args, ns.json_arg), ns.json_out)
         if cmd == "handoff":
             args = {"timeout": ns.timeout}

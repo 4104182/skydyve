@@ -112,7 +112,6 @@ def prepare_launch_spec(
             env[k] = v
 
     extra_args = list(args or [])
-    low = target.strip().lower()
     is_uri = "://" in target or (
         Path(target).exists()
         and not os.access(target, os.X_OK)
@@ -625,6 +624,8 @@ class SkyLinEngine:
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
+        # Reap child exit status in background so launched apps do not become zombies.
+        threading.Thread(target=proc.wait, daemon=True).start()
 
         new_win = None
         if wait_seconds > 0:
@@ -655,7 +656,7 @@ class SkyLinEngine:
             return []
         try:
             ensure_dirs()
-            tmp = SCREENSHOTS_DIR / f"ocr-{int(time.time() * 1000)}.png"
+            tmp = SCREENSHOTS_DIR / f"ocr-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}.png"
             meta = self.backend.screenshot(output_path=tmp)
             try:
                 return ocr_mod.run_ocr(
@@ -697,9 +698,19 @@ class SkyLinEngine:
             return True
         if self.backend.session_type == "x11":
             return True
-        # On Wayland, native GTK/Qt windows often report window-relative (0,0) origins.
-        if entry.extents and entry.extents[0] > 0 and entry.extents[1] > 0:
-            return True
+        # On Wayland, native GTK/Qt windows report (0,0) frame origin and window-relative child coords.
+        w_ext = entry.window_extents
+        if w_ext is not None:
+            wx, wy, ww, wh = w_ext
+            if wx == 0 and wy == 0:
+                screen = self.backend.status().get("screenSize")
+                if screen and len(screen) == 2:
+                    sw, sh = int(screen[0]), int(screen[1])
+                    if ww >= sw - 4 and wh >= sh - 80:
+                        return True
+                return False
+            if wx > 0 or wy > 0:
+                return True
         return False
 
     def _tool_click(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -850,8 +861,11 @@ class SkyLinEngine:
         ref_id = args.get("ref")
         if ref_id:
             entry = self.snapshots.lookup_ref(str(ref_id), args.get("window"))
-            if entry is None or entry.cx is None or entry.cy is None:
-                raise ValueError(f"Ref {ref_id!r} has no coordinates for hover.")
+            if entry is None or not self._entry_has_valid_global_coords(entry):
+                raise ValueError(
+                    f"Ref {ref_id!r} has no reliable global screen coordinates on Wayland. "
+                    "Use OCR refs or `screenshot --grid` with --x/--y."
+                )
             self.user_guard.ensure_user_idle(force=force)
             self.backend.pointer_move(entry.cx, entry.cy)
             self.user_guard.mark_skylin_input()
@@ -867,8 +881,11 @@ class SkyLinEngine:
     def _resolve_point(self, ref_id: Any, x: Any, y: Any, window: str | None) -> tuple[float, float]:
         if ref_id:
             entry = self.snapshots.lookup_ref(str(ref_id), window)
-            if entry is None or entry.cx is None or entry.cy is None:
-                raise ValueError(f"Ref {ref_id!r} has no coordinates.")
+            if entry is None or not self._entry_has_valid_global_coords(entry):
+                raise ValueError(
+                    f"Ref {ref_id!r} has no reliable global screen coordinates. "
+                    "Use OCR refs or explicit x/y coordinates."
+                )
             return float(entry.cx), float(entry.cy)
         if x is None or y is None:
             raise ValueError("Provide ref or both x and y coordinates.")
@@ -892,7 +909,7 @@ class SkyLinEngine:
         ref_id = args.get("ref")
         if ref_id:
             entry = self.snapshots.lookup_ref(str(ref_id), args.get("window"))
-            if entry is not None and entry.cx is not None and entry.cy is not None:
+            if entry is not None and self._entry_has_valid_global_coords(entry):
                 x, y = entry.cx, entry.cy
         self.user_guard.ensure_user_idle(force=bool(args.get("force", False)))
         self.backend.pointer_scroll(
@@ -915,7 +932,8 @@ class SkyLinEngine:
         use_labels = bool(args.get("labels", False))
 
         if use_grid or use_labels:
-            img = Image.open(meta["path"])
+            with Image.open(meta["path"]) as raw_img:
+                img = raw_img.copy()
             offset = (meta.get("offsetX", 0), meta.get("offsetY", 0))
             sx = float(meta.get("scaleX", 1.0))
             sy = float(meta.get("scaleY", 1.0))
@@ -976,7 +994,7 @@ class SkyLinEngine:
 
             text_ok = True
             gone_ok = True
-            if want_text or gone_text:
+            if want_text or gone_text or (want_ref and not ref_ok):
                 target = resolve_window(args.get("window"), wins)
                 if target is None:
                     text_ok = False
@@ -984,13 +1002,16 @@ class SkyLinEngine:
                     snap = self.snapshots.snapshot_window(
                         target,
                         ocr="always" if use_ocr else "auto",
-                        ocr_runner=self._run_ocr_capture if use_ocr else None,
+                        ocr_runner=self._run_ocr_capture,
+                        stateless=True,
                     )
                     hay = snap["text"].lower()
                     if want_text:
                         text_ok = want_text in hay
                     if gone_text:
                         gone_ok = gone_text not in hay
+                    if want_ref and not ref_ok:
+                        ref_ok = want_ref in snap.get("refs", [])
 
             if win_ok and app_ok and ref_ok and text_ok and gone_ok:
                 return {"ok": True, "matched": True}

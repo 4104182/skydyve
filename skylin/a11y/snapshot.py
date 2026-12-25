@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -95,6 +96,7 @@ class RefEntry:
     name: str
     accessible: Any = field(default=None, repr=False)
     extents: tuple[int, int, int, int] | None = None
+    window_extents: tuple[int, int, int, int] | None = None
     cx: int | None = None
     cy: int | None = None
 
@@ -317,30 +319,33 @@ class SnapshotManager:
     """Manages snapshots, unified e*/o* ref lookup, and diff/delta state."""
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self.refs: dict[str, dict[str, RefEntry]] = {}
         self.last_window_id: str | None = None
         self.prev_lines: dict[str, list[str]] = {}
 
     def lookup_ref(self, ref_id: str, window_id: str | None = None) -> RefEntry | None:
         key = ref_id.strip()
-        if window_id and window_id in self.refs and key in self.refs[window_id]:
-            return self.refs[window_id][key]
-        if self.last_window_id and self.last_window_id in self.refs and key in self.refs[self.last_window_id]:
-            return self.refs[self.last_window_id][key]
-        for w_refs in self.refs.values():
-            if key in w_refs:
-                return w_refs[key]
+        with self._lock:
+            if window_id and window_id in self.refs and key in self.refs[window_id]:
+                return self.refs[window_id][key]
+            if self.last_window_id and self.last_window_id in self.refs and key in self.refs[self.last_window_id]:
+                return self.refs[self.last_window_id][key]
+            for w_refs in self.refs.values():
+                if key in w_refs:
+                    return w_refs[key]
         return None
 
     def get_overlay_items(self, window_id: str | None = None) -> list[dict[str, Any]]:
-        target = window_id or self.last_window_id
-        table = self.refs.get(target or "", {})
-        items: list[dict[str, Any]] = []
-        for entry in table.values():
-            if entry.extents:
-                x, y, w, h = entry.extents
-                items.append({"ref": entry.ref, "x": x, "y": y, "w": w, "h": h})
-        return items
+        with self._lock:
+            target = window_id or self.last_window_id
+            table = self.refs.get(target or "", {})
+            items: list[dict[str, Any]] = []
+            for entry in table.values():
+                if entry.extents:
+                    x, y, w, h = entry.extents
+                    items.append({"ref": entry.ref, "x": x, "y": y, "w": w, "h": h})
+            return items
 
     def snapshot_window(
         self,
@@ -358,6 +363,7 @@ class SnapshotManager:
         ocr_runner: Callable[[], list[ocr_mod.OcrItem]] | None = None,
         ocr_available: bool | None = None,
         wakeup_wait: float = 0.18,
+        stateless: bool = False,
     ) -> dict[str, Any]:
         """Build a compact snapshot for `win` with automatic wake-up and OCR fallback."""
         root = win.accessible
@@ -391,7 +397,10 @@ class SnapshotManager:
                     interactive_only=interactive,
                 )
 
-        merged_refs: dict[str, RefEntry] = dict(walk.refs)
+        merged_refs: dict[str, RefEntry] = {}
+        for k, entry in walk.refs.items():
+            entry.window_extents = win.extents
+            merged_refs[k] = entry
         ocr_mode = (ocr or "auto").lower()
         ocr_items: list[ocr_mod.OcrItem] = []
         ocr_used = False
@@ -416,13 +425,16 @@ class SnapshotManager:
                         name=item.text,
                         accessible=None,
                         extents=(item.x, item.y, item.w, item.h),
+                        window_extents=win.extents,
                         cx=item.cx,
                         cy=item.cy,
                     )
 
-        # Save refs for subsequent click/fill/hover calls
-        self.refs[win.id] = merged_refs
-        self.last_window_id = win.id
+        # Save refs for subsequent click/fill/hover calls unless polling statelessly
+        if not stateless:
+            with self._lock:
+                self.refs[win.id] = merged_refs
+                self.last_window_id = win.id
 
         if ocr_used and walk.interactive_count == 0:
             source = "ocr"
@@ -449,15 +461,16 @@ class SnapshotManager:
         full_body_lines = [e[0] for e in body_entries]
         cache_key = f"{win.id}:{interactive}:{within or ''}:{ocr_mode}"
 
-        if diff or delta:
-            prev = self.prev_lines.get(cache_key)
+        if (diff or delta) and not stateless:
+            with self._lock:
+                prev = self.prev_lines.get(cache_key)
+                self.prev_lines[cache_key] = full_body_lines
             if prev is not None:
                 diff_lines = list(
                     difflib.unified_diff(prev, full_body_lines, lineterm="", n=1)
                 )
                 # Strip --- / +++ header lines
                 filtered = [ln for ln in diff_lines if not ln.startswith(("---", "+++", "@@"))]
-                self.prev_lines[cache_key] = full_body_lines
                 output_lines = [header, *(filtered if filtered else ["  (no changes)"])]
                 return {
                     "window": win.to_dict(),
@@ -471,7 +484,6 @@ class SnapshotManager:
                     "isDiff": True,
                 }
             if diff and prev is None:
-                self.prev_lines[cache_key] = full_body_lines
                 return {
                     "window": win.to_dict(),
                     "source": source,
@@ -484,7 +496,9 @@ class SnapshotManager:
                     "isDiff": True,
                 }
 
-        self.prev_lines[cache_key] = full_body_lines
+        if not stateless:
+            with self._lock:
+                self.prev_lines[cache_key] = full_body_lines
 
         if find:
             body_lines = _apply_find(full_body_lines, find, context=context)
@@ -505,5 +519,6 @@ class SnapshotManager:
             "ocrAvailable": has_ocr,
             "wokeUp": woke_up,
             "refCount": len(merged_refs),
+            "refs": sorted(merged_refs.keys()),
             "isDiff": False,
         }

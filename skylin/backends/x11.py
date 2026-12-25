@@ -125,7 +125,7 @@ class X11Backend(DesktopBackend):
         self._run_xdo(["key", "--clearmodifiers", to_xdotool_combo(combo)])
 
     def type_text(self, text: str) -> None:
-        self._run_xdo(["type", "--clearmodifiers", "--delay", "8", text])
+        self._run_xdo(["type", "--clearmodifiers", "--delay", "8", "--", text])
 
     def screenshot(
         self,

@@ -106,6 +106,34 @@ def stop_daemon(wait_seconds: float = 3.0) -> bool:
     return not is_daemon_running(timeout=0.2)
 
 
+def compute_tool_timeout(
+    tool_name: str,
+    args: dict[str, Any] | None = None,
+    default: float = 60.0,
+) -> float:
+    """Compute an appropriate Unix socket timeout for long-running tools."""
+    params = args or {}
+    name = tool_name.replace("-", "_")
+    if name == "handoff":
+        return max(default, float(params.get("timeout", 300.0)) + 15.0)
+    if name == "wait_for":
+        return max(default, float(params.get("timeout", 10.0)) + 15.0)
+    if name == "run_steps":
+        steps = params.get("steps") or []
+        total = 120.0
+        if isinstance(steps, list):
+            for step in steps:
+                if isinstance(step, dict):
+                    s_name = str(step.get("tool", ""))
+                    s_args = step.get("args") or {}
+                    if s_name in ("handoff", "wait_for"):
+                        total += compute_tool_timeout(s_name, s_args, default=15.0)
+                    else:
+                        total += 15.0
+        return max(default, total)
+    return default
+
+
 def send_request(
     method: str,
     params: dict[str, Any] | None = None,
