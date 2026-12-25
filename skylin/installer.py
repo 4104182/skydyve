@@ -167,6 +167,9 @@ def check_dependencies() -> dict[str, Any]:
         "pairing": {
             "hasRestoreToken": bool(load_restore_token()),
         },
+        "skills": {
+            "globalInstalled": (Path.home() / ".agents" / "skills" / "skylin" / "SKILL.md").is_file(),
+        },
         "missingRequired": missing_required,
         "aptCommand": (
             f"sudo apt install -y {' '.join(sorted(set(apt_hints)))}" if apt_hints else None
@@ -376,19 +379,82 @@ def unconfigure_agents(home_dir: Path | None = None) -> list[str]:
     return removed
 
 
+def _skill_source_path() -> Path:
+    return Path(__file__).resolve().parent.parent / "SKILL.md"
+
+
+def _skill_target_dirs(home: Path) -> list[Path]:
+    """Return global skill directories to install SKILL.md into."""
+    targets: list[Path] = [home / ".agents" / "skills" / "skylin"]
+    if (home / ".gemini").exists():
+        targets.append(home / ".gemini" / "skills" / "skylin")
+    if (home / ".claude").exists() or (home / ".claude.json").exists():
+        targets.append(home / ".claude" / "skills" / "skylin")
+    if (home / ".codex").exists():
+        targets.append(home / ".codex" / "skills" / "skylin")
+    if (home / ".cursor").exists():
+        targets.append(home / ".cursor" / "skills" / "skylin")
+    if (home / ".config" / "opencode").exists():
+        targets.append(home / ".config" / "opencode" / "skills" / "skylin")
+    return targets
+
+
+def install_skills(
+    home_dir: Path | None = None,
+    skill_source: Path | None = None,
+) -> list[str]:
+    """Install SKILL.md globally into ~/.agents/skills and detected agent skill dirs."""
+    home = home_dir or Path.home()
+    source = skill_source or _skill_source_path()
+    content = source.read_text(encoding="utf-8")
+    installed: list[str] = []
+    for target_dir in _skill_target_dirs(home):
+        dest = target_dir / "SKILL.md"
+        _atomic_write(dest, content, mode=0o644)
+        installed.append(str(dest))
+    return installed
+
+
+def uninstall_skills(home_dir: Path | None = None) -> list[str]:
+    """Remove globally installed SkyLin SKILL.md files from all known skill dirs."""
+    home = home_dir or Path.home()
+    candidates = [
+        home / ".agents" / "skills" / "skylin",
+        home / ".gemini" / "skills" / "skylin",
+        home / ".claude" / "skills" / "skylin",
+        home / ".codex" / "skills" / "skylin",
+        home / ".cursor" / "skills" / "skylin",
+        home / ".config" / "opencode" / "skills" / "skylin",
+    ]
+    removed: list[str] = []
+    for target_dir in candidates:
+        skill_file = target_dir / "SKILL.md"
+        if skill_file.exists():
+            skill_file.unlink()
+            removed.append(str(skill_file))
+        if target_dir.is_dir():
+            try:
+                target_dir.rmdir()
+            except OSError:
+                pass
+    return removed
+
+
 def run_install(
     *,
     no_a11y: bool = False,
     no_pair: bool = False,
+    no_skills: bool = False,
     agents: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Install launcher, configure session a11y, register agents, and optionally pair Wayland."""
+    """Install launcher, global skills, session a11y, MCP agent configs, and optional Wayland pairing."""
     deps = check_dependencies()
     launcher = install_launcher()
     a11y_res = None
     if not no_a11y:
         a11y_res = install_a11y_session(apply_live=True)
     configured = configure_agents(str(launcher), agents=agents)
+    installed_skills = [] if no_skills else install_skills()
 
     pair_res = None
     if not no_pair and deps["sessionType"] == "wayland":
@@ -399,13 +465,15 @@ def run_install(
         "dependencies": deps,
         "accessibility": a11y_res,
         "configuredAgents": configured,
+        "installedSkills": installed_skills,
         "pairing": pair_res,
     }
 
 
 def run_uninstall() -> dict[str, Any]:
-    """Remove SkyLin MCP entries, launcher, session a11y drop-in, daemon, and runtime files."""
+    """Remove SkyLin MCP entries, global skills, launcher, session a11y drop-in, daemon, and runtime files."""
     removed_agents = unconfigure_agents()
+    removed_skills = uninstall_skills()
     a11y_res = uninstall_a11y_session(apply_live=True)
     stop_daemon()
     clear_restore_token()
@@ -422,6 +490,7 @@ def run_uninstall() -> dict[str, Any]:
 
     return {
         "removedAgents": removed_agents,
+        "removedSkills": removed_skills,
         "launcherRemoved": launcher_removed,
         "accessibility": a11y_res,
     }

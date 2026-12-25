@@ -12,8 +12,10 @@ from skylin.installer import (
     configure_agents,
     install_a11y_session,
     install_launcher,
+    install_skills,
     unconfigure_agents,
     uninstall_a11y_session,
+    uninstall_skills,
 )
 
 
@@ -86,6 +88,28 @@ class TestInstaller(unittest.TestCase):
             rm = uninstall_a11y_session(env_d_path=drop_in, apply_live=False)
             self.assertTrue(rm["envDRemoved"])
             self.assertFalse(drop_in.exists())
+
+    def test_install_and_uninstall_skills_globally(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            # Bare home still gets ~/.agents/skills/skylin/SKILL.md
+            bare_installed = install_skills(home_dir=home)
+            self.assertEqual(bare_installed, [str(home / ".agents" / "skills" / "skylin" / "SKILL.md")])
+
+            # Create agent directories and re-install
+            for sub in (".gemini", ".claude", ".codex", ".cursor", ".config/opencode"):
+                (home / sub).mkdir(parents=True, exist_ok=True)
+            installed = install_skills(home_dir=home)
+            self.assertEqual(len(installed), 6)
+            for p in installed:
+                text = Path(p).read_text(encoding="utf-8")
+                self.assertIn("Prefer SkyLin MCP tools first", text)
+                self.assertIn("CLI Fallback", text)
+
+            removed = uninstall_skills(home_dir=home)
+            self.assertEqual(set(removed), set(installed))
+            for p in installed:
+                self.assertFalse(Path(p).exists())
 
     def test_install_launcher_executable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

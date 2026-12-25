@@ -71,9 +71,14 @@ skylin clipboard copy_focused
 skylin handoff "Please enter your sudo password, then click Continue."
 ```
 
-## MCP Configuration
+## MCP & Global Skills
 
-`skylin install` automatically registers `skylin mcp` in detected agent configs (`gemini`, `claude`, `cursor`, `opencode`, `codex`). Manual entry:
+`skylin install` sets up **both**:
+
+1. **MCP server (preferred for agents):** Registers `skylin mcp` (stdio JSON-RPC 2.0, local only) in detected agent configs (`gemini`, `claude`, `cursor`, `opencode`, `codex`), serving typed tools, native PNG image blocks for screenshots, and `skill://skylin/SKILL.md`.
+2. **Global skill files (CLI fallback & skill discovery):** Installs `SKILL.md` into `~/.agents/skills/skylin/SKILL.md` and every detected agent's global skills directory (`~/.gemini/skills/`, `~/.claude/skills/`, `~/.codex/skills/`, `~/.cursor/skills/`, `~/.config/opencode/skills/`).
+
+Pass `--no-skills` to skip writing global skill files. Manual MCP entry:
 
 ```json
 {

@@ -15,11 +15,13 @@ from skylin.tools import TOOL_SCHEMAS
 SKILL_URI = "skill://skylin/SKILL.md"
 SERVER_INSTRUCTIONS = (
     "SkyLin controls the user's real Linux desktop. Read skill://skylin/SKILL.md first. "
-    "Follow the progressive fallback order: (1) call `snapshot` (AT-SPI2 semantic tree "
-    "with e* refs; auto-wakes Chromium/Electron and auto-falls back to OCR o* refs when "
-    "tesseract is installed), (2) use `screenshot` with `grid: true` for icon-only or "
-    "visual canvases, (3) use `clipboard` (`copy_focused`) for text buffers AT-SPI2 does "
-    "not expose. Call `handoff` for sudo, passwords, 2FA, or human-only steps."
+    "Prefer SkyLin MCP tools first (use the `skylin` CLI only as fallback). Follow the "
+    "progressive fallback order: (1) call `snapshot` (AT-SPI2 semantic tree with e* refs; "
+    "auto-wakes Chromium/Electron and auto-falls back to OCR o* refs when tesseract is "
+    "installed), (2) use `screenshot` with `grid: true` for icon-only or visual canvases, "
+    "(3) use `clipboard` (`copy_focused`) for text buffers AT-SPI2 does not expose. User "
+    "input always comes first: if a call returns `yieldedToUser: true`, stop and wait or "
+    "ask the user. Call `handoff` for sudo, passwords, 2FA, or human-only steps."
 )
 
 

@@ -55,7 +55,8 @@ class TestMCPServer(unittest.TestCase):
 
             self.assertEqual(by_id[3]["result"]["resources"][0]["uri"], SKILL_URI)
             skill_text = by_id[4]["result"]["contents"][0]["text"]
-            self.assertIn("Progressive Fallback Order", skill_text)
+            self.assertIn("MCP First, CLI Fallback", skill_text)
+            self.assertIn("4-Tier Progressive Fallback", skill_text)
 
             status_payload = json.loads(by_id[5]["result"]["content"][0]["text"])
             self.assertEqual(status_payload["daemon"], "running")

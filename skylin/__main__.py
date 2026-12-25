@@ -63,9 +63,10 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("pair", help="Pair the Wayland RemoteDesktop/ScreenCast portal once.")
     sub.add_parser("uninstall", help="Uninstall SkyLin from agents and clean up files.")
 
-    p_inst = sub.add_parser("install", help="Install launcher, enable a11y, configure agents, and pair.")
+    p_inst = sub.add_parser("install", help="Install launcher, global skills, enable a11y, configure MCP, and pair.")
     p_inst.add_argument("--no-a11y", action="store_true", help="Skip session-wide accessibility setup.")
     p_inst.add_argument("--no-pair", action="store_true", help="Skip interactive Wayland portal pairing.")
+    p_inst.add_argument("--no-skills", action="store_true", help="Skip installing global SKILL.md files.")
     p_inst.add_argument("--agent", "-a", action="append", help="Configure specific agent(s) only.")
 
     p_res = sub.add_parser("resume", help="Resume a waiting handoff prompt.")
@@ -249,7 +250,12 @@ def main(argv: list[str] | None = None) -> int:
             run_stdio_server()
             return 0
         if cmd == "install":
-            res = run_install(no_a11y=ns.no_a11y, no_pair=ns.no_pair, agents=ns.agent)
+            res = run_install(
+                no_a11y=ns.no_a11y,
+                no_pair=ns.no_pair,
+                no_skills=ns.no_skills,
+                agents=ns.agent,
+            )
             print(json.dumps(res, indent=2))
             return 0
         if cmd == "uninstall":
