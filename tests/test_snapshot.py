@@ -5,9 +5,9 @@ from __future__ import annotations
 import unittest
 from unittest.mock import patch
 
-from skylin.a11y.ocr import OcrItem
-from skylin.a11y.snapshot import SnapshotManager, walk_tree
-from skylin.a11y.tree import WindowInfo
+from skydyve.a11y.ocr import OcrItem
+from skydyve.a11y.snapshot import SnapshotManager, walk_tree
+from skydyve.a11y.tree import WindowInfo
 
 
 class MockNode:
@@ -178,7 +178,7 @@ class TestSnapshot(unittest.TestCase):
             app_accessible=app_node,
         )
         mgr = SnapshotManager()
-        with patch("skylin.a11y.snapshot.time.sleep"):
+        with patch("skydyve.a11y.snapshot.time.sleep"):
             snap = mgr.snapshot_window(win, ocr="never", wakeup_wait=0.0)
         self.assertTrue(snap["wokeUp"])
         self.assertGreaterEqual(app_node.attr_calls, 1)

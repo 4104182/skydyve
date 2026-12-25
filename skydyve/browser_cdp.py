@@ -1,4 +1,4 @@
-"""Zero-dependency Chrome DevTools Protocol (CDP) background browser controller for SkyLin."""
+"""Zero-dependency Chrome DevTools Protocol (CDP) background browser controller for Skydyve."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-from skylin.config import BROWSER_PROFILE_DIR, SCREENSHOTS_DIR, ensure_dirs
+from skydyve.config import BROWSER_PROFILE_DIR, SCREENSHOTS_DIR, ensure_dirs
 
 DEFAULT_CDP_PORT = 9225
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -333,7 +333,7 @@ _SNAPSHOT_JS = r"""
   const selector = interactiveOnly
     ? 'a, button, input, select, textarea, summary, [role], [contenteditable="true"], [tabindex]'
     : 'h1, h2, h3, h4, p, li, a, button, input, select, textarea, summary, label, [role], [contenteditable="true"], [tabindex]';
-  document.querySelectorAll('[data-skylin-ref]').forEach((n) => n.removeAttribute('data-skylin-ref'));
+  document.querySelectorAll('[data-skydyve-ref]').forEach((n) => n.removeAttribute('data-skydyve-ref'));
   const needle = (findQuery || '').toLowerCase();
   const nodes = Array.from(document.querySelectorAll(selector));
   const lines = [];
@@ -357,7 +357,7 @@ _SNAPSHOT_JS = r"""
     const cx = Math.round(rect.left + rect.width / 2);
     const cy = Math.round(rect.top + rect.height / 2);
     const ref = `b${idx++}`;
-    el.setAttribute('data-skylin-ref', ref);
+    el.setAttribute('data-skydyve-ref', ref);
     refs.push(ref);
     const extras = [];
     if (tag === 'input') extras.push(`type="${(el.type || 'text').toLowerCase()}"`);
@@ -834,7 +834,7 @@ class BrowserManager:
 
     def _locate_js_selector(self, ref: str | None, selector: str | None) -> str:
         if ref:
-            return f'[data-skylin-ref={json.dumps(str(ref))}]'
+            return f'[data-skydyve-ref={json.dumps(str(ref))}]'
         if selector:
             return str(selector)
         raise ValueError("Provide `ref`, `selector`, or (`x`, `y`).")

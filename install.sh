@@ -3,9 +3,9 @@ set -euo pipefail
 
 # Wrapped in main() so piped execution (curl | bash) only runs once fully downloaded.
 main() {
-  local REPO_URL="https://github.com/MO3-Labs/skylin.git"
+  local REPO_URL="https://github.com/MO3-Labs/skydyve.git"
   local REF="main"
-  local INSTALL_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/skylin/app"
+  local INSTALL_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/skydyve/app"
   local DIR_OVERRIDE=0
   local NO_DEPS=0
   local YES=0
@@ -15,21 +15,21 @@ main() {
 
   usage() {
     cat <<'EOF'
-SkyLin one-line installer
+Skydyve one-line installer
 
 Supports both remote one-line installation (curl | bash) and local checkouts,
 with interactive confirmation for humans and -y / --non-interactive for agents.
 
 Usage:
-  curl -fsSL https://raw.githubusercontent.com/MO3-Labs/skylin/main/install.sh | bash
-  curl -fsSL https://raw.githubusercontent.com/MO3-Labs/skylin/main/install.sh | bash -s -- -y
+  curl -fsSL https://raw.githubusercontent.com/MO3-Labs/skydyve/main/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/MO3-Labs/skydyve/main/install.sh | bash -s -- -y
   ./install.sh [options]
 
 Options:
   -y, --yes           Skip confirmation prompts (agent-friendly)
   --non-interactive   Never prompt for sudo password or GUI pairing (uses sudo -n)
   --dir <path>        Install checkout directory (remote install only)
-  --repo <url>        Git repository URL (default: https://github.com/MO3-Labs/skylin.git)
+  --repo <url>        Git repository URL (default: https://github.com/MO3-Labs/skydyve.git)
   --ref <branch|tag>  Git branch or tag (default: main)
   --no-deps           Check dependencies only; do not auto-install missing packages
   --no-ocr-deps       Do not auto-install optional tesseract-ocr when missing
@@ -92,7 +92,7 @@ EOF
         exit 0
         ;;
       *)
-        echo "skylin installer: unknown option: $1" >&2
+        echo "skydyve installer: unknown option: $1" >&2
         usage >&2
         exit 1
         ;;
@@ -115,13 +115,13 @@ EOF
       return 0
     fi
     if [[ "$NO_DEPS" -eq 1 ]]; then
-      echo "skylin installer: missing required command '$pkg' (and --no-deps was set)." >&2
+      echo "skydyve installer: missing required command '$pkg' (and --no-deps was set)." >&2
       return 1
     fi
     local mgr
     mgr="$(detect_pkg_mgr)"
     if [[ -z "$mgr" ]]; then
-      echo "skylin installer: '$pkg' is missing and no supported package manager (apt-get, dnf, pacman) was found." >&2
+      echo "skydyve installer: '$pkg' is missing and no supported package manager (apt-get, dnf, pacman) was found." >&2
       return 1
     fi
     local sudo_cmd=()
@@ -132,7 +132,7 @@ EOF
         sudo_cmd=(sudo)
       fi
     fi
-    echo "skylin installer: installing missing prerequisite '$pkg' via $mgr..."
+    echo "skydyve installer: installing missing prerequisite '$pkg' via $mgr..."
     case "$mgr" in
       apt-get)
         if ! "${sudo_cmd[@]}" apt-get install -y "$pkg"; then
@@ -157,21 +157,21 @@ EOF
       return 0
     fi
     cat >&2 <<'EOF'
-SkyLin setup will:
+Skydyve setup will:
   1. Check and install only missing Linux desktop dependencies (+ optional OCR & Xvfb/Openbox workspace)
-  2. Install ~/.local/bin/skylin, global SKILL.md files, and /dev/uinput uaccess rule
-  3. Register `skylin mcp` in detected local AI agents
+  2. Install ~/.local/bin/skydyve, global SKILL.md files, and /dev/uinput uaccess rule
+  3. Register `skydyve mcp` in detected local AI agents
   4. Enable silent session accessibility (never launches an audio screen reader)
 EOF
     local reply=""
-    printf 'Proceed with SkyLin installation? [Y/n] ' >/dev/tty
+    printf 'Proceed with Skydyve installation? [Y/n] ' >/dev/tty
     IFS= read -r reply </dev/tty || true
     case "${reply:-Y}" in
       [Yy]|[Yy][Ee][Ss]|"")
         return 0
         ;;
       *)
-        echo "skylin installer: cancelled." >&2
+        echo "skydyve installer: cancelled." >&2
         exit 0
         ;;
     esac
@@ -181,9 +181,9 @@ EOF
     local base_url="${REPO_URL%.git}"
     local archive_url="${base_url}/archive/refs/heads/${REF}.tar.gz"
     local tmp_tar
-    tmp_tar="$(mktemp /tmp/skylin-src.XXXXXX.tar.gz)"
+    tmp_tar="$(mktemp /tmp/skydyve-src.XXXXXX.tar.gz)"
     trap 'rm -f "${tmp_tar:-}"' RETURN
-    echo "skylin installer: downloading archive from $archive_url..."
+    echo "skydyve installer: downloading archive from $archive_url..."
     curl -fsSL "$archive_url" -o "$tmp_tar"
     mkdir -p "$INSTALL_DIR"
     tar -xzf "$tmp_tar" -C "$INSTALL_DIR" --strip-components=1
@@ -197,11 +197,11 @@ EOF
     if [[ ":$PATH:" == *":$local_bin:"* ]]; then
       return 0
     fi
-    local export_line='export PATH="$HOME/.local/bin:$PATH" # SkyLin'
+    local export_line='export PATH="$HOME/.local/bin:$PATH" # Skydyve'
     local updated=()
     for profile in "$HOME/.bashrc" "$HOME/.zshrc"; do
       if [[ -f "$profile" ]]; then
-        if ! grep -qF '# SkyLin' "$profile" && ! grep -qF '$HOME/.local/bin' "$profile"; then
+        if ! grep -qF '# Skydyve' "$profile" && ! grep -qF '$HOME/.local/bin' "$profile"; then
           printf '\n%s\n' "$export_line" >> "$profile"
           updated+=("$profile")
         fi
@@ -210,13 +210,13 @@ EOF
     if [[ "${#updated[@]}" -eq 0 ]]; then
       local fallback="$HOME/.profile"
       touch "$fallback"
-      if ! grep -qF '# SkyLin' "$fallback" && ! grep -qF '$HOME/.local/bin' "$fallback"; then
+      if ! grep -qF '# Skydyve' "$fallback" && ! grep -qF '$HOME/.local/bin' "$fallback"; then
         printf '\n%s\n' "$export_line" >> "$fallback"
         updated+=("$fallback")
       fi
     fi
     if [[ "${#updated[@]}" -gt 0 ]]; then
-      echo "skylin installer: added ~/.local/bin to PATH in: ${updated[*]}"
+      echo "skydyve installer: added ~/.local/bin to PATH in: ${updated[*]}"
     fi
   }
 
@@ -229,23 +229,23 @@ EOF
   fi
 
   local APP_DIR=""
-  if [[ "$DIR_OVERRIDE" -eq 0 && -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/skylin/__main__.py" ]]; then
+  if [[ "$DIR_OVERRIDE" -eq 0 && -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/skydyve/__main__.py" ]]; then
     APP_DIR="$SCRIPT_DIR"
   else
     mkdir -p "$(dirname "$INSTALL_DIR")"
     if command -v git >/dev/null 2>&1 || bootstrap_pkg git; then
       if [[ -d "$INSTALL_DIR/.git" ]]; then
-        echo "skylin installer: updating existing checkout in $INSTALL_DIR..."
+        echo "skydyve installer: updating existing checkout in $INSTALL_DIR..."
         git -C "$INSTALL_DIR" fetch --depth 1 origin "$REF"
         git -C "$INSTALL_DIR" checkout -f FETCH_HEAD
       else
-        echo "skylin installer: cloning $REPO_URL ($REF) into $INSTALL_DIR..."
+        echo "skydyve installer: cloning $REPO_URL ($REF) into $INSTALL_DIR..."
         git clone --depth 1 --branch "$REF" "$REPO_URL" "$INSTALL_DIR"
       fi
     elif command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
       fetch_tarball
     else
-      echo "skylin installer: git (or curl + tar) is required to download SkyLin." >&2
+      echo "skydyve installer: git (or curl + tar) is required to download Skydyve." >&2
       exit 1
     fi
     APP_DIR="$INSTALL_DIR"
@@ -253,14 +253,14 @@ EOF
 
   bootstrap_pkg python3
 
-  echo "skylin installer: running SkyLin setup from $APP_DIR..."
-  PYTHONPATH="$APP_DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m skylin install "${PASS_ARGS[@]}"
+  echo "skydyve installer: running Skydyve setup from $APP_DIR..."
+  PYTHONPATH="$APP_DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m skydyve install "${PASS_ARGS[@]}"
 
   ensure_local_bin_on_path
 
   echo ""
-  echo "SkyLin installed at: $HOME/.local/bin/skylin"
-  echo "Verify anytime with: skylin status"
+  echo "Skydyve installed at: $HOME/.local/bin/skydyve"
+  echo "Verify anytime with: skydyve status"
 }
 
 main "$@"

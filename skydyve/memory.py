@@ -1,4 +1,4 @@
-"""Persistent session memory and rolling redacted action journal for SkyLin."""
+"""Persistent session memory and rolling redacted action journal for Skydyve."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from skylin.config import HISTORY_PATH, SESSION_PATH, _atomic_write_text
+from skydyve.config import HISTORY_PATH, SESSION_PATH, _atomic_write_text
 
 _SENSITIVE_KEYS = frozenset(
     {
@@ -119,7 +119,7 @@ def _compact_tab(tab: dict[str, Any] | None) -> dict[str, Any] | None:
 
 
 class SessionMemory:
-    """Thread-safe persistent memory for SkyLin actions, launches, active window/tab, and task context."""
+    """Thread-safe persistent memory for Skydyve actions, launches, active window/tab, and task context."""
 
     def __init__(
         self,
@@ -321,7 +321,7 @@ class SessionMemory:
         workspace: bool = False,
         display: str | None = None,
     ) -> dict[str, Any]:
-        """Track a SkyLin-launched process/window in session state."""
+        """Track a Skydyve-launched process/window in session state."""
         cw = _compact_window(window)
         entry: dict[str, Any] = {
             "target": target,
@@ -410,7 +410,7 @@ class SessionMemory:
             }
 
     def compact_status(self) -> dict[str, Any]:
-        """Return a tiny status summary suitable for embedding inside `skylin status`."""
+        """Return a tiny status summary suitable for embedding inside `skydyve status`."""
         with self._lock:
             if self._prune_launched_locked():
                 self._save_session()

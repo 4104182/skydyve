@@ -10,9 +10,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-from skylin.backends.base import BackendError
-from skylin.backends.x11 import X11Backend
-from skylin.config import DEFAULT_A11Y_ENV, load_settings
+from skydyve.backends.base import BackendError
+from skydyve.backends.x11 import X11Backend
+from skydyve.config import DEFAULT_A11Y_ENV, load_settings
 
 
 def _is_display_free(num: int) -> bool:

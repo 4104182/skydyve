@@ -9,15 +9,15 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from skylin.__main__ import _build_parser
-from skylin.a11y.snapshot import RefEntry, SnapshotManager
-from skylin.a11y.tree import WindowInfo, grab_node_focus
-from skylin.backends.x11 import X11Backend
-from skylin.installer import _patch_codex_toml
-from skylin.memory import SessionMemory
-from skylin.protocol import compute_tool_timeout
-from skylin.tools import SkyLinEngine
-from skylin.user_guard import UserPriorityGuard
+from skydyve.__main__ import _build_parser
+from skydyve.a11y.snapshot import RefEntry, SnapshotManager
+from skydyve.a11y.tree import WindowInfo, grab_node_focus
+from skydyve.backends.x11 import X11Backend
+from skydyve.installer import _patch_codex_toml
+from skydyve.memory import SessionMemory
+from skydyve.protocol import compute_tool_timeout
+from skydyve.tools import SkydyveEngine
+from skydyve.user_guard import UserPriorityGuard
 from test_snapshot import MockNode
 from test_user_guard import FakeBackend, FakeClock
 
@@ -30,8 +30,8 @@ class TestAuditFixes(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def _engine(self, backend: FakeBackend, user_guard: UserPriorityGuard) -> SkyLinEngine:
-        return SkyLinEngine(backend, user_guard=user_guard, memory=self._mem)
+    def _engine(self, backend: FakeBackend, user_guard: UserPriorityGuard) -> SkydyveEngine:
+        return SkydyveEngine(backend, user_guard=user_guard, memory=self._mem)
     def test_compute_tool_timeout(self) -> None:
         self.assertEqual(compute_tool_timeout("status", {}), 60.0)
         self.assertGreaterEqual(compute_tool_timeout("handoff", {}), 315.0)
@@ -186,10 +186,10 @@ class TestAuditFixes(unittest.TestCase):
     def test_patch_codex_toml_escapes_special_chars(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "config.toml"
-            cmd = '/home/u/my "quoted"\\bin/skylin'
+            cmd = '/home/u/my "quoted"\\bin/skydyve'
             self.assertTrue(_patch_codex_toml(cfg, cmd))
             content = cfg.read_text(encoding="utf-8")
-            self.assertIn(r'command = "/home/u/my \"quoted\"\\bin/skylin"', content)
+            self.assertIn(r'command = "/home/u/my \"quoted\"\\bin/skydyve"', content)
 
     def test_grab_node_focus_catches_direct_gerror(self) -> None:
         class BrokenAtspiNode:

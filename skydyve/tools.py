@@ -1,4 +1,4 @@
-"""Core SkyLin tools, schemas, launch preparation, and progressive fallback execution engine."""
+"""Core Skydyve tools, schemas, launch preparation, and progressive fallback execution engine."""
 
 from __future__ import annotations
 
@@ -15,9 +15,9 @@ from typing import Any
 
 from PIL import Image
 
-from skylin.a11y import ocr as ocr_mod
-from skylin.a11y.snapshot import RefEntry, SnapshotManager
-from skylin.a11y.tree import (
+from skydyve.a11y import ocr as ocr_mod
+from skydyve.a11y.snapshot import RefEntry, SnapshotManager
+from skydyve.a11y.tree import (
     focus_window,
     get_dbus_a11y_status,
     grab_node_focus,
@@ -38,26 +38,26 @@ from skylin.a11y.tree import (
     set_node_value,
     window_action,
 )
-from skylin.backends.base import BackendError, DesktopBackend
-from skylin.backends.overlay import (
+from skydyve.backends.base import BackendError, DesktopBackend
+from skydyve.backends.overlay import (
     compute_screenshot_diff,
     draw_coordinate_grid,
     draw_ref_labels,
 )
-from skylin.backends.uinput import can_type_ascii
-from skylin.browser_cdp import BrowserManager
-from skylin.config import (
+from skydyve.backends.uinput import can_type_ascii
+from skydyve.browser_cdp import BrowserManager
+from skydyve.config import (
     DEFAULT_A11Y_ENV,
     SCREENSHOTS_DIR,
     detect_session_type,
     ensure_dirs,
     load_settings,
 )
-from skylin.installer import check_mcp_setup
-from skylin.memory import SessionMemory
-from skylin.user_guard import UserActiveError, UserPriorityGuard
-from skylin.voice import VoiceManager
-from skylin.workspace import WorkspaceManager
+from skydyve.installer import check_mcp_setup
+from skydyve.memory import SessionMemory
+from skydyve.user_guard import UserActiveError, UserPriorityGuard
+from skydyve.voice import VoiceManager
+from skydyve.workspace import WorkspaceManager
 
 
 DESKTOP_SEARCH_DIRS: tuple[Path, ...] = (
@@ -191,7 +191,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "status",
         "description": (
-            "Report SkyLin health: session type (wayland/x11), daemon state, AT-SPI2 & "
+            "Report Skydyve health: session type (wayland/x11), daemon state, AT-SPI2 & "
             "org.a11y.Status state, optional Tesseract OCR availability, portal/PipeWire "
             "pairing status, active window (with /proc info), and nextStep."
         ),
@@ -290,7 +290,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "workspace",
-        "description": "Manage SkyLin's isolated background virtual desktop (Xvfb + optional Openbox) with independent mouse, keyboard, and clipboard.",
+        "description": "Manage Skydyve's isolated background virtual desktop (Xvfb + optional Openbox) with independent mouse, keyboard, and clipboard.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -574,7 +574,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "handoff",
         "description": (
-            "Pause and notify the user (desktop notification with Continue button or `skylin resume`) "
+            "Pause and notify the user (desktop notification with Continue button or `skydyve resume`) "
             "for human-only steps like sudo passwords, 2FA, passkeys, or visual challenges."
         ),
         "inputSchema": {
@@ -590,7 +590,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "memory",
         "description": (
-            "Read or update SkyLin's persistent session memory and rolling redacted action "
+            "Read or update Skydyve's persistent session memory and rolling redacted action "
             "history (current task, launched windows, last tab, recent tool actions)."
         ),
         "inputSchema": {
@@ -673,7 +673,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "voice",
         "description": (
             "Opt-in agent-powered hands-free voice input and optimization (default mode='agent'). "
-            "SkyLin captures 16 kHz mono audio with RMS VAD and acoustic telemetry; the AI agent "
+            "Skydyve captures 16 kHz mono audio with RMS VAD and acoustic telemetry; the AI agent "
             "transcribes via MCP audio/wav blocks or audioPath, interprets intent with memory and "
             "desktop context, logs via 'resolve', and tunes VAD via 'calibrate'/'configure'. "
             "Always backgroundSafe=true so the user can keep using their mouse and keyboard."
@@ -708,7 +708,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "id": {"type": "string", "description": "Utterance id for action='resolve'."},
                 "transcript": {"type": "string", "description": "Agent transcript for action='resolve'."},
                 "intent": {"type": "string", "description": "Agent-inferred intent for action='resolve'."},
-                "tool": {"type": "string", "description": "Optional SkyLin tool to execute in action='resolve'."},
+                "tool": {"type": "string", "description": "Optional Skydyve tool to execute in action='resolve'."},
                 "args": {"type": "object", "description": "Optional tool arguments for action='resolve'."},
                 "timeout": {"type": "number", "default": 8.0},
                 "maxDuration": {"type": "number"},
@@ -749,8 +749,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
-class SkyLinEngine:
-    """Stateful execution engine hosted inside the SkyLin daemon."""
+class SkydyveEngine:
+    """Stateful execution engine hosted inside the Skydyve daemon."""
 
     def __init__(
         self,
@@ -818,7 +818,7 @@ class SkyLinEngine:
 
     def _mark_if_foreground(self, use_ws: bool) -> None:
         if not use_ws:
-            self.user_guard.mark_skylin_input()
+            self.user_guard.mark_skydyve_input()
 
     def _should_record(self, name: str, params: dict[str, Any]) -> bool:
         if name in ("status", "memory", "run_steps"):
@@ -944,7 +944,7 @@ class SkyLinEngine:
         if not next_step and mcp_status.get("missing"):
             missing_list = ", ".join(mcp_status["missing"])
             next_step = (
-                f"Run `skylin mcp-setup` to register SkyLin MCP for ({missing_list}), "
+                f"Run `skydyve mcp-setup` to register Skydyve MCP for ({missing_list}), "
                 "then reload/restart your AI client so MCP tools load."
             )
         if not next_step and not ocr_ok:

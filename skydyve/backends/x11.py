@@ -11,9 +11,9 @@ from typing import Any, Callable
 
 from PIL import Image
 
-from skylin.backends.base import BackendError, DesktopBackend
-from skylin.backends.keys import to_xdotool_combo
-from skylin.config import SCREENSHOTS_DIR, ensure_dirs
+from skydyve.backends.base import BackendError, DesktopBackend
+from skydyve.backends.keys import to_xdotool_combo
+from skydyve.config import SCREENSHOTS_DIR, ensure_dirs
 
 _XDO_BUTTONS = {
     "left": "1",
@@ -293,7 +293,7 @@ class X11Backend(DesktopBackend):
     ) -> bool:
         try:
             subprocess.Popen(
-                ["notify-send", "-u", "critical", "SkyLin — Action Required", message],
+                ["notify-send", "-u", "critical", "Skydyve — Action Required", message],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )

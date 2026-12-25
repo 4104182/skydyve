@@ -1,4 +1,4 @@
-"""Background SkyLin daemon hosting the GLib MainLoop, portal session, and Unix socket RPC."""
+"""Background Skydyve daemon hosting the GLib MainLoop, portal session, and Unix socket RPC."""
 
 from __future__ import annotations
 
@@ -9,10 +9,10 @@ import socketserver
 import threading
 from typing import Any
 
-from skylin.a11y.tree import enable_dbus_a11y_status
-from skylin.backends import create_backend
-from skylin.config import PID_PATH, SOCKET_PATH, ensure_dirs, load_settings, set_process_name
-from skylin.tools import SkyLinEngine
+from skydyve.a11y.tree import enable_dbus_a11y_status
+from skydyve.backends import create_backend
+from skydyve.config import PID_PATH, SOCKET_PATH, ensure_dirs, load_settings, set_process_name
+from skydyve.tools import SkydyveEngine
 
 try:
     import gi
@@ -28,12 +28,12 @@ class _UnixJSONRPCServer(socketserver.ThreadingMixIn, socketserver.UnixStreamSer
     allow_reuse_address = True
 
 
-class SkyLinDaemon:
+class SkydyveDaemon:
     """Runs the persistent desktop automation daemon."""
 
     def __init__(self) -> None:
         self.backend = create_backend()
-        self.engine = SkyLinEngine(self.backend)
+        self.engine = SkydyveEngine(self.backend)
         self._loop: Any = GLib.MainLoop() if GLib is not None else None
         self._stop_event = threading.Event()
         self._server: _UnixJSONRPCServer | None = None
@@ -160,5 +160,5 @@ class SkyLinDaemon:
 
 
 def run_daemon() -> None:
-    """Entry point for `skylin serve`."""
-    SkyLinDaemon().serve_forever()
+    """Entry point for `skydyve serve`."""
+    SkydyveDaemon().serve_forever()

@@ -5,8 +5,8 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
-from skylin.a11y.tree import is_chromium_or_electron
-from skylin.tools import parse_desktop_exec, prepare_launch_spec
+from skydyve.a11y.tree import is_chromium_or_electron
+from skydyve.tools import parse_desktop_exec, prepare_launch_spec
 
 
 class TestLaunch(unittest.TestCase):

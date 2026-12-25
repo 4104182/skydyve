@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from skylin.backends.keys import (
+from skydyve.backends.keys import (
     char_to_keysym,
     parse_key_combo,
     resolve_keysym,

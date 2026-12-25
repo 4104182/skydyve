@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from skylin.backends.base import DesktopBackend
-from skylin.backends.wayland_portal import WaylandPortalBackend
-from skylin.backends.x11 import X11Backend
-from skylin.config import detect_session_type
+from skydyve.backends.base import DesktopBackend
+from skydyve.backends.wayland_portal import WaylandPortalBackend
+from skydyve.backends.x11 import X11Backend
+from skydyve.config import detect_session_type
 
 
 def create_backend(session_type: str | None = None) -> DesktopBackend:

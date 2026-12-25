@@ -10,11 +10,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from skylin.__main__ import _build_parser
-from skylin.memory import SessionMemory
-from skylin.a11y.snapshot import RefEntry
-from skylin.backends.base import BackendError
-from skylin.backends.uinput import (
+from skydyve.__main__ import _build_parser
+from skydyve.memory import SessionMemory
+from skydyve.a11y.snapshot import RefEntry
+from skydyve.backends.base import BackendError
+from skydyve.backends.uinput import (
     EV_ABS,
     EV_KEY,
     EV_REL,
@@ -27,15 +27,15 @@ from skylin.backends.uinput import (
     encode_uinput_setup,
     resolve_evdev_key,
 )
-from skylin.backends.wayland_portal import (
+from skydyve.backends.wayland_portal import (
     PortalCancelledError,
     WaylandPortalBackend,
     _is_session_invalid_error,
 )
-from skylin.backends.x11 import X11Backend
-from skylin.tools import SkyLinEngine
-from skylin.user_guard import UserPriorityGuard
-from skylin.workspace import WorkspaceManager
+from skydyve.backends.x11 import X11Backend
+from skydyve.tools import SkydyveEngine
+from skydyve.user_guard import UserPriorityGuard
+from skydyve.workspace import WorkspaceManager
 from test_user_guard import FakeBackend, FakeClock
 
 
@@ -60,7 +60,7 @@ class _BgMockNode:
 
 class TestOsAccess(unittest.TestCase):
     def test_uinput_structs_and_key_mapping(self) -> None:
-        setup = encode_uinput_setup("SkyLin Test")
+        setup = encode_uinput_setup("Skydyve Test")
         abs_setup = encode_uinput_abs_setup(0, 32767)
         ev = encode_input_event(EV_KEY, 28, 1)
         self.assertEqual(len(setup), UINPUT_SETUP_SIZE)
@@ -70,7 +70,7 @@ class TestOsAccess(unittest.TestCase):
         self.assertEqual(resolve_evdev_key("Return"), (28, False))
         self.assertEqual(resolve_evdev_key("A"), (30, True))
         self.assertEqual(resolve_evdev_key("plus"), (13, True))
-        self.assertTrue(can_type_ascii("Hello, SkyLin 123!"))
+        self.assertTrue(can_type_ascii("Hello, Skydyve 123!"))
         self.assertFalse(can_type_ascii("hello — world"))
 
     def test_uinput_mocked_fd_writes_events(self) -> None:
@@ -78,7 +78,7 @@ class TestOsAccess(unittest.TestCase):
         dev = UInputDevice(path="/dev/null", setup_delay=0.0)
         dev._kbd_rel_fd = 10
         dev._abs_fd = 11
-        with patch("skylin.backends.uinput.os.write", side_effect=lambda fd, b: (writes.append((fd, b)), len(b))[1]):
+        with patch("skydyve.backends.uinput.os.write", side_effect=lambda fd, b: (writes.append((fd, b)), len(b))[1]):
             dev.move_abs(960, 540, 1920, 1080)
             dev.move_rel(10, -5)
             dev.button("left", True)
@@ -136,7 +136,7 @@ class TestOsAccess(unittest.TestCase):
         backend._bus = MagicMock()
         backend._appsink = MagicMock()
 
-        with patch("skylin.backends.wayland_portal.shutil.which", return_value=None):
+        with patch("skydyve.backends.wayland_portal.shutil.which", return_value=None):
             with patch.object(backend, "connect", return_value={"connected": False}):
                 with self.assertRaises(BackendError):
                     backend.screenshot()
@@ -177,7 +177,7 @@ class TestOsAccess(unittest.TestCase):
         busy_guard = UserPriorityGuard(idle_provider=lambda: 50, clock=FakeClock(), yield_wait_seconds=0.0)
         with tempfile.TemporaryDirectory() as tmp:
             mem = SessionMemory(Path(tmp) / "h.jsonl", Path(tmp) / "s.json")
-            engine = SkyLinEngine(fg_backend, user_guard=busy_guard, workspace=ws, memory=mem)
+            engine = SkydyveEngine(fg_backend, user_guard=busy_guard, workspace=ws, memory=mem)
 
             node = _BgMockNode()
             engine.snapshots.refs["w1"] = {
@@ -306,8 +306,8 @@ class TestOsAccess(unittest.TestCase):
             backend._bus = MagicMock()
             return backend.status()
 
-        with patch("skylin.backends.wayland_portal.load_restore_token", return_value="tok-123"), patch(
-            "skylin.backends.wayland_portal.uinput_available", return_value=False
+        with patch("skydyve.backends.wayland_portal.load_restore_token", return_value="tok-123"), patch(
+            "skydyve.backends.wayland_portal.uinput_available", return_value=False
         ), patch.object(backend, "connect", side_effect=fake_connect), patch.object(
             backend, "_get_uinput", return_value=None
         ):
@@ -337,16 +337,16 @@ class TestOsAccess(unittest.TestCase):
             self.assertFalse(backend._connected)
 
     def test_daemon_on_demand_skips_startup_connect_and_releases_after_pair(self) -> None:
-        from skylin.daemon import SkyLinDaemon
+        from skydyve.daemon import SkydyveDaemon
 
         fake_backend = MagicMock()
         fake_backend.connect.return_value = {"connected": True, "sessionType": "wayland"}
         fake_backend.release_session.return_value = True
 
-        with patch("skylin.daemon.create_backend", return_value=fake_backend), patch(
-            "skylin.daemon.load_settings", return_value={"remoteAccessOnDemand": True}
-        ), patch("skylin.daemon.SkyLinEngine"):
-            daemon = SkyLinDaemon()
+        with patch("skydyve.daemon.create_backend", return_value=fake_backend), patch(
+            "skydyve.daemon.load_settings", return_value={"remoteAccessOnDemand": True}
+        ), patch("skydyve.daemon.SkydyveEngine"):
+            daemon = SkydyveDaemon()
             self.assertFalse(daemon._start_background_reconnect())
             fake_backend.connect.assert_not_called()
 
@@ -405,8 +405,8 @@ class TestOsAccess(unittest.TestCase):
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         code = (
             f"import json, sys; sys.path.insert(0, {repo_root!r}); "
-            "from skylin.config import set_process_name; "
-            "ok = set_process_name('SkyLin'); "
+            "from skydyve.config import set_process_name; "
+            "ok = set_process_name('Skydyve'); "
             "comm = open('/proc/self/comm').read().strip(); "
             "cmdline = open('/proc/self/cmdline', 'rb').read().split(b'\\0')[0].decode(); "
             "prg = None; "
@@ -416,7 +416,7 @@ class TestOsAccess(unittest.TestCase):
             "print(json.dumps({'ok': ok, 'comm': comm, 'argv0': cmdline, 'prg': prg}))"
         )
         proc = subprocess.Popen(
-            ["SkyLin", "-c", code],
+            ["Skydyve", "-c", code],
             executable=sys.executable,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -428,10 +428,10 @@ class TestOsAccess(unittest.TestCase):
 
         info = json.loads(out.strip())
         self.assertTrue(info["ok"])
-        self.assertEqual(info["comm"], "SkyLin")
-        self.assertEqual(info["argv0"], "SkyLin")
+        self.assertEqual(info["comm"], "Skydyve")
+        self.assertEqual(info["argv0"], "Skydyve")
         if info["prg"] is not None:
-            self.assertEqual(info["prg"], "SkyLin")
+            self.assertEqual(info["prg"], "Skydyve")
 
 
 if __name__ == "__main__":

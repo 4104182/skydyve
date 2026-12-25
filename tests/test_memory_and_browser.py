@@ -14,19 +14,19 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from skylin.__main__ import _build_parser
-from skylin.a11y import tree as tree_mod
-from skylin.a11y.snapshot import RefEntry
-from skylin.backends.base import DesktopBackend
-from skylin.backends.x11 import X11Backend
-from skylin.browser_cdp import BrowserManager, decode_ws_frame, encode_ws_frame
-from skylin.config import set_process_name
-from skylin.mcp_server import SERVER_INSTRUCTIONS, handle_message
-from skylin.memory import SessionMemory
-from skylin.protocol import DaemonClient
-from skylin.tools import SkyLinEngine
-from skylin.user_guard import UserPriorityGuard
-from skylin.voice import (
+from skydyve.__main__ import _build_parser
+from skydyve.a11y import tree as tree_mod
+from skydyve.a11y.snapshot import RefEntry
+from skydyve.backends.base import DesktopBackend
+from skydyve.backends.x11 import X11Backend
+from skydyve.browser_cdp import BrowserManager, decode_ws_frame, encode_ws_frame
+from skydyve.config import set_process_name
+from skydyve.mcp_server import SERVER_INSTRUCTIONS, handle_message
+from skydyve.memory import SessionMemory
+from skydyve.protocol import DaemonClient
+from skydyve.tools import SkydyveEngine
+from skydyve.user_guard import UserPriorityGuard
+from skydyve.voice import (
     CHUNK_BYTES,
     VoiceManager,
     calibrate_microphone,
@@ -93,7 +93,7 @@ class _FakeWS:
             expr = p.get("expression", "")
             if "readyState" in expr:
                 return {"result": {"value": {"ready": "complete", "title": "Example", "url": "https://example.com"}}}
-            if "data-skylin-ref" in expr and "querySelectorAll" in expr:
+            if "data-skydyve-ref" in expr and "querySelectorAll" in expr:
                 return {
                     "result": {
                         "value": {
@@ -147,13 +147,13 @@ class TestSessionMemory(unittest.TestCase):
                 mem.record("click", {"ref": f"e{i}"}, {"ok": True})
             self.assertEqual(len(mem.list_events(limit=50)), 12)
 
-            mem.set_task("Verify SkyLin memory", window="w2", note="Step 1 done")
+            mem.set_task("Verify Skydyve memory", window="w2", note="Step 1 done")
             mem.track_launch("baobab", os.getpid(), window={"id": "w9", "app": "baobab", "title": "Disk"})
 
             # Reload from disk
             reloaded = SessionMemory(history_path=hpath, session_path=spath, max_entries=12)
             summary = reloaded.summary(limit=5)
-            self.assertEqual(summary["currentTask"], "Verify SkyLin memory")
+            self.assertEqual(summary["currentTask"], "Verify Skydyve memory")
             self.assertEqual(summary["lastWindow"]["id"], "w9")
             self.assertEqual(len(summary["launchedWindows"]), 1)
             self.assertEqual(summary["historyCount"], 12)
@@ -177,8 +177,8 @@ class TestSessionMemory(unittest.TestCase):
                 idle_threshold_ms=2000,
                 yield_wait_seconds=0.0,
             )
-            engine = SkyLinEngine(_DummyBackend(), user_guard=active_guard, memory=mem)
-            with patch("skylin.tools.list_windows_and_app_count", return_value=([], 0)):
+            engine = SkydyveEngine(_DummyBackend(), user_guard=active_guard, memory=mem)
+            with patch("skydyve.tools.list_windows_and_app_count", return_value=([], 0)):
                 st = engine.dispatch("status", {})
             self.assertIn("memory", st)
             self.assertIn("browser", st)
@@ -265,7 +265,7 @@ class TestBrowserCDP(unittest.TestCase):
                 http_json=lambda url, **_: {"Browser": "Chrome"} if "/json/version" in url else [],
             )
             fake_voice = VoiceManager(which=lambda _b: "/usr/bin/pw-record")
-            engine = SkyLinEngine(
+            engine = SkydyveEngine(
                 _DummyBackend(),
                 user_guard=active_guard,
                 memory=mem,
@@ -313,10 +313,10 @@ class TestX11ClipboardAndDocs(unittest.TestCase):
         readme = (root / "README.md").read_text(encoding="utf-8")
 
         self.assertIn("Step 0: MCP Setup & Load Gate", skill)
-        self.assertIn("skylin mcp-setup", skill)
+        self.assertIn("skydyve mcp-setup", skill)
         self.assertIn("Simultaneous Voice Mode & User Reminder", skill)
         self.assertIn("Always remind the user", skill)
-        self.assertIn("skylin voice", readme)
+        self.assertIn("skydyve voice", readme)
         self.assertIn("Voice Mode", SERVER_INSTRUCTIONS)
         self.assertIn("Always remind the user", SERVER_INSTRUCTIONS)
 
@@ -466,8 +466,8 @@ class TestVoice(unittest.TestCase):
             self.assertIn("audio", [c["type"] for c in r_always["result"]["content"]])
 
     def test_wake_word_and_command_parser(self) -> None:
-        self.assertEqual(strip_wake_word("Hey SkyLin, pause music", wake_word="skylin"), (True, "pause music"))
-        self.assertEqual(strip_wake_word("pause music", wake_word="skylin"), (False, "pause music"))
+        self.assertEqual(strip_wake_word("Hey Skydyve, pause music", wake_word="skydyve"), (True, "pause music"))
+        self.assertEqual(strip_wake_word("pause music", wake_word="skydyve"), (False, "pause music"))
 
         self.assertEqual(parse_voice_command("pause")["tool"], "actions")
         self.assertEqual(parse_voice_command("go to example dot com")["tool"], "browser")
@@ -513,10 +513,10 @@ class TestVoice(unittest.TestCase):
         self.assertEqual(br.action, "navigate")
         self.assertEqual(br.target, "https://example.com")
         self.assertTrue(br.headed)
-        vo = parser.parse_args(["voice", "start", "--wake-word", "skylin", "--auto-dispatch"])
+        vo = parser.parse_args(["voice", "start", "--wake-word", "skydyve", "--auto-dispatch"])
         self.assertEqual(vo.command, "voice")
         self.assertEqual(vo.action, "start")
-        self.assertEqual(vo.wake_word, "skylin")
+        self.assertEqual(vo.wake_word, "skydyve")
         self.assertTrue(vo.auto_dispatch)
 
         vcal = parser.parse_args(["voice", "calibrate", "--duration", "1.5", "--no-apply", "--persist"])
@@ -632,7 +632,7 @@ class TestPerformanceOptimizations(unittest.TestCase):
             t = threading.Thread(target=serve, daemon=True)
             t.start()
 
-            with patch("skylin.protocol.SOCKET_PATH", sock_path):
+            with patch("skydyve.protocol.SOCKET_PATH", sock_path):
                 client = DaemonClient(auto_start=False)
                 self.assertEqual(client.call("ping"), {"echo": "ping"})
                 self.assertEqual(client.call("tool"), {"echo": "tool"})
@@ -641,7 +641,7 @@ class TestPerformanceOptimizations(unittest.TestCase):
             self.assertEqual(accepted["count"], 1)
 
     def test_set_process_name_without_glib_fast_path(self) -> None:
-        self.assertIsInstance(set_process_name("SkyLin", with_glib=False), bool)
+        self.assertIsInstance(set_process_name("Skydyve", with_glib=False), bool)
 
 
 if __name__ == "__main__":

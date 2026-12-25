@@ -3,7 +3,7 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "skylin"
+name = "skydyve"
 version = "0.1.0"
 description = "Linux desktop automation CLI, background daemon, and MCP server"
 readme = "README.md"
@@ -11,7 +11,7 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.scripts]
-skylin = "skylin.__main__:main"
+skydyve = "skydyve.__main__:main"
 
 [tool.setuptools.packages.find]
-include = ["skylin*"]
+include = ["skydyve*"]

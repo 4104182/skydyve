@@ -1,4 +1,4 @@
-"""Zero-dependency stdio MCP JSON-RPC 2.0 server for SkyLin."""
+"""Zero-dependency stdio MCP JSON-RPC 2.0 server for Skydyve."""
 
 from __future__ import annotations
 
@@ -8,17 +8,17 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
-from skylin import __version__
-from skylin.config import set_process_name
-from skylin.protocol import DaemonClient, compute_tool_timeout, send_request
-from skylin.tools import TOOL_SCHEMAS
+from skydyve import __version__
+from skydyve.config import set_process_name
+from skydyve.protocol import DaemonClient, compute_tool_timeout, send_request
+from skydyve.tools import TOOL_SCHEMAS
 
-SKILL_URI = "skill://skylin/SKILL.md"
+SKILL_URI = "skill://skydyve/SKILL.md"
 MAX_INLINE_AUDIO_BYTES = 5 * 1024 * 1024
 SERVER_INSTRUCTIONS = (
-    "SkyLin controls the user's real Linux desktop and headless background browsers. "
-    "Read skill://skylin/SKILL.md first. Always prefer SkyLin MCP tools first (use the "
-    "`skylin` CLI only as fallback). Call `memory` (or inspect `status.memory`) to recall "
+    "Skydyve controls the user's real Linux desktop and headless background browsers. "
+    "Read skill://skydyve/SKILL.md first. Always prefer Skydyve MCP tools first (use the "
+    "`skydyve` CLI only as fallback). Call `memory` (or inspect `status.memory`) to recall "
     "recent actions, launched windows/tabs, and the current task. For web pages and browser "
     "automation, use `browser` (background-safe CDP — zero mouse/focus interference, never "
     "yields when the user moves the mouse). For native desktop apps, follow the hierarchy: "
@@ -27,8 +27,8 @@ SERVER_INSTRUCTIONS = (
     "(2) `workspace` / `launch { background: true }` for isolated Xvfb background apps, "
     "(3) foreground input only when needed (if `yieldedToUser: true`, stop and wait or "
     "switch to background tools), (4) `screenshot` strictly as a last resort. "
-    "Always remind the user that they can use SkyLin Voice Mode (`voice` tool or "
-    "`skylin voice`) for hands-free simultaneous operation while using their mouse and keyboard. "
+    "Always remind the user that they can use Skydyve Voice Mode (`voice` tool or "
+    "`skydyve voice`) for hands-free simultaneous operation while using their mouse and keyboard. "
     "You (the AI agent) power and optimize Voice Mode: `voice` captures audio plus acoustic "
     "telemetry, and you transcribe via the attached MCP audio block or `audioPath`, interpret "
     "intent with `memory` and desktop context, log via `voice { action: 'resolve' }`, and tune "
@@ -45,7 +45,7 @@ def load_skill_markdown() -> str:
     path = _skill_path()
     if path.is_file():
         return path.read_text(encoding="utf-8")
-    return "# SkyLin\n\nLinux desktop automation MCP server.\n"
+    return "# Skydyve\n\nLinux desktop automation MCP server.\n"
 
 
 def _resolve_include_audio_pref(value: Any) -> str:
@@ -154,7 +154,7 @@ def handle_message(
                     "tools": {"listChanged": False},
                     "resources": {"listChanged": False},
                 },
-                "serverInfo": {"name": "skylin", "version": __version__},
+                "serverInfo": {"name": "skydyve", "version": __version__},
                 "instructions": SERVER_INSTRUCTIONS,
             },
         }
@@ -177,8 +177,8 @@ def handle_message(
                 "resources": [
                     {
                         "uri": SKILL_URI,
-                        "name": "skylin",
-                        "description": "How to understand, navigate, and automate a Linux desktop with SkyLin.",
+                        "name": "skydyve",
+                        "description": "How to understand, navigate, and automate a Linux desktop with Skydyve.",
                         "mimeType": "text/markdown",
                     }
                 ]

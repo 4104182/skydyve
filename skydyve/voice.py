@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from skylin.config import VOICE_DIR, ensure_dirs, load_settings, save_settings
+from skydyve.config import VOICE_DIR, ensure_dirs, load_settings, save_settings
 
 SAMPLE_RATE = 16000
 CHANNELS = 1
@@ -397,8 +397,8 @@ def detect_stt_backends(
     stt_url: str | None = None,
 ) -> dict[str, Any]:
     """Detect available local/configured speech-to-text backends (with audio-only fallback)."""
-    env_cmd = stt_command or os.environ.get("SKYLIN_STT_CMD")
-    env_url = stt_url or os.environ.get("SKYLIN_STT_URL")
+    env_cmd = stt_command or os.environ.get("SKYDYVE_STT_CMD")
+    env_url = stt_url or os.environ.get("SKYDYVE_STT_URL")
     available: list[str] = []
 
     if env_cmd:
@@ -425,8 +425,8 @@ def detect_stt_backends(
 
 
 def _transcribe_http(wav_path: Path, url: str, api_key: str | None = None) -> str:
-    boundary = f"----skylin-{uuid.uuid4().hex}"
-    model = os.environ.get("SKYLIN_STT_MODEL", "whisper-1")
+    boundary = f"----skydyve-{uuid.uuid4().hex}"
+    model = os.environ.get("SKYDYVE_STT_MODEL", "whisper-1")
     wav_bytes = wav_path.read_bytes()
     body = bytearray()
     body.extend(f"--{boundary}\r\n".encode("ascii"))
@@ -441,7 +441,7 @@ def _transcribe_http(wav_path: Path, url: str, api_key: str | None = None) -> st
     body.extend(f"\r\n--{boundary}--\r\n".encode("ascii"))
 
     headers = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
-    token = api_key or os.environ.get("SKYLIN_STT_API_KEY")
+    token = api_key or os.environ.get("SKYDYVE_STT_API_KEY")
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, data=bytes(body), headers=headers, method="POST")
@@ -467,8 +467,8 @@ def transcribe_wav(
     """Transcribe a WAV file using the best detected STT backend, or return audio-only fallback."""
     path = Path(wav_path)
     info = detect_stt_backends(which=which, stt_command=stt_command, stt_url=stt_url)
-    env_cmd = stt_command or os.environ.get("SKYLIN_STT_CMD")
-    env_url = stt_url or os.environ.get("SKYLIN_STT_URL")
+    env_cmd = stt_command or os.environ.get("SKYDYVE_STT_CMD")
+    env_url = stt_url or os.environ.get("SKYDYVE_STT_URL")
 
     # 1. Custom command template (supports {file} placeholder or appends path)
     if env_cmd:
@@ -491,7 +491,7 @@ def transcribe_wav(
     # 2. whisper-cli / whisper-cpp / whisper CLIs
     for binary in ("whisper-cli", "whisper-cpp"):
         if which(binary):
-            model = os.environ.get("SKYLIN_WHISPER_MODEL", "")
+            model = os.environ.get("SKYDYVE_WHISPER_MODEL", "")
             cmd = [binary, "-f", str(path), "-nt"]
             if model:
                 cmd.extend(["-m", model])
@@ -531,7 +531,7 @@ def transcribe_wav(
         try:
             from faster_whisper import WhisperModel  # type: ignore
 
-            model_size = os.environ.get("SKYLIN_WHISPER_MODEL", "base.en")
+            model_size = os.environ.get("SKYDYVE_WHISPER_MODEL", "base.en")
             model = WhisperModel(model_size, device="cpu", compute_type="int8")
             segments, _ = model.transcribe(str(path), beam_size=1)
             text = " ".join(seg.text.strip() for seg in segments).strip()
@@ -578,13 +578,13 @@ def transcribe_wav(
         "availableBackends": info["available"],
         "hint": (
             "No local STT engine is installed. Pass audioPath directly to a multimodal agent, "
-            "or set SKYLIN_STT_CMD / SKYLIN_STT_URL, or install whisper-cli / faster-whisper."
+            "or set SKYDYVE_STT_CMD / SKYDYVE_STT_URL, or install whisper-cli / faster-whisper."
         ),
     }
 
 
 def strip_wake_word(text: str, wake_word: str | None = None) -> tuple[bool, str]:
-    """Strip an optional wake word prefix (e.g. 'skylin', 'hey skylin').
+    """Strip an optional wake word prefix (e.g. 'skydyve', 'hey skydyve').
 
     Returns (matched, cleaned_text). When wake_word is None/empty, always matches.
     """
@@ -611,7 +611,7 @@ def _normalize_spoken_url(raw: str) -> str:
 
 
 def parse_voice_command(text: str, *, wake_word: str | None = None) -> dict[str, Any]:
-    """Parse a spoken phrase into a deterministic background-first SkyLin tool call or agent prompt."""
+    """Parse a spoken phrase into a deterministic background-first Skydyve tool call or agent prompt."""
     matched, cleaned = strip_wake_word(text, wake_word=wake_word)
     if not matched or not cleaned:
         return {"kind": "ignored", "matchedWakeWord": matched, "text": cleaned}
@@ -624,7 +624,7 @@ def parse_voice_command(text: str, *, wake_word: str | None = None) -> dict[str,
     if any(p in low for p in ("what did you do", "what are you doing", "show history", "memory summary", "recent actions")):
         return {"kind": "tool", "tool": "memory", "args": {"action": "summary"}, "text": cleaned}
 
-    if low in ("status", "skylin status", "check status"):
+    if low in ("status", "skydyve status", "check status"):
         return {"kind": "tool", "tool": "status", "args": {}, "text": cleaned}
 
     # Media controls via background-safe MPRIS D-Bus
@@ -837,11 +837,11 @@ class VoiceManager:
             "optimizationHints": hints,
             "recommendedFlow": (
                 "Listen to the attached MCP audio block or read audioPath, interpret the user's "
-                "intent with memory + desktop/browser context, execute background-first SkyLin tools, "
+                "intent with memory + desktop/browser context, execute background-first Skydyve tools, "
                 "and call voice { action: 'resolve', id, transcript, intent } to log the utterance."
                 if transcript is None
                 else "Interpret the transcript with memory + desktop/browser context, execute "
-                "background-first SkyLin tools, and optionally tune VAD via voice configure."
+                "background-first Skydyve tools, and optionally tune VAD via voice configure."
             ),
         }
 
@@ -1164,7 +1164,7 @@ class VoiceManager:
             self._stop_event.clear()
             self._last_error = None
             self._listening = True
-            self._thread = threading.Thread(target=self._listen_loop, name="skylin-voice", daemon=True)
+            self._thread = threading.Thread(target=self._listen_loop, name="skydyve-voice", daemon=True)
             self._thread.start()
         return {**self.status(), "started": True}
 
@@ -1208,7 +1208,7 @@ class VoiceManager:
         }
 
     def command(self, text: str, *, execute: bool = True, wake_word: str | None = None) -> dict[str, Any]:
-        """Route a transcribed or agent-supplied voice command through SkyLin's parser."""
+        """Route a transcribed or agent-supplied voice command through Skydyve's parser."""
         cleaned = (text or "").strip()
         if not cleaned:
             raise ValueError("Provide non-empty `text` for voice command.")

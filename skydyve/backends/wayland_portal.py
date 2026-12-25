@@ -14,10 +14,10 @@ from typing import Any, Callable, Iterator
 
 from PIL import Image
 
-from skylin.backends.base import BackendError, DesktopBackend
-from skylin.backends.keys import char_to_keysym, parse_key_combo, resolve_keysym
-from skylin.backends.uinput import UInputDevice, can_type_ascii, uinput_available
-from skylin.config import (
+from skydyve.backends.base import BackendError, DesktopBackend
+from skydyve.backends.keys import char_to_keysym, parse_key_combo, resolve_keysym
+from skydyve.backends.uinput import UInputDevice, can_type_ascii, uinput_available
+from skydyve.config import (
     SCREENSHOTS_DIR,
     ensure_dirs,
     load_restore_token,
@@ -307,7 +307,7 @@ class WaylandPortalBackend(DesktopBackend):
                     "needsPairing": True,
                     "hasRestoreToken": False,
                     "nextStep": (
-                        "Run `skylin pair` (or `skylin install`) and approve the Ubuntu GNOME "
+                        "Run `skydyve pair` (or `skydyve install`) and approve the Ubuntu GNOME "
                         "Remote Desktop / Screen Sharing prompt once."
                     ),
                 }
@@ -329,7 +329,7 @@ class WaylandPortalBackend(DesktopBackend):
                     "hasRestoreToken": bool(load_restore_token()),
                     "error": str(exc),
                     "nextStep": (
-                        "Run `skylin pair` when ready to re-authorize Wayland Remote Desktop."
+                        "Run `skydyve pair` when ready to re-authorize Wayland Remote Desktop."
                     ),
                 }
             except Exception as exc:
@@ -342,7 +342,7 @@ class WaylandPortalBackend(DesktopBackend):
                     "hasRestoreToken": bool(load_restore_token()),
                     "error": str(exc),
                     "nextStep": (
-                        "Run `skylin pair` to re-authorize the Wayland Remote Desktop portal."
+                        "Run `skydyve pair` to re-authorize the Wayland Remote Desktop portal."
                     ),
                 }
 
@@ -383,8 +383,8 @@ class WaylandPortalBackend(DesktopBackend):
         bus = self._ensure_bus()
 
         # 1. Create RemoteDesktop session
-        handle_tok = f"skylin_{uuid.uuid4().hex[:12]}"
-        session_tok = f"skylin_sess_{uuid.uuid4().hex[:12]}"
+        handle_tok = f"skydyve_{uuid.uuid4().hex[:12]}"
+        session_tok = f"skydyve_sess_{uuid.uuid4().hex[:12]}"
         code, res = self._portal_call_and_wait(
             RD_IFACE,
             "CreateSession",
@@ -432,7 +432,7 @@ class WaylandPortalBackend(DesktopBackend):
         )
 
         # 2. SelectDevices (persistence options live ONLY here per FreeDesktop spec)
-        handle_tok = f"skylin_{uuid.uuid4().hex[:12]}"
+        handle_tok = f"skydyve_{uuid.uuid4().hex[:12]}"
         dev_opts: dict[str, Any] = {
             "handle_token": GLib.Variant("s", handle_tok),
             "types": GLib.Variant("u", 7),  # keyboard + pointer + touchscreen
@@ -451,7 +451,7 @@ class WaylandPortalBackend(DesktopBackend):
             raise BackendError(f"RemoteDesktop.SelectDevices failed (code={code})")
 
         # 3. ScreenCast.SelectSources (NO persist_mode / restore_token here)
-        handle_tok = f"skylin_{uuid.uuid4().hex[:12]}"
+        handle_tok = f"skydyve_{uuid.uuid4().hex[:12]}"
         sc_opts: dict[str, Any] = {
             "handle_token": GLib.Variant("s", handle_tok),
             "types": GLib.Variant("u", 1),  # monitor
@@ -469,7 +469,7 @@ class WaylandPortalBackend(DesktopBackend):
             raise BackendError(f"ScreenCast.SelectSources failed (code={code})")
 
         # 4. Start combined session (shows prompt only when no valid restore_token exists)
-        handle_tok = f"skylin_{uuid.uuid4().hex[:12]}"
+        handle_tok = f"skydyve_{uuid.uuid4().hex[:12]}"
         code, res = self._portal_call_and_wait(
             RD_IFACE,
             "Start",
@@ -660,7 +660,7 @@ class WaylandPortalBackend(DesktopBackend):
         if self._connected and self._granted_devices == 0 and not has_uinput:
             info["needsPairing"] = True
             info["nextStep"] = (
-                "Re-run `skylin pair` and enable 'Allow remote interaction' in the GNOME prompt."
+                "Re-run `skydyve pair` and enable 'Allow remote interaction' in the GNOME prompt."
             )
         elif not self._connected:
             if standby:
@@ -671,12 +671,12 @@ class WaylandPortalBackend(DesktopBackend):
                     info["error"] = self._last_error
                 if has_uinput:
                     info["nextStep"] = (
-                        "Kernel /dev/uinput input is active. Run `skylin pair` only if you need "
+                        "Kernel /dev/uinput input is active. Run `skydyve pair` only if you need "
                         "Wayland ScreenCast screenshots or OCR fallback."
                     )
                 else:
                     info["nextStep"] = (
-                        "Run `skylin pair` (or `skylin install`) and approve the Ubuntu GNOME "
+                        "Run `skydyve pair` (or `skydyve install`) and approve the Ubuntu GNOME "
                         "Remote Desktop / Screen Sharing prompt once."
                     )
         return info
@@ -686,7 +686,7 @@ class WaylandPortalBackend(DesktopBackend):
             self.connect(interactive=False)
         if not self._connected or self._bus is None or not self._session_handle or self._stream_id is None:
             raise BackendError(
-                "Wayland portal is not paired yet. Run `skylin pair` (or `skylin install`) "
+                "Wayland portal is not paired yet. Run `skydyve pair` (or `skydyve install`) "
                 "and approve the GNOME Remote Desktop prompt once."
             )
         return self._bus, self._session_handle, self._stream_id
@@ -700,7 +700,7 @@ class WaylandPortalBackend(DesktopBackend):
         if self._granted_devices == 0:
             raise BackendError(
                 "Wayland RemoteDesktop session has no input devices granted. "
-                "Re-run `skylin pair` and enable 'Allow remote interaction'."
+                "Re-run `skydyve pair` and enable 'Allow remote interaction'."
             )
         try:
             bus.call_sync(
@@ -724,12 +724,12 @@ class WaylandPortalBackend(DesktopBackend):
             if not self._connected or self._bus is None or not self._session_handle or self._stream_id is None:
                 raise BackendError(
                     "Wayland RemoteDesktop session was closed or expired. "
-                    "Run `skylin pair` once to reconnect."
+                    "Run `skydyve pair` once to reconnect."
                 ) from exc
             if self._granted_devices == 0:
                 raise BackendError(
                     "Reconnected Wayland session has no input devices granted. "
-                    "Re-run `skylin pair` and enable 'Allow remote interaction'."
+                    "Re-run `skydyve pair` and enable 'Allow remote interaction'."
                 ) from exc
             self._bus.call_sync(
                 PORTAL_BUS,
@@ -1001,7 +1001,7 @@ class WaylandPortalBackend(DesktopBackend):
                     if not self._connected or not self._check_stream_alive_locked():
                         raise BackendError(
                             "Wayland ScreenCast stream ended or session was closed. "
-                            "Run `skylin pair` once to reconnect."
+                            "Run `skydyve pair` once to reconnect."
                         )
                 if self._appsink is None:
                     raise BackendError("PipeWire capture pipeline is not running.")
@@ -1151,7 +1151,7 @@ class WaylandPortalBackend(DesktopBackend):
             bus = self._ensure_bus()
             self._ensure_notif_subscription()
             notif = {
-                "title": GLib.Variant("s", "SkyLin — Action Required"),
+                "title": GLib.Variant("s", "Skydyve — Action Required"),
                 "body": GLib.Variant("s", message),
                 "priority": GLib.Variant("s", "high"),
                 "default-action": GLib.Variant("s", "continue"),
@@ -1180,7 +1180,7 @@ class WaylandPortalBackend(DesktopBackend):
         except Exception:
             try:
                 subprocess.Popen(
-                    ["notify-send", "-u", "critical", "SkyLin — Action Required", message],
+                    ["notify-send", "-u", "critical", "Skydyve — Action Required", message],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )

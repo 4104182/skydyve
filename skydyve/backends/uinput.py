@@ -9,7 +9,7 @@ import threading
 import time
 from typing import Any
 
-from skylin.backends.keys import parse_key_combo
+from skydyve.backends.keys import parse_key_combo
 
 UINPUT_PATH = "/dev/uinput"
 
@@ -228,7 +228,7 @@ class UInputDevice:
             fcntl.ioctl(kbd_fd, UI_SET_EVBIT, EV_REL)
             for rel in (REL_X, REL_Y, REL_WHEEL, REL_HWHEEL):
                 fcntl.ioctl(kbd_fd, UI_SET_RELBIT, rel)
-            fcntl.ioctl(kbd_fd, UI_DEV_SETUP, encode_uinput_setup("SkyLin Virtual Keyboard & Mouse"))
+            fcntl.ioctl(kbd_fd, UI_DEV_SETUP, encode_uinput_setup("Skydyve Virtual Keyboard & Mouse"))
             fcntl.ioctl(kbd_fd, UI_DEV_CREATE)
 
             # Device 2: direct absolute pointer for pixel-accurate moves across Wayland & X11
@@ -242,7 +242,7 @@ class UInputDevice:
             fcntl.ioctl(abs_fd, UI_SET_ABSBIT, ABS_Y)
             fcntl.ioctl(abs_fd, UI_ABS_SETUP, encode_uinput_abs_setup(ABS_X, ABS_MAX))
             fcntl.ioctl(abs_fd, UI_ABS_SETUP, encode_uinput_abs_setup(ABS_Y, ABS_MAX))
-            fcntl.ioctl(abs_fd, UI_DEV_SETUP, encode_uinput_setup("SkyLin Virtual Pointer", product=0x4C4F))
+            fcntl.ioctl(abs_fd, UI_DEV_SETUP, encode_uinput_setup("Skydyve Virtual Pointer", product=0x4C4F))
             fcntl.ioctl(abs_fd, UI_DEV_CREATE)
 
             self._kbd_rel_fd = kbd_fd

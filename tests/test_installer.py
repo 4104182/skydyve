@@ -9,8 +9,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from skylin.__main__ import _build_parser
-from skylin.installer import (
+from skydyve.__main__ import _build_parser
+from skydyve.installer import (
     build_install_commands,
     check_mcp_setup,
     configure_agents,
@@ -71,45 +71,45 @@ class TestInstaller(unittest.TestCase):
                 "opencode",
                 "codex",
             }
-            configured = configure_agents("/home/u/.local/bin/skylin", home_dir=home)
+            configured = configure_agents("/home/u/.local/bin/skydyve", home_dir=home)
             self.assertEqual(set(configured), expected_agents)
 
             gemini = json.loads((home / ".gemini" / "settings.json").read_text(encoding="utf-8"))
             self.assertIn("other", gemini["mcpServers"])
-            self.assertEqual(gemini["mcpServers"]["skylin"]["args"], ["mcp"])
+            self.assertEqual(gemini["mcpServers"]["skydyve"]["args"], ["mcp"])
 
             ag_cli = json.loads((home / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))
             self.assertIn("existingA", ag_cli["mcpServers"])
-            self.assertEqual(ag_cli["mcpServers"]["skylin"]["command"], "/home/u/.local/bin/skylin")
+            self.assertEqual(ag_cli["mcpServers"]["skydyve"]["command"], "/home/u/.local/bin/skydyve")
 
             ag_app = json.loads((home / ".gemini" / "antigravity" / "mcp_config.json").read_text(encoding="utf-8"))
-            self.assertEqual(ag_app["mcpServers"]["skylin"]["args"], ["mcp"])
+            self.assertEqual(ag_app["mcpServers"]["skydyve"]["args"], ["mcp"])
 
             ag_ide = json.loads((home / ".gemini" / "antigravity-ide" / "mcp_config.json").read_text(encoding="utf-8"))
-            self.assertEqual(ag_ide["mcpServers"]["skylin"]["args"], ["mcp"])
+            self.assertEqual(ag_ide["mcpServers"]["skydyve"]["args"], ["mcp"])
 
             opencode = json.loads((home / ".config" / "opencode" / "opencode.json").read_text(encoding="utf-8"))
             self.assertIn("existing", opencode["mcp"])
-            self.assertTrue(opencode["mcp"]["skylin"]["enabled"])
+            self.assertTrue(opencode["mcp"]["skydyve"]["enabled"])
 
             codex = (home / ".codex" / "config.toml").read_text(encoding="utf-8")
             self.assertIn("[mcp_servers.existing]", codex)
-            self.assertIn("[mcp_servers.skylin]", codex)
+            self.assertIn("[mcp_servers.skydyve]", codex)
 
             removed = unconfigure_agents(home_dir=home)
             self.assertEqual(set(removed), expected_agents)
 
             gemini_after = json.loads((home / ".gemini" / "settings.json").read_text(encoding="utf-8"))
             self.assertIn("other", gemini_after["mcpServers"])
-            self.assertNotIn("skylin", gemini_after["mcpServers"])
+            self.assertNotIn("skydyve", gemini_after["mcpServers"])
 
             ag_cli_after = json.loads((home / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))
             self.assertIn("existingA", ag_cli_after["mcpServers"])
-            self.assertNotIn("skylin", ag_cli_after["mcpServers"])
+            self.assertNotIn("skydyve", ag_cli_after["mcpServers"])
 
             codex_after = (home / ".codex" / "config.toml").read_text(encoding="utf-8")
             self.assertIn("[mcp_servers.existing]", codex_after)
-            self.assertNotIn("[mcp_servers.skylin]", codex_after)
+            self.assertNotIn("[mcp_servers.skydyve]", codex_after)
 
     def test_check_mcp_setup_and_setup_mcp(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -129,7 +129,7 @@ class TestInstaller(unittest.TestCase):
             self.assertTrue(res["mcp"]["allConfigured"])
             self.assertIn("antigravity-cli", res["newlyConfigured"])
             self.assertTrue(res["userActionRequired"])
-            self.assertTrue((home / ".local" / "bin" / "skylin").is_file())
+            self.assertTrue((home / ".local" / "bin" / "skydyve").is_file())
 
             # Second call is idempotent (no newly configured entries)
             res2 = setup_mcp(
@@ -151,7 +151,7 @@ class TestInstaller(unittest.TestCase):
 
     def test_a11y_env_d_install_and_uninstall(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            drop_in = Path(tmp) / "environment.d" / "90-skylin-a11y.conf"
+            drop_in = Path(tmp) / "environment.d" / "90-skydyve-a11y.conf"
             res = install_a11y_session(env_d_path=drop_in, apply_live=False)
             self.assertTrue(res["envDWritten"])
             text = drop_in.read_text(encoding="utf-8")
@@ -166,9 +166,9 @@ class TestInstaller(unittest.TestCase):
     def test_install_and_uninstall_skills_globally(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
-            # Bare home still gets ~/.agents/skills/skylin/SKILL.md
+            # Bare home still gets ~/.agents/skills/skydyve/SKILL.md
             bare_installed = install_skills(home_dir=home)
-            self.assertEqual(bare_installed, [str(home / ".agents" / "skills" / "skylin" / "SKILL.md")])
+            self.assertEqual(bare_installed, [str(home / ".agents" / "skills" / "skydyve" / "SKILL.md")])
 
             # Create agent directories and re-install
             for sub in (".gemini", ".claude", ".codex", ".cursor", ".config/opencode"):
@@ -177,7 +177,7 @@ class TestInstaller(unittest.TestCase):
             self.assertEqual(len(installed), 6)
             for p in installed:
                 text = Path(p).read_text(encoding="utf-8")
-                self.assertIn("Prefer SkyLin MCP tools first", text)
+                self.assertIn("Prefer Skydyve MCP tools first", text)
                 self.assertIn("CLI Fallback", text)
 
             removed = uninstall_skills(home_dir=home)
@@ -492,15 +492,15 @@ class TestInstaller(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
 
-            launcher = home / ".local" / "bin" / "skylin"
+            launcher = home / ".local" / "bin" / "skydyve"
             self.assertTrue(launcher.is_file())
             self.assertTrue(os.access(launcher, os.X_OK))
 
             ver = subprocess.run([str(launcher), "version"], env=env, capture_output=True, text=True, timeout=10)
             self.assertEqual(ver.returncode, 0, ver.stderr)
-            self.assertIn("skylin 0.1.0", ver.stdout)
+            self.assertIn("skydyve 0.1.0", ver.stdout)
 
-            self.assertTrue((home / ".agents" / "skills" / "skylin" / "SKILL.md").is_file())
+            self.assertTrue((home / ".agents" / "skills" / "skydyve" / "SKILL.md").is_file())
             profile = home / ".profile"
             self.assertTrue(profile.is_file())
             self.assertIn(".local/bin", profile.read_text(encoding="utf-8"))
@@ -538,17 +538,17 @@ class TestInstaller(unittest.TestCase):
                 timeout=30,
             )
             self.assertEqual(piped.returncode, 0, f"stdout={piped.stdout}\nstderr={piped.stderr}")
-            self.assertTrue((piped_app / "skylin" / "__main__.py").is_file())
-            self.assertTrue((piped_home / ".local" / "bin" / "skylin").is_file())
-            self.assertTrue((piped_home / ".agents" / "skills" / "skylin" / "SKILL.md").is_file())
+            self.assertTrue((piped_app / "skydyve" / "__main__.py").is_file())
+            self.assertTrue((piped_home / ".local" / "bin" / "skydyve").is_file())
+            self.assertTrue((piped_home / ".agents" / "skills" / "skydyve" / "SKILL.md").is_file())
 
     def test_install_launcher_executable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = Path(tmp) / "bin"
-            launcher = install_launcher(bin_dir=bin_dir, repo_root=Path("/tmp/fake-skylin"))
+            launcher = install_launcher(bin_dir=bin_dir, repo_root=Path("/tmp/fake-skydyve"))
             self.assertTrue(launcher.exists())
             self.assertTrue(os.access(launcher, os.X_OK))
-            self.assertIn("from skylin.__main__ import main", launcher.read_text(encoding="utf-8"))
+            self.assertIn("from skydyve.__main__ import main", launcher.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

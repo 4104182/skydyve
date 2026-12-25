@@ -1,4 +1,4 @@
-"""Unit tests for SkyLin stdio MCP JSON-RPC 2.0 server."""
+"""Unit tests for Skydyve stdio MCP JSON-RPC 2.0 server."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from skylin.mcp_server import SKILL_URI, run_stdio_server
+from skydyve.mcp_server import SKILL_URI, run_stdio_server
 
 
 class TestMCPServer(unittest.TestCase):
@@ -47,7 +47,7 @@ class TestMCPServer(unittest.TestCase):
             self.assertEqual(len(responses), 7)  # notification produced no reply
 
             by_id = {r["id"]: r for r in responses}
-            self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "skylin")
+            self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "skydyve")
             tool_names = [t["name"] for t in by_id[2]["result"]["tools"]]
             self.assertIn("snapshot", tool_names)
             self.assertIn("screenshot", tool_names)

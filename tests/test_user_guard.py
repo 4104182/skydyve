@@ -1,4 +1,4 @@
-"""Unit tests for UserPriorityGuard and clipboard preservation in SkyLinEngine."""
+"""Unit tests for UserPriorityGuard and clipboard preservation in SkydyveEngine."""
 
 from __future__ import annotations
 
@@ -7,11 +7,11 @@ import unittest
 from pathlib import Path
 from typing import Any, Callable
 
-from skylin.a11y.snapshot import RefEntry
-from skylin.backends.base import DesktopBackend
-from skylin.memory import SessionMemory
-from skylin.tools import SkyLinEngine
-from skylin.user_guard import UserActiveError, UserPriorityGuard
+from skydyve.a11y.snapshot import RefEntry
+from skydyve.backends.base import DesktopBackend
+from skydyve.memory import SessionMemory
+from skydyve.tools import SkydyveEngine
+from skydyve.user_guard import UserActiveError, UserPriorityGuard
 
 
 class FakeBackend(DesktopBackend):
@@ -95,12 +95,12 @@ class TestUserPriorityGuard(unittest.TestCase):
             guard.ensure_user_idle()
         self.assertEqual(ctx.exception.idle_ms, 200)
 
-    def test_skylin_own_input_does_not_self_block(self) -> None:
+    def test_skydyve_own_input_does_not_self_block(self) -> None:
         clock = FakeClock(100.0)
-        # Idle is 500ms ago (99.5s), but SkyLin just injected input at 99.8s
+        # Idle is 500ms ago (99.5s), but Skydyve just injected input at 99.8s
         guard = UserPriorityGuard(idle_provider=lambda: 500, clock=clock, sleeper=clock.sleep, yield_wait_seconds=0.0)
         clock.now = 99.8
-        guard.mark_skylin_input()
+        guard.mark_skydyve_input()
         clock.now = 100.0
         guard.ensure_user_idle()  # must NOT raise
 
@@ -127,7 +127,7 @@ class TestUserPriorityGuard(unittest.TestCase):
         backend = FakeBackend()
         with tempfile.TemporaryDirectory() as tmp:
             mem = SessionMemory(Path(tmp) / "h.jsonl", Path(tmp) / "s.json")
-            engine = SkyLinEngine(backend, user_guard=guard, memory=mem)
+            engine = SkydyveEngine(backend, user_guard=guard, memory=mem)
 
             res = engine.dispatch("click", {"x": 100, "y": 200})
             self.assertFalse(res["ok"])
@@ -145,7 +145,7 @@ class TestUserPriorityGuard(unittest.TestCase):
         backend = FakeBackend()
         with tempfile.TemporaryDirectory() as tmp:
             mem = SessionMemory(Path(tmp) / "h.jsonl", Path(tmp) / "s.json")
-            engine = SkyLinEngine(backend, user_guard=guard, memory=mem)
+            engine = SkydyveEngine(backend, user_guard=guard, memory=mem)
             engine.snapshots.refs["w1"] = {
                 "e1": RefEntry(
                     ref="e1",
@@ -169,7 +169,7 @@ class TestUserPriorityGuard(unittest.TestCase):
         backend.clipboard = "my-secret-copy"
         with tempfile.TemporaryDirectory() as tmp:
             mem = SessionMemory(Path(tmp) / "h.jsonl", Path(tmp) / "s.json")
-            engine = SkyLinEngine(backend, user_guard=guard, memory=mem)
+            engine = SkydyveEngine(backend, user_guard=guard, memory=mem)
             res = engine.dispatch("type", {"text": "hello pasted", "paste": True})
             self.assertTrue(res["ok"])
             self.assertEqual(res["method"], "paste")

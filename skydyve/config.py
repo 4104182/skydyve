@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-PROCESS_NAME: str = "SkyLin"
+PROCESS_NAME: str = "Skydyve"
 
 
 def set_process_name(name: str = PROCESS_NAME, *, with_glib: bool = False) -> bool:
@@ -39,8 +39,8 @@ def set_process_name(name: str = PROCESS_NAME, *, with_glib: bool = False) -> bo
 def _xdg_dir(env_var: str, fallback: Path) -> Path:
     val = os.environ.get(env_var)
     if val:
-        return Path(val) / "skylin"
-    return fallback / "skylin"
+        return Path(val) / "skydyve"
+    return fallback / "skydyve"
 
 
 CONFIG_DIR: Path = _xdg_dir("XDG_CONFIG_HOME", Path.home() / ".config")
@@ -50,8 +50,8 @@ DATA_DIR: Path = _xdg_dir("XDG_DATA_HOME", Path.home() / ".local" / "share")
 def _runtime_dir() -> Path:
     xdg = os.environ.get("XDG_RUNTIME_DIR")
     if xdg:
-        return Path(xdg) / "skylin"
-    return Path(tempfile.gettempdir()) / f"skylin-{os.getuid()}"
+        return Path(xdg) / "skydyve"
+    return Path(tempfile.gettempdir()) / f"skydyve-{os.getuid()}"
 
 
 RUNTIME_DIR: Path = _runtime_dir()
@@ -63,12 +63,12 @@ HISTORY_PATH: Path = DATA_DIR / "history.jsonl"
 SESSION_PATH: Path = DATA_DIR / "session.json"
 BROWSER_PROFILE_DIR: Path = DATA_DIR / "browser-profile"
 
-SOCKET_PATH: Path = RUNTIME_DIR / "skylin.sock"
+SOCKET_PATH: Path = RUNTIME_DIR / "skydyve.sock"
 PID_PATH: Path = RUNTIME_DIR / "daemon.pid"
 SCREENSHOTS_DIR: Path = RUNTIME_DIR / "screenshots"
 VOICE_DIR: Path = RUNTIME_DIR / "voice"
 
-ENV_D_PATH: Path = Path.home() / ".config" / "environment.d" / "90-skylin-a11y.conf"
+ENV_D_PATH: Path = Path.home() / ".config" / "environment.d" / "90-skydyve-a11y.conf"
 
 DEFAULT_A11Y_ENV: dict[str, str] = {
     "QT_ACCESSIBILITY": "1",
@@ -102,7 +102,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 
 
 def ensure_dirs() -> None:
-    """Create SkyLin XDG directories with restrictive permissions on runtime/data."""
+    """Create Skydyve XDG directories with restrictive permissions on runtime/data."""
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
@@ -117,7 +117,7 @@ def ensure_dirs() -> None:
 
 def detect_session_type() -> str:
     """Detect whether the current desktop session is wayland, x11, or unknown."""
-    override = os.environ.get("SKYLIN_BACKEND", "").strip().lower()
+    override = os.environ.get("SKYDYVE_BACKEND", "").strip().lower()
     if override in ("wayland", "x11"):
         return override
     session = os.environ.get("XDG_SESSION_TYPE", "").strip().lower()

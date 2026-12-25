@@ -14,10 +14,10 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from skylin.a11y import ocr as ocr_mod
-from skylin.a11y.tree import enable_dbus_a11y_status, get_dbus_a11y_status
-from skylin.backends.uinput import UINPUT_PATH, uinput_available
-from skylin.config import (
+from skydyve.a11y import ocr as ocr_mod
+from skydyve.a11y.tree import enable_dbus_a11y_status, get_dbus_a11y_status
+from skydyve.backends.uinput import UINPUT_PATH, uinput_available
+from skydyve.config import (
     CONFIG_DIR,
     DATA_DIR,
     DEFAULT_A11Y_ENV,
@@ -27,10 +27,10 @@ from skylin.config import (
     detect_session_type,
     load_restore_token,
 )
-from skylin.protocol import send_request, stop_daemon
+from skydyve.protocol import send_request, stop_daemon
 
 
-UDEV_UINPUT_RULE_PATH = Path("/etc/udev/rules.d/80-skylin-uinput.rules")
+UDEV_UINPUT_RULE_PATH = Path("/etc/udev/rules.d/80-skydyve-uinput.rules")
 UDEV_UINPUT_RULE_CONTENT = 'KERNEL=="uinput", MODE="0660", TAG+="uaccess"\n'
 
 PACKAGE_MANAGERS: dict[str, dict[str, str]] = {
@@ -309,7 +309,7 @@ def install_missing_dependencies(
 
 ENV_D_CONTENT = "\n".join(
     [
-        "# Managed by SkyLin — enables toolkit accessibility trees session-wide.",
+        "# Managed by Skydyve — enables toolkit accessibility trees session-wide.",
         *(f"{k}={v}" for k, v in DEFAULT_A11Y_ENV.items()),
         "",
     ]
@@ -459,7 +459,7 @@ def check_dependencies() -> dict[str, Any]:
             "hasRestoreToken": bool(load_restore_token()),
         },
         "skills": {
-            "globalInstalled": (Path.home() / ".agents" / "skills" / "skylin" / "SKILL.md").is_file(),
+            "globalInstalled": (Path.home() / ".agents" / "skills" / "skydyve" / "SKILL.md").is_file(),
         },
         "mcp": check_mcp_setup(),
         "missingRequired": missing_required,
@@ -517,7 +517,7 @@ def uninstall_a11y_session(
     env_d_path: Path | None = None,
     apply_live: bool = True,
 ) -> dict[str, Any]:
-    """Revert session-wide accessibility configuration created by SkyLin."""
+    """Revert session-wide accessibility configuration created by Skydyve."""
     target = env_d_path or ENV_D_PATH
     removed = False
     if target.exists():
@@ -546,22 +546,22 @@ def uninstall_a11y_session(
 
 
 def install_launcher(bin_dir: Path | None = None, repo_root: Path | None = None) -> Path:
-    """Install an executable `skylin` launcher in ~/.local/bin/skylin."""
+    """Install an executable `skydyve` launcher in ~/.local/bin/skydyve."""
     target_dir = bin_dir or (Path.home() / ".local" / "bin")
     target_dir.mkdir(parents=True, exist_ok=True)
-    launcher = target_dir / "skylin"
+    launcher = target_dir / "skydyve"
     root = repo_root or Path(__file__).resolve().parent.parent
     script = (
         "#!/usr/bin/env python3\n"
         "import sys\n"
         f"sys.path.insert(0, {str(root)!r})\n"
-        "from skylin.__main__ import main\n"
+        "from skydyve.__main__ import main\n"
         "raise SystemExit(main())\n"
     )
     _atomic_write(launcher, script, mode=0o755)
     os.chmod(launcher, launcher.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     try:
-        pkg_dir = root / "skylin"
+        pkg_dir = root / "skydyve"
         if pkg_dir.is_dir():
             compileall.compile_dir(str(pkg_dir), quiet=1, force=False)
     except Exception:
@@ -583,7 +583,7 @@ def _patch_json_mcp(path: Path, container_key: str, entry: dict[str, Any]) -> bo
     servers = data.setdefault(container_key, {})
     if not isinstance(servers, dict):
         return False
-    servers["skylin"] = entry
+    servers["skydyve"] = entry
     _atomic_write(path, json.dumps(data, indent=2) + "\n", mode=0o600)
     return True
 
@@ -596,15 +596,15 @@ def _unpatch_json_mcp(path: Path, container_key: str) -> bool:
     except json.JSONDecodeError:
         return False
     servers = data.get(container_key) if isinstance(data, dict) else None
-    if isinstance(servers, dict) and "skylin" in servers:
-        del servers["skylin"]
+    if isinstance(servers, dict) and "skydyve" in servers:
+        del servers["skydyve"]
         _atomic_write(path, json.dumps(data, indent=2) + "\n", mode=0o600)
         return True
     return False
 
 
 _CODEX_SECTION_RE = re.compile(
-    r"(?ms)^\[mcp_servers\.skylin\]\n.*?(?=^\[|\Z)"
+    r"(?ms)^\[mcp_servers\.skydyve\]\n.*?(?=^\[|\Z)"
 )
 
 
@@ -612,7 +612,7 @@ def _patch_codex_toml(path: Path, command: str) -> bool:
     if not path.parent.exists():
         return False
     existing = path.read_text(encoding="utf-8") if path.exists() else ""
-    block = f"[mcp_servers.skylin]\ncommand = {json.dumps(command)}\nargs = [\"mcp\"]\n"
+    block = f"[mcp_servers.skydyve]\ncommand = {json.dumps(command)}\nargs = [\"mcp\"]\n"
     if _CODEX_SECTION_RE.search(existing):
         updated = _CODEX_SECTION_RE.sub(block + "\n", existing)
     else:
@@ -710,11 +710,11 @@ def _is_agent_mcp_configured(target: dict[str, Any]) -> bool:
     except json.JSONDecodeError:
         return False
     servers = data.get(target["key"]) if isinstance(data, dict) else None
-    return isinstance(servers, dict) and "skylin" in servers
+    return isinstance(servers, dict) and "skydyve" in servers
 
 
 def check_mcp_setup(home_dir: Path | None = None) -> dict[str, Any]:
-    """Check whether `skylin mcp` is registered across all detected AI agent configs."""
+    """Check whether `skydyve mcp` is registered across all detected AI agent configs."""
     home = home_dir or Path.home()
     configured: list[str] = []
     missing: list[str] = []
@@ -743,7 +743,7 @@ def check_mcp_setup(home_dir: Path | None = None) -> dict[str, Any]:
         "configs": configs,
         "allConfigured": all_ok,
         "reloadRequiredHint": (
-            "Reload/restart your AI client (or refresh MCP servers) so `skylin` MCP tools load into this session."
+            "Reload/restart your AI client (or refresh MCP servers) so `skydyve` MCP tools load into this session."
         ),
     }
 
@@ -753,7 +753,7 @@ def configure_agents(
     agents: list[str] | None = None,
     home_dir: Path | None = None,
 ) -> list[str]:
-    """Register `skylin mcp` in detected (or explicitly selected) AI agent configs."""
+    """Register `skydyve mcp` in detected (or explicitly selected) AI agent configs."""
     home = home_dir or Path.home()
     selected = {a.lower() for a in agents} if agents else None
     configured: list[str] = []
@@ -780,7 +780,7 @@ def configure_agents(
 
 
 def unconfigure_agents(home_dir: Path | None = None) -> list[str]:
-    """Remove `skylin` MCP entries from known agent config files."""
+    """Remove `skydyve` MCP entries from known agent config files."""
     home = home_dir or Path.home()
     removed: list[str] = []
     for target in _agent_mcp_targets(home):
@@ -802,7 +802,7 @@ def setup_mcp(
     bin_dir: Path | None = None,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Ensure launcher exists, register `skylin mcp` in detected agent configs, and refresh SKILL.md."""
+    """Ensure launcher exists, register `skydyve mcp` in detected agent configs, and refresh SKILL.md."""
     home = home_dir or Path.home()
     before = check_mcp_setup(home_dir=home)
     launcher = install_launcher(
@@ -840,17 +840,17 @@ def _skill_source_path() -> Path:
 
 def _skill_target_dirs(home: Path) -> list[Path]:
     """Return global skill directories to install SKILL.md into."""
-    targets: list[Path] = [home / ".agents" / "skills" / "skylin"]
+    targets: list[Path] = [home / ".agents" / "skills" / "skydyve"]
     if (home / ".gemini").exists():
-        targets.append(home / ".gemini" / "skills" / "skylin")
+        targets.append(home / ".gemini" / "skills" / "skydyve")
     if (home / ".claude").exists() or (home / ".claude.json").exists():
-        targets.append(home / ".claude" / "skills" / "skylin")
+        targets.append(home / ".claude" / "skills" / "skydyve")
     if (home / ".codex").exists():
-        targets.append(home / ".codex" / "skills" / "skylin")
+        targets.append(home / ".codex" / "skills" / "skydyve")
     if (home / ".cursor").exists():
-        targets.append(home / ".cursor" / "skills" / "skylin")
+        targets.append(home / ".cursor" / "skills" / "skydyve")
     if (home / ".config" / "opencode").exists():
-        targets.append(home / ".config" / "opencode" / "skills" / "skylin")
+        targets.append(home / ".config" / "opencode" / "skills" / "skydyve")
     return targets
 
 
@@ -871,15 +871,15 @@ def install_skills(
 
 
 def uninstall_skills(home_dir: Path | None = None) -> list[str]:
-    """Remove globally installed SkyLin SKILL.md files from all known skill dirs."""
+    """Remove globally installed Skydyve SKILL.md files from all known skill dirs."""
     home = home_dir or Path.home()
     candidates = [
-        home / ".agents" / "skills" / "skylin",
-        home / ".gemini" / "skills" / "skylin",
-        home / ".claude" / "skills" / "skylin",
-        home / ".codex" / "skills" / "skylin",
-        home / ".cursor" / "skills" / "skylin",
-        home / ".config" / "opencode" / "skills" / "skylin",
+        home / ".agents" / "skills" / "skydyve",
+        home / ".gemini" / "skills" / "skydyve",
+        home / ".claude" / "skills" / "skydyve",
+        home / ".codex" / "skills" / "skydyve",
+        home / ".cursor" / "skills" / "skydyve",
+        home / ".config" / "opencode" / "skills" / "skydyve",
     ]
     removed: list[str] = []
     for target_dir in candidates:
@@ -1003,7 +1003,7 @@ def run_install(
                 "needsPairing": True,
                 "skippedNonInteractive": True,
                 "nextStep": (
-                    "Run `skylin pair` once in a desktop session to approve the "
+                    "Run `skydyve pair` once in a desktop session to approve the "
                     "GNOME Remote Desktop / Screen Sharing prompt."
                 ),
             }
@@ -1027,14 +1027,14 @@ def run_install(
 
 
 def run_uninstall() -> dict[str, Any]:
-    """Remove SkyLin MCP entries, global skills, launcher, session a11y drop-in, daemon, and runtime files."""
+    """Remove Skydyve MCP entries, global skills, launcher, session a11y drop-in, daemon, and runtime files."""
     removed_agents = unconfigure_agents()
     removed_skills = uninstall_skills()
     a11y_res = uninstall_a11y_session(apply_live=True)
     stop_daemon()
     clear_restore_token()
 
-    launcher = Path.home() / ".local" / "bin" / "skylin"
+    launcher = Path.home() / ".local" / "bin" / "skydyve"
     launcher_removed = False
     if launcher.exists():
         launcher.unlink()

@@ -9,8 +9,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from skylin.a11y import ocr as ocr_mod
-from skylin.a11y.tree import (
+from skydyve.a11y import ocr as ocr_mod
+from skydyve.a11y.tree import (
     WindowInfo,
     _enable_app_cache,
     _safe_extents,

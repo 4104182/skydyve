@@ -17,7 +17,7 @@ except Exception:  # pragma: no cover - runtime check
 
 
 class UserActiveError(RuntimeError):
-    """Raised when SkyLin yields shared pointer/keyboard input to an active user."""
+    """Raised when Skydyve yields shared pointer/keyboard input to an active user."""
 
     def __init__(self, message: str, idle_ms: int | None = None) -> None:
         super().__init__(message)
@@ -79,11 +79,11 @@ class UserPriorityGuard:
         self.enabled = bool(enabled)
         self.idle_threshold_ms = int(idle_threshold_ms)
         self.yield_wait_seconds = float(yield_wait_seconds)
-        self._last_skylin_input_ts: float = 0.0
+        self._last_skydyve_input_ts: float = 0.0
 
-    def mark_skylin_input(self) -> None:
-        """Record that SkyLin just injected input so it does not mistake its own events for user activity."""
-        self._last_skylin_input_ts = self._clock()
+    def mark_skydyve_input(self) -> None:
+        """Record that Skydyve just injected input so it does not mistake its own events for user activity."""
+        self._last_skydyve_input_ts = self._clock()
 
     def is_user_active(self) -> tuple[bool, int | None]:
         """Return (active, idle_ms) for real user input."""
@@ -92,7 +92,7 @@ class UserPriorityGuard:
             return False, None
         now = self._clock()
         last_input_ts = now - (idle_ms / 1000.0)
-        if idle_ms < self.idle_threshold_ms and last_input_ts > self._last_skylin_input_ts + 0.15:
+        if idle_ms < self.idle_threshold_ms and last_input_ts > self._last_skydyve_input_ts + 0.15:
             return True, idle_ms
         return False, idle_ms
 
@@ -107,13 +107,13 @@ class UserPriorityGuard:
                 return
             if self._clock() >= deadline:
                 raise UserActiveError(
-                    f"User is actively using the desktop (idle {idle_ms}ms); SkyLin yielded input priority.",
+                    f"User is actively using the desktop (idle {idle_ms}ms); Skydyve yielded input priority.",
                     idle_ms=idle_ms,
                 )
             self._sleeper(0.1)
 
     def status(self) -> dict[str, Any]:
-        """Return current user-priority guard state for `skylin status`."""
+        """Return current user-priority guard state for `skydyve status`."""
         active, idle_ms = self.is_user_active()
         return {
             "enabled": self.enabled,

@@ -13,11 +13,11 @@ import time
 import uuid
 from typing import Any
 
-from skylin.config import LOG_PATH, PID_PATH, PROCESS_NAME, SOCKET_PATH, ensure_dirs
+from skydyve.config import LOG_PATH, PID_PATH, PROCESS_NAME, SOCKET_PATH, ensure_dirs
 
 
 class DaemonError(RuntimeError):
-    """Raised when the SkyLin daemon cannot be reached or returns an error."""
+    """Raised when the Skydyve daemon cannot be reached or returns an error."""
 
 
 def is_daemon_running(timeout: float = 0.5) -> bool:
@@ -36,7 +36,7 @@ def is_daemon_running(timeout: float = 0.5) -> bool:
 
 
 def start_daemon_background(wait_seconds: float = 5.0) -> bool:
-    """Start `skylin serve` detached and wait for its socket to become ready."""
+    """Start `skydyve serve` detached and wait for its socket to become ready."""
     if is_daemon_running():
         return True
     ensure_dirs()
@@ -48,12 +48,12 @@ def start_daemon_background(wait_seconds: float = 5.0) -> bool:
     if repo_root not in existing_pp.split(os.pathsep):
         env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
     try:
-        # Use argv[0]="SkyLin" on system Python so ps/cmdline show SkyLin cleanly;
+        # Use argv[0]="Skydyve" on system Python so ps/cmdline show Skydyve cleanly;
         # keep sys.executable inside virtualenvs so pyvenv.cfg resolves properly.
         if sys.prefix == sys.base_prefix:
-            cmd = [PROCESS_NAME, "-m", "skylin", "serve"]
+            cmd = [PROCESS_NAME, "-m", "skydyve", "serve"]
         else:
-            cmd = [sys.executable, "-m", "skylin", "serve"]
+            cmd = [sys.executable, "-m", "skydyve", "serve"]
         subprocess.Popen(
             cmd,
             executable=sys.executable,
@@ -173,7 +173,7 @@ def _read_rpc_response(sock: socket.socket, line_buf: bytearray | None = None) -
         chunk = sock.recv(65536)
         if not chunk:
             if not buf:
-                raise DaemonError("Empty response from SkyLin daemon.")
+                raise DaemonError("Empty response from Skydyve daemon.")
             raw_line = bytes(buf)
             buf.clear()
             break
@@ -191,7 +191,7 @@ def _read_rpc_response(sock: socket.socket, line_buf: bytearray | None = None) -
 
 
 class DaemonClient:
-    """Thread-safe persistent keep-alive Unix socket client for the SkyLin daemon."""
+    """Thread-safe persistent keep-alive Unix socket client for the Skydyve daemon."""
 
     def __init__(self, *, auto_start: bool = True) -> None:
         self._auto_start = auto_start
@@ -207,9 +207,9 @@ class DaemonClient:
             sock = _connect_daemon_socket(timeout)
         except OSError:
             if not self._auto_start:
-                raise DaemonError("SkyLin daemon is not running.")
+                raise DaemonError("Skydyve daemon is not running.")
             if not start_daemon_background():
-                raise DaemonError(f"Failed to start SkyLin daemon. Check logs at {LOG_PATH}")
+                raise DaemonError(f"Failed to start Skydyve daemon. Check logs at {LOG_PATH}")
             sock = _connect_daemon_socket(timeout)
         self._sock = sock
         self._buf = bytearray()
@@ -263,15 +263,15 @@ def send_request(
     timeout: float = 60.0,
     auto_start: bool = True,
 ) -> Any:
-    """Send a newline-delimited JSON-RPC request to the SkyLin daemon."""
+    """Send a newline-delimited JSON-RPC request to the Skydyve daemon."""
     try:
         sock = _connect_daemon_socket(timeout)
     except OSError:
         if not auto_start:
-            raise DaemonError("SkyLin daemon is not running.")
+            raise DaemonError("Skydyve daemon is not running.")
         if not start_daemon_background():
             raise DaemonError(
-                f"Failed to start SkyLin daemon. Check logs at {LOG_PATH}"
+                f"Failed to start Skydyve daemon. Check logs at {LOG_PATH}"
             )
         try:
             sock = _connect_daemon_socket(timeout)

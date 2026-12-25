@@ -8,7 +8,7 @@ from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw
 
-from skylin.backends.overlay import (
+from skydyve.backends.overlay import (
     compute_screenshot_diff,
     draw_coordinate_grid,
     draw_ref_labels,

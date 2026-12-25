@@ -1,4 +1,4 @@
-"""SkyLin command-line interface."""
+"""Skydyve command-line interface."""
 
 from __future__ import annotations
 
@@ -7,9 +7,9 @@ import json
 import sys
 from typing import Any
 
-from skylin import __version__
-from skylin.config import set_process_name
-from skylin.protocol import compute_tool_timeout, send_request, start_daemon_background, stop_daemon
+from skydyve import __version__
+from skydyve.config import set_process_name
+from skydyve.protocol import compute_tool_timeout, send_request, start_daemon_background, stop_daemon
 
 
 def _print_result(data: Any, json_out: bool = False, raw_text_key: str | None = None) -> None:
@@ -47,22 +47,22 @@ def _merge_json_arg(base: dict[str, Any], raw_json: str | None) -> dict[str, Any
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="skylin",
-        description="SkyLin — Linux desktop automation CLI, daemon, and MCP server.",
+        prog="skydyve",
+        description="Skydyve — Linux desktop automation CLI, daemon, and MCP server.",
     )
     parser.add_argument("--json-out", action="store_true", help="Print output as formatted JSON.")
     sub = parser.add_subparsers(dest="command", required=True)
 
     # Setup & lifecycle
-    sub.add_parser("version", help="Print SkyLin version.")
+    sub.add_parser("version", help="Print Skydyve version.")
     sub.add_parser("tools", help="List available desktop tools.")
     sub.add_parser("doctor", help="Check system dependencies and accessibility state.")
-    sub.add_parser("serve", help="Run the SkyLin background daemon in the foreground.")
-    sub.add_parser("restart", help="Restart the SkyLin background daemon.")
-    sub.add_parser("stop", help="Stop the SkyLin background daemon.")
+    sub.add_parser("serve", help="Run the Skydyve background daemon in the foreground.")
+    sub.add_parser("restart", help="Restart the Skydyve background daemon.")
+    sub.add_parser("stop", help="Stop the Skydyve background daemon.")
     sub.add_parser("mcp", help="Run the stdio MCP server for AI agents.")
     sub.add_parser("pair", help="Pair the Wayland RemoteDesktop/ScreenCast portal once.")
-    sub.add_parser("uninstall", help="Uninstall SkyLin from agents and clean up files.")
+    sub.add_parser("uninstall", help="Uninstall Skydyve from agents and clean up files.")
 
     p_inst = sub.add_parser("install", help="Install missing deps, launcher, global skills, a11y, MCP, and pair.")
     p_inst.add_argument("-y", "--yes", action="store_true", help="Run without interactive confirmation prompts (agent-friendly).")
@@ -87,7 +87,7 @@ def _build_parser() -> argparse.ArgumentParser:
         p.add_argument("--force", action="store_true", help="Proceed even if user input was recently detected.")
 
     def add_workspace_flag(p: argparse.ArgumentParser) -> None:
-        p.add_argument("--workspace", action="store_true", help="Target SkyLin's isolated background Xvfb workspace.")
+        p.add_argument("--workspace", action="store_true", help="Target Skydyve's isolated background Xvfb workspace.")
 
     p_status = sub.add_parser("status", help="Report desktop, daemon, AT-SPI2, OCR, uinput, workspace, and portal status.")
     add_json_flag(p_status)
@@ -288,7 +288,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_steps.add_argument("steps_json", nargs="?")
     add_json_flag(p_steps)
 
-    p_mcpset = sub.add_parser("mcp-setup", help="Check or register `skylin mcp` in detected AI agent configs.")
+    p_mcpset = sub.add_parser("mcp-setup", help="Check or register `skydyve mcp` in detected AI agent configs.")
     p_mcpset.add_argument("--check", action="store_true", help="Inspect MCP config status without modifying files.")
     p_mcpset.add_argument("--agent", "-a", action="append", help="Configure specific agent(s) only.")
     p_mcpset.add_argument("--no-skills", action="store_true", help="Skip refreshing global SKILL.md files.")
@@ -409,10 +409,10 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if cmd == "version":
-            print(f"skylin {__version__}")
+            print(f"skydyve {__version__}")
             return 0
         if cmd == "tools":
-            from skylin.tools import TOOL_SCHEMAS
+            from skydyve.tools import TOOL_SCHEMAS
 
             if ns.json_out:
                 print(json.dumps(TOOL_SCHEMAS, indent=2))
@@ -421,12 +421,12 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  {t['name']:<18} {t['description']}")
             return 0
         if cmd == "doctor":
-            from skylin.installer import run_doctor
+            from skydyve.installer import run_doctor
 
             _print_result(run_doctor(), json_out=True)
             return 0
         if cmd == "serve":
-            from skylin.daemon import run_daemon
+            from skydyve.daemon import run_daemon
 
             run_daemon()
             return 0
@@ -440,12 +440,12 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"restarted": started}))
             return 0 if started else 1
         if cmd == "mcp":
-            from skylin.mcp_server import run_stdio_server
+            from skydyve.mcp_server import run_stdio_server
 
             run_stdio_server()
             return 0
         if cmd == "mcp-setup":
-            from skylin.installer import check_mcp_setup, setup_mcp
+            from skydyve.installer import check_mcp_setup, setup_mcp
 
             if ns.check:
                 res = check_mcp_setup()
@@ -455,7 +455,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(res, indent=2))
             return 0 if res.get("ok") else 1
         if cmd == "install":
-            from skylin.installer import run_install
+            from skydyve.installer import run_install
 
             res = run_install(
                 auto_install_deps=not ns.no_deps,
@@ -473,7 +473,7 @@ def main(argv: list[str] | None = None) -> int:
             dep_res = res.get("dependencyInstall") or {}
             return 0 if dep_res.get("requiredOk", dep_res.get("ok", True)) else 1
         if cmd == "uninstall":
-            from skylin.installer import run_uninstall
+            from skydyve.installer import run_uninstall
 
             res = run_uninstall()
             print(json.dumps(res, indent=2))
@@ -497,8 +497,8 @@ def main(argv: list[str] | None = None) -> int:
                 missing_mcp = mcp_info.get("missing") or []
                 if missing_mcp:
                     print(
-                        f"skylin hint: MCP not configured for {', '.join(missing_mcp)}. "
-                        "Run `skylin mcp-setup` and reload your AI client so MCP tools load.",
+                        f"skydyve hint: MCP not configured for {', '.join(missing_mcp)}. "
+                        "Run `skydyve mcp-setup` and reload your AI client so MCP tools load.",
                         file=sys.stderr,
                     )
                 if res.get("ok") is False:
@@ -873,7 +873,7 @@ def main(argv: list[str] | None = None) -> int:
             return _call_tool("voice", _merge_json_arg(args, ns.json_arg), ns.json_out)
 
     except Exception as exc:
-        print(f"skylin error: {exc}", file=sys.stderr)
+        print(f"skydyve error: {exc}", file=sys.stderr)
         return 1
     return 0
 

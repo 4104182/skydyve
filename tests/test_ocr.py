@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from skylin.a11y.ocr import parse_tsv
+from skydyve.a11y.ocr import parse_tsv
 
 
 SAMPLE_TSV = "\n".join(
