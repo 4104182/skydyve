@@ -223,9 +223,20 @@ class TestSnapshot(unittest.TestCase):
         fake_ocr = [
             OcrItem(ref="o1", text="OtherWindow", x=10, y=10, w=80, h=20, cx=50, cy=20, conf=90.0),
         ]
-        snap = mgr.snapshot_window(
+        # ocr="auto" skips OCR on occluded windows to avoid multi-second background stalls
+        auto_snap = mgr.snapshot_window(
             win,
             ocr="auto",
+            ocr_available=True,
+            ocr_runner=lambda: fake_ocr,
+        )
+        self.assertEqual(auto_snap["ocrCount"], 0)
+        self.assertEqual(auto_snap["source"], "atspi")
+
+        # ocr="always" still captures and emits the occlusion warning
+        snap = mgr.snapshot_window(
+            win,
+            ocr="always",
             ocr_available=True,
             ocr_runner=lambda: fake_ocr,
         )

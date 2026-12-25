@@ -12,11 +12,13 @@ from pathlib import Path
 from skylin.__main__ import _build_parser
 from skylin.installer import (
     build_install_commands,
+    check_mcp_setup,
     configure_agents,
     install_a11y_session,
     install_launcher,
     install_missing_dependencies,
     install_skills,
+    setup_mcp,
     unconfigure_agents,
     uninstall_a11y_session,
     uninstall_skills,
@@ -27,10 +29,16 @@ class TestInstaller(unittest.TestCase):
     def test_configure_and_unconfigure_agents_preserves_other_servers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
-            # Prepare existing agent configs
-            (home / ".gemini").mkdir(parents=True)
+            # Prepare existing agent configs (including all Antigravity MCP config paths)
+            (home / ".gemini" / "config").mkdir(parents=True)
+            (home / ".gemini" / "antigravity").mkdir(parents=True)
+            (home / ".gemini" / "antigravity-ide").mkdir(parents=True)
             (home / ".gemini" / "settings.json").write_text(
                 json.dumps({"mcpServers": {"other": {"command": "other", "args": []}}}),
+                encoding="utf-8",
+            )
+            (home / ".gemini" / "config" / "mcp_config.json").write_text(
+                json.dumps({"mcpServers": {"existingA": {"command": "a", "args": []}}}),
                 encoding="utf-8",
             )
             (home / ".cursor").mkdir(parents=True)
@@ -53,12 +61,32 @@ class TestInstaller(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            expected_agents = {
+                "gemini",
+                "antigravity-cli",
+                "antigravity",
+                "antigravity-ide",
+                "claude",
+                "cursor",
+                "opencode",
+                "codex",
+            }
             configured = configure_agents("/home/u/.local/bin/skylin", home_dir=home)
-            self.assertEqual(set(configured), {"gemini", "claude", "cursor", "opencode", "codex"})
+            self.assertEqual(set(configured), expected_agents)
 
             gemini = json.loads((home / ".gemini" / "settings.json").read_text(encoding="utf-8"))
             self.assertIn("other", gemini["mcpServers"])
             self.assertEqual(gemini["mcpServers"]["skylin"]["args"], ["mcp"])
+
+            ag_cli = json.loads((home / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))
+            self.assertIn("existingA", ag_cli["mcpServers"])
+            self.assertEqual(ag_cli["mcpServers"]["skylin"]["command"], "/home/u/.local/bin/skylin")
+
+            ag_app = json.loads((home / ".gemini" / "antigravity" / "mcp_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(ag_app["mcpServers"]["skylin"]["args"], ["mcp"])
+
+            ag_ide = json.loads((home / ".gemini" / "antigravity-ide" / "mcp_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(ag_ide["mcpServers"]["skylin"]["args"], ["mcp"])
 
             opencode = json.loads((home / ".config" / "opencode" / "opencode.json").read_text(encoding="utf-8"))
             self.assertIn("existing", opencode["mcp"])
@@ -69,15 +97,57 @@ class TestInstaller(unittest.TestCase):
             self.assertIn("[mcp_servers.skylin]", codex)
 
             removed = unconfigure_agents(home_dir=home)
-            self.assertEqual(set(removed), {"gemini", "claude", "cursor", "opencode", "codex"})
+            self.assertEqual(set(removed), expected_agents)
 
             gemini_after = json.loads((home / ".gemini" / "settings.json").read_text(encoding="utf-8"))
             self.assertIn("other", gemini_after["mcpServers"])
             self.assertNotIn("skylin", gemini_after["mcpServers"])
 
+            ag_cli_after = json.loads((home / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))
+            self.assertIn("existingA", ag_cli_after["mcpServers"])
+            self.assertNotIn("skylin", ag_cli_after["mcpServers"])
+
             codex_after = (home / ".codex" / "config.toml").read_text(encoding="utf-8")
             self.assertIn("[mcp_servers.existing]", codex_after)
             self.assertNotIn("[mcp_servers.skylin]", codex_after)
+
+    def test_check_mcp_setup_and_setup_mcp(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / ".gemini" / "config").mkdir(parents=True)
+            before = check_mcp_setup(home_dir=home)
+            self.assertFalse(before["allConfigured"])
+            self.assertIn("antigravity-cli", before["missing"])
+
+            res = setup_mcp(
+                home_dir=home,
+                bin_dir=home / ".local" / "bin",
+                repo_root=Path(__file__).resolve().parent.parent,
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["reloadRequired"])
+            self.assertTrue(res["mcp"]["allConfigured"])
+            self.assertIn("antigravity-cli", res["newlyConfigured"])
+            self.assertTrue(res["userActionRequired"])
+            self.assertTrue((home / ".local" / "bin" / "skylin").is_file())
+
+            # Second call is idempotent (no newly configured entries)
+            res2 = setup_mcp(
+                home_dir=home,
+                bin_dir=home / ".local" / "bin",
+                repo_root=Path(__file__).resolve().parent.parent,
+                install_skill_files=False,
+            )
+            self.assertFalse(res2["reloadRequired"])
+            self.assertEqual(res2["newlyConfigured"], [])
+
+    def test_cli_mcp_setup_parser(self) -> None:
+        parser = _build_parser()
+        ns = parser.parse_args(["mcp-setup", "--check", "--agent", "antigravity-cli", "--no-skills"])
+        self.assertEqual(ns.command, "mcp-setup")
+        self.assertTrue(ns.check)
+        self.assertEqual(ns.agent, ["antigravity-cli"])
+        self.assertTrue(ns.no_skills)
 
     def test_a11y_env_d_install_and_uninstall(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

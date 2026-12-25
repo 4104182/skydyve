@@ -21,12 +21,14 @@ from skylin.a11y.tree import (
     focus_window,
     get_dbus_a11y_status,
     grab_node_focus,
+    invalidate_dbus_pid_cache,
     invoke_dbus_app_action,
     is_atspi_available,
     is_chromium_or_electron,
     list_apps,
     list_dbus_app_actions,
     list_windows,
+    list_windows_and_app_count,
     mpris_control,
     perform_node_action,
     resolve_window,
@@ -43,6 +45,7 @@ from skylin.backends.overlay import (
     draw_ref_labels,
 )
 from skylin.backends.uinput import can_type_ascii
+from skylin.browser_cdp import BrowserManager
 from skylin.config import (
     DEFAULT_A11Y_ENV,
     SCREENSHOTS_DIR,
@@ -50,7 +53,10 @@ from skylin.config import (
     ensure_dirs,
     load_settings,
 )
+from skylin.installer import check_mcp_setup
+from skylin.memory import SessionMemory
 from skylin.user_guard import UserActiveError, UserPriorityGuard
+from skylin.voice import VoiceManager
 from skylin.workspace import WorkspaceManager
 
 
@@ -582,6 +588,118 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "memory",
+        "description": (
+            "Read or update SkyLin's persistent session memory and rolling redacted action "
+            "history (current task, launched windows, last tab, recent tool actions)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["summary", "list", "set_task", "clear"],
+                    "default": "summary",
+                },
+                "limit": {"type": "integer", "default": 15},
+                "tool": {"type": "string", "description": "Optional tool name filter for action='list'."},
+                "window": {"type": "string", "description": "Optional window filter or active window reference."},
+                "task": {"type": "string", "description": "Task description for action='set_task'."},
+                "note": {"type": "string", "description": "Short progress note to append for action='set_task'."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "browser",
+        "description": (
+            "Control a Chromium-based browser (Chrome, Brave, Chromium) directly via background "
+            "CDP (defaults to headless=new on port 9225). Always backgroundSafe=true: never moves "
+            "the user's mouse, steals focus, or yields when the user interacts with the desktop."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "status",
+                        "start",
+                        "connect",
+                        "stop",
+                        "tabs",
+                        "open_tab",
+                        "navigate",
+                        "close_tab",
+                        "snapshot",
+                        "click",
+                        "fill",
+                        "press",
+                        "scroll",
+                        "text",
+                        "eval",
+                        "screenshot",
+                    ],
+                    "default": "status",
+                },
+                "url": {"type": "string"},
+                "port": {"type": "integer"},
+                "headless": {"type": "boolean", "default": True},
+                "headed": {"type": "boolean", "default": False},
+                "binary": {"type": "string"},
+                "tabId": {"type": "string"},
+                "ref": {"type": "string"},
+                "selector": {"type": "string"},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "text": {"type": "string"},
+                "key": {"type": "string"},
+                "dx": {"type": "number", "default": 0},
+                "dy": {"type": "number", "default": 600},
+                "expression": {"type": "string"},
+                "output": {"type": "string"},
+                "interactive": {"type": "boolean", "default": True},
+                "find": {"type": "string"},
+                "maxItems": {"type": "integer", "default": 100},
+                "maxChars": {"type": "integer", "default": 8000},
+                "clear": {"type": "boolean", "default": True},
+                "button": {"type": "string", "enum": ["left", "right", "middle"], "default": "left"},
+                "double": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "voice",
+        "description": (
+            "Opt-in hands-free voice input and command routing (PipeWire/ALSA/ffmpeg + RMS VAD "
+            "+ pluggable local STT or audio-only WAV fallback). Always backgroundSafe=true so "
+            "the user can speak instructions while continuing to use their mouse and keyboard."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["status", "listen", "start", "stop", "poll", "command"],
+                    "default": "status",
+                },
+                "text": {"type": "string", "description": "Spoken phrase for action='command'."},
+                "timeout": {"type": "number", "default": 8.0},
+                "maxDuration": {"type": "number"},
+                "silenceSeconds": {"type": "number"},
+                "energyThreshold": {"type": "number"},
+                "wakeWord": {"type": "string"},
+                "autoDispatch": {"type": "boolean"},
+                "execute": {"type": "boolean", "default": True},
+                "keepAudio": {"type": "boolean", "default": True},
+                "limit": {"type": "integer", "default": 20},
+                "clear": {"type": "boolean", "default": True},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "run_steps",
         "description": "Run an ordered list of {tool, args} steps sequentially in one call.",
         "inputSchema": {
@@ -614,16 +732,26 @@ class SkyLinEngine:
         backend: DesktopBackend,
         user_guard: UserPriorityGuard | None = None,
         workspace: WorkspaceManager | None = None,
+        memory: SessionMemory | None = None,
+        browser: BrowserManager | None = None,
+        voice: VoiceManager | None = None,
     ) -> None:
         self.backend = backend
         self.snapshots = SnapshotManager()
         self.workspace = workspace if workspace is not None else WorkspaceManager()
+        self.memory = memory if memory is not None else SessionMemory()
+        self.browser = browser if browser is not None else BrowserManager()
+        self.voice = (
+            voice
+            if voice is not None
+            else VoiceManager(dispatcher=self.dispatch, memory=self.memory)
+        )
         if user_guard is None:
             settings = load_settings()
             self.user_guard = UserPriorityGuard(
                 enabled=bool(settings.get("userPriority", True)),
                 idle_threshold_ms=int(settings.get("userIdleThresholdMs", 2000)),
-                yield_wait_seconds=float(settings.get("yieldWaitSeconds", 3.0)),
+                yield_wait_seconds=float(settings.get("yieldWaitSeconds", 0.8)),
             )
         else:
             self.user_guard = user_guard
@@ -632,7 +760,9 @@ class SkyLinEngine:
         self._window_pids: dict[str, int] = {}
 
     def shutdown(self) -> None:
-        """Stop owned background workspace resources cleanly."""
+        """Stop owned voice listener, background browser, and workspace resources cleanly."""
+        self.voice.stop()
+        self.browser.stop()
         self.workspace.stop()
 
     def _use_workspace(
@@ -665,6 +795,26 @@ class SkyLinEngine:
         if not use_ws:
             self.user_guard.mark_skylin_input()
 
+    def _should_record(self, name: str, params: dict[str, Any]) -> bool:
+        if name in ("status", "memory", "run_steps"):
+            return False
+        if name == "windows" and str(params.get("action") or "list").lower() == "list":
+            return False
+        if name == "voice" and str(params.get("action") or "status").lower() in ("status", "poll"):
+            return False
+        if name == "browser" and str(params.get("action") or "status").lower() in ("status", "tabs"):
+            return False
+        return True
+
+    def _ref_hint_for(self, params: dict[str, Any]) -> str | None:
+        ref_id = params.get("ref")
+        if not ref_id:
+            return None
+        entry = self.snapshots.lookup_ref(str(ref_id), params.get("window"))
+        if entry is None:
+            return None
+        return f"{entry.role} {entry.name}"
+
     def dispatch(self, tool_name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         params = args or {}
         name = tool_name.replace("-", "_")
@@ -691,20 +841,55 @@ class SkyLinEngine:
             "wait_for": self._tool_wait_for,
             "clipboard": self._tool_clipboard,
             "handoff": self._tool_handoff,
+            "memory": self._tool_memory,
+            "browser": self._tool_browser,
+            "voice": self._tool_voice,
             "run_steps": self._tool_run_steps,
         }
         handler = handlers.get(name)
         if handler is None:
             raise ValueError(f"Unknown tool: {tool_name!r}")
+        should_rec = self._should_record(name, params)
+        ref_hint = self._ref_hint_for(params) if should_rec else None
+        t0 = time.monotonic() if should_rec else 0.0
         try:
-            return handler(params)
+            res = handler(params)
+            if should_rec:
+                self.memory.record(
+                    name,
+                    params,
+                    res if isinstance(res, dict) else None,
+                    duration_ms=(time.monotonic() - t0) * 1000.0,
+                    ref_hint=ref_hint,
+                )
+            return res
         except UserActiveError as exc:
-            return {
+            out = {
                 "ok": False,
                 "yieldedToUser": True,
                 "userIdleMs": exc.idle_ms,
                 "message": str(exc),
             }
+            if should_rec:
+                self.memory.record(
+                    name,
+                    params,
+                    out,
+                    duration_ms=(time.monotonic() - t0) * 1000.0,
+                    ref_hint=ref_hint,
+                )
+            return out
+        except Exception as exc:
+            if should_rec:
+                self.memory.record(
+                    name,
+                    params,
+                    None,
+                    duration_ms=(time.monotonic() - t0) * 1000.0,
+                    error=str(exc),
+                    ref_hint=ref_hint,
+                )
+            raise
 
     def resume_handoff(self, handoff_id: str | None = None) -> dict[str, Any]:
         with self._handoff_lock:
@@ -724,13 +909,19 @@ class SkyLinEngine:
 
     def _tool_status(self, _args: dict[str, Any]) -> dict[str, Any]:
         bstatus = self.backend.status()
-        wins = list_windows()
+        wins, apps_count = list_windows_and_app_count()
         self._window_pids = {w.id: w.pid for w in wins}
         active = resolve_window(None, wins)
-        apps = list_apps()
         ocr_ok = ocr_mod.is_available()
         dbus_a11y = get_dbus_a11y_status()
+        mcp_status = check_mcp_setup()
         next_step = bstatus.get("nextStep")
+        if not next_step and mcp_status.get("missing"):
+            missing_list = ", ".join(mcp_status["missing"])
+            next_step = (
+                f"Run `skylin mcp-setup` to register SkyLin MCP for ({missing_list}), "
+                "then reload/restart your AI client so MCP tools load."
+            )
         if not next_step and not ocr_ok:
             next_step = "Optional: install tesseract-ocr (`sudo apt install tesseract-ocr`) to enable Tier 2 OCR fallback."
         return {
@@ -738,9 +929,13 @@ class SkyLinEngine:
             "sessionType": detect_session_type(),
             "backend": bstatus,
             "workspace": self.workspace.status(),
+            "memory": self.memory.compact_status(),
+            "browser": self.browser.status(),
+            "voice": self.voice.status(),
+            "mcp": mcp_status,
             "atspi": {
                 "available": is_atspi_available(),
-                "appsCount": len(apps),
+                "appsCount": apps_count,
                 "windowsCount": len(wins),
                 "dbusStatus": dbus_a11y,
             },
@@ -837,6 +1032,15 @@ class SkyLinEngine:
             self._window_pids[new_win.id] = new_win.pid
             if use_ws:
                 self.workspace.track_pid(new_win.pid)
+        invalidate_dbus_pid_cache()
+        win_dict = new_win.to_dict() if new_win else None
+        self.memory.track_launch(
+            target,
+            proc.pid,
+            window=win_dict,
+            workspace=use_ws,
+            display=self.workspace.display if use_ws else None,
+        )
 
         res: dict[str, Any] = {
             "launched": True,
@@ -846,7 +1050,7 @@ class SkyLinEngine:
             "a11yFlagAdded": spec["a11yFlagAdded"],
             "workspace": use_ws,
             "backgroundSafe": use_ws,
-            "window": new_win.to_dict() if new_win else None,
+            "window": win_dict,
         }
         if use_ws:
             res["display"] = self.workspace.display
@@ -934,6 +1138,9 @@ class SkyLinEngine:
         if not ocr_mod.is_available():
             return []
         try:
+            if hasattr(self.backend, "capture_image"):
+                img, _raw_w, _raw_h = self.backend.capture_image()
+                return ocr_mod.run_ocr_image(img)
             ensure_dirs()
             tmp = SCREENSHOTS_DIR / f"ocr-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}.png"
             meta = self.backend.screenshot(output_path=tmp)
@@ -972,6 +1179,7 @@ class SkyLinEngine:
         )
 
     def _entry_has_valid_global_coords(self, entry: RefEntry, *, backend: DesktopBackend | None = None) -> bool:
+        entry.ensure_extents()
         if entry.cx is None or entry.cy is None:
             return False
         if entry.kind == "ocr":
@@ -1194,11 +1402,11 @@ class SkyLinEngine:
             except Exception:
                 prev_clip = None
             target_backend.clipboard_set(text)
-            time.sleep(0.05)
+            time.sleep(0.02)
             try:
                 target_backend.key_combo("Control+v")
                 self._mark_if_foreground(use_ws)
-                time.sleep(0.12)
+                time.sleep(0.05)
             finally:
                 if prev_clip is not None:
                     try:
@@ -1493,7 +1701,7 @@ class SkyLinEngine:
 
             if win_ok and app_ok and ref_ok and text_ok and gone_ok:
                 return {"ok": True, "matched": True}
-            time.sleep(0.3)
+            time.sleep(0.12)
 
         return {"ok": False, "matched": False, "error": f"Timed out after {timeout}s"}
 
@@ -1557,6 +1765,128 @@ class SkyLinEngine:
             "notified": notified,
             "message": message,
         }
+
+    def _tool_memory(self, args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action") or "summary").lower().replace("-", "_")
+        limit = int(args.get("limit", 15))
+        if action == "summary":
+            return self.memory.summary(limit=limit)
+        if action == "list":
+            events = self.memory.list_events(
+                limit=int(args.get("limit", 25)),
+                tool=args.get("tool"),
+                window=args.get("window"),
+            )
+            return {"ok": True, "count": len(events), "events": events}
+        if action == "set_task":
+            return self.memory.set_task(
+                args.get("task"),
+                window=args.get("window"),
+                note=args.get("note"),
+            )
+        if action == "clear":
+            return self.memory.clear()
+        raise ValueError(f"Unknown memory action: {action!r}")
+
+    def _tool_browser(self, args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action") or "status").lower().replace("-", "_")
+        tab_id = args.get("tabId") or args.get("tab")
+        if action == "status":
+            return self.browser.status()
+        if action == "start":
+            headless = False if args.get("headed") else bool(args.get("headless", True))
+            return self.browser.start(
+                port=int(args["port"]) if args.get("port") else None,
+                headless=headless,
+                binary=args.get("binary"),
+                url=args.get("url"),
+            )
+        if action == "connect":
+            return self.browser.connect(port=int(args["port"]) if args.get("port") else None)
+        if action == "stop":
+            return self.browser.stop()
+        if action == "tabs":
+            return self.browser.tabs()
+        if action in ("open_tab", "open"):
+            return self.browser.open_tab(str(args.get("url") or "about:blank"))
+        if action == "navigate":
+            return self.browser.navigate(str(args.get("url") or ""), tab_id=tab_id)
+        if action in ("close_tab", "close"):
+            return self.browser.close_tab(tab_id=tab_id)
+        if action == "snapshot":
+            return self.browser.snapshot(
+                tab_id=tab_id,
+                interactive=bool(args.get("interactive", True)),
+                find=args.get("find"),
+                max_items=int(args.get("maxItems", 100)),
+            )
+        if action == "click":
+            return self.browser.click(
+                ref=args.get("ref"),
+                selector=args.get("selector"),
+                x=float(args["x"]) if args.get("x") is not None else None,
+                y=float(args["y"]) if args.get("y") is not None else None,
+                tab_id=tab_id,
+                button=str(args.get("button") or "left"),
+                double=bool(args.get("double", False)),
+            )
+        if action == "fill":
+            return self.browser.fill(
+                ref=args.get("ref"),
+                selector=args.get("selector"),
+                text=str(args.get("text", "")),
+                clear=bool(args.get("clear", True)),
+                tab_id=tab_id,
+            )
+        if action == "press":
+            return self.browser.press(str(args.get("key") or args.get("combo") or ""), tab_id=tab_id)
+        if action == "scroll":
+            return self.browser.scroll(
+                dx=float(args.get("dx", 0.0)),
+                dy=float(args.get("dy", 600.0)),
+                tab_id=tab_id,
+            )
+        if action == "text":
+            return self.browser.text(tab_id=tab_id, max_chars=int(args.get("maxChars", 8000)))
+        if action == "eval":
+            return self.browser.eval(str(args.get("expression") or ""), tab_id=tab_id)
+        if action == "screenshot":
+            out_path = Path(args["output"]) if args.get("output") else None
+            return self.browser.screenshot(tab_id=tab_id, output_path=out_path)
+        raise ValueError(f"Unknown browser action: {action!r}")
+
+    def _tool_voice(self, args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action") or "status").lower().replace("-", "_")
+        if action == "status":
+            return self.voice.status()
+        if action == "listen":
+            return self.voice.listen(
+                timeout=float(args.get("timeout", 8.0)),
+                max_duration=float(args["maxDuration"]) if args.get("maxDuration") is not None else None,
+                silence_seconds=float(args["silenceSeconds"]) if args.get("silenceSeconds") is not None else None,
+                energy_threshold=float(args["energyThreshold"]) if args.get("energyThreshold") is not None else None,
+                auto_dispatch=args.get("autoDispatch"),
+                wake_word=args.get("wakeWord"),
+                keep_audio=bool(args.get("keepAudio", True)),
+            )
+        if action == "start":
+            return self.voice.start(
+                wake_word=args.get("wakeWord"),
+                auto_dispatch=args.get("autoDispatch"),
+                energy_threshold=float(args["energyThreshold"]) if args.get("energyThreshold") is not None else None,
+                silence_seconds=float(args["silenceSeconds"]) if args.get("silenceSeconds") is not None else None,
+            )
+        if action == "stop":
+            return self.voice.stop()
+        if action == "poll":
+            return self.voice.poll(limit=int(args.get("limit", 20)), clear=bool(args.get("clear", True)))
+        if action == "command":
+            return self.voice.command(
+                str(args.get("text") or ""),
+                execute=bool(args.get("execute", True)),
+                wake_word=args.get("wakeWord"),
+            )
+        raise ValueError(f"Unknown voice action: {action!r}")
 
     def _tool_run_steps(self, args: dict[str, Any]) -> dict[str, Any]:
         steps = args.get("steps") or []

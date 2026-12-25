@@ -836,7 +836,7 @@ class WaylandPortalBackend(DesktopBackend):
                 sym = char_to_keysym(ch)
                 self._notify_keysym(sym, True)
                 self._notify_keysym(sym, False)
-                time.sleep(0.005)
+                time.sleep(0.001)
 
     def _screenshot_grim(
         self,
@@ -867,7 +867,7 @@ class WaylandPortalBackend(DesktopBackend):
             scale_x = max_width / img.size[0]
             scale_y = new_h / img.size[1]
             img = img.resize((int(max_width), new_h), Image.Resampling.LANCZOS)
-            img.save(target, format="PNG")
+            img.save(target, format="PNG", compress_level=1)
         return {
             "path": str(target),
             "width": img.size[0],
@@ -880,15 +880,20 @@ class WaylandPortalBackend(DesktopBackend):
             "offsetY": offset_y,
         }
 
-    def screenshot(
-        self,
-        output_path: Path | None = None,
-        region: tuple[int, int, int, int] | None = None,
-        max_width: int | None = None,
-    ) -> dict[str, Any]:
-        # On wlroots compositors (Sway/Hyprland), grim captures immediately with zero portal setup.
+    def capture_image(self) -> tuple[Image.Image, int, int]:
+        """Capture the current PipeWire frame directly as an in-memory PIL Image (no disk I/O)."""
         if not self._connected and shutil.which("grim"):
-            return self._screenshot_grim(output_path, region, max_width)
+            ensure_dirs()
+            tmp = SCREENSHOTS_DIR / f"ocr-{int(time.time() * 1000)}.png"
+            try:
+                meta = self._screenshot_grim(tmp, None, None)
+                with Image.open(tmp) as raw_img:
+                    return raw_img.convert("RGB"), int(meta["screenWidth"]), int(meta["screenHeight"])
+            finally:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
 
         with self._io_lock:
             self._require_connected()
@@ -904,7 +909,6 @@ class WaylandPortalBackend(DesktopBackend):
             if self._appsink is None:
                 raise BackendError("PipeWire capture pipeline is not running.")
 
-            # Non-blocking check avoids stalling 2s on idle damage-driven Wayland screens.
             sample = self._appsink.emit("try-pull-sample", 0)
             if sample is None:
                 sample = self._appsink.get_property("last-sample")
@@ -927,6 +931,19 @@ class WaylandPortalBackend(DesktopBackend):
             img = Image.frombytes("RGB", (raw_w, raw_h), bytes(map_info.data))
         finally:
             buf.unmap(map_info)
+        return img, raw_w, raw_h
+
+    def screenshot(
+        self,
+        output_path: Path | None = None,
+        region: tuple[int, int, int, int] | None = None,
+        max_width: int | None = None,
+    ) -> dict[str, Any]:
+        # On wlroots compositors (Sway/Hyprland), grim captures immediately with zero portal setup.
+        if not self._connected and shutil.which("grim"):
+            return self._screenshot_grim(output_path, region, max_width)
+
+        img, raw_w, raw_h = self.capture_image()
 
         offset_x, offset_y = 0, 0
         if region is not None:
@@ -950,7 +967,7 @@ class WaylandPortalBackend(DesktopBackend):
         ensure_dirs()
         target = Path(output_path) if output_path else SCREENSHOTS_DIR / f"shot-{int(time.time() * 1000)}.png"
         target.parent.mkdir(parents=True, exist_ok=True)
-        img.save(target, format="PNG")
+        img.save(target, format="PNG", compress_level=1)
 
         return {
             "path": str(target),

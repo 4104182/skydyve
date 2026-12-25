@@ -8,6 +8,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from typing import Any
@@ -141,6 +142,112 @@ def compute_tool_timeout(
     return default
 
 
+def _connect_daemon_socket(timeout: float) -> socket.socket:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect(str(SOCKET_PATH))
+        return sock
+    except OSError:
+        sock.close()
+        raise
+
+
+def _read_rpc_response(sock: socket.socket, line_buf: bytearray | None = None) -> dict[str, Any]:
+    buf = line_buf if line_buf is not None else bytearray()
+    while True:
+        nl = buf.find(b"\n")
+        if nl != -1:
+            raw_line = bytes(buf[:nl])
+            del buf[: nl + 1]
+            break
+        chunk = sock.recv(65536)
+        if not chunk:
+            if not buf:
+                raise DaemonError("Empty response from SkyLin daemon.")
+            raw_line = bytes(buf)
+            buf.clear()
+            break
+        buf.extend(chunk)
+    line = raw_line.decode("utf-8", errors="replace")
+    try:
+        resp = json.loads(line)
+    except json.JSONDecodeError as exc:
+        raise DaemonError(f"Invalid JSON from daemon: {line[:200]}") from exc
+    if resp.get("error"):
+        err = resp["error"]
+        msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+        raise DaemonError(msg)
+    return resp
+
+
+class DaemonClient:
+    """Thread-safe persistent keep-alive Unix socket client for the SkyLin daemon."""
+
+    def __init__(self, *, auto_start: bool = True) -> None:
+        self._auto_start = auto_start
+        self._lock = threading.Lock()
+        self._sock: socket.socket | None = None
+        self._buf = bytearray()
+
+    def _ensure_socket(self, timeout: float) -> socket.socket:
+        if self._sock is not None:
+            self._sock.settimeout(timeout)
+            return self._sock
+        try:
+            sock = _connect_daemon_socket(timeout)
+        except OSError:
+            if not self._auto_start:
+                raise DaemonError("SkyLin daemon is not running.")
+            if not start_daemon_background():
+                raise DaemonError(f"Failed to start SkyLin daemon. Check logs at {LOG_PATH}")
+            sock = _connect_daemon_socket(timeout)
+        self._sock = sock
+        self._buf = bytearray()
+        return sock
+
+    def _reset_locked(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+        self._buf = bytearray()
+
+    def call(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        timeout: float = 60.0,
+    ) -> Any:
+        req_id = uuid.uuid4().hex
+        raw = (
+            json.dumps({"id": req_id, "method": method, "params": params or {}}) + "\n"
+        ).encode("utf-8")
+        with self._lock:
+            for attempt in range(2):
+                had_existing = self._sock is not None
+                try:
+                    sock = self._ensure_socket(timeout)
+                    sock.sendall(raw)
+                    resp = _read_rpc_response(sock, self._buf)
+                    return resp.get("result")
+                except (OSError, DaemonError) as exc:
+                    self._reset_locked()
+                    # Retry once transparently if a stale keep-alive socket broke mid-call
+                    if attempt == 0 and had_existing and isinstance(exc, (OSError, DaemonError)):
+                        if "Daemon communication error" in str(exc) or "Empty response" in str(exc) or isinstance(exc, OSError):
+                            continue
+                    if isinstance(exc, OSError):
+                        raise DaemonError(f"Daemon communication error: {exc}") from exc
+                    raise
+
+    def close(self) -> None:
+        with self._lock:
+            self._reset_locked()
+
+
 def send_request(
     method: str,
     params: dict[str, Any] | None = None,
@@ -148,50 +255,29 @@ def send_request(
     auto_start: bool = True,
 ) -> Any:
     """Send a newline-delimited JSON-RPC request to the SkyLin daemon."""
-    if not is_daemon_running():
+    try:
+        sock = _connect_daemon_socket(timeout)
+    except OSError:
         if not auto_start:
             raise DaemonError("SkyLin daemon is not running.")
         if not start_daemon_background():
             raise DaemonError(
                 f"Failed to start SkyLin daemon. Check logs at {LOG_PATH}"
             )
+        try:
+            sock = _connect_daemon_socket(timeout)
+        except OSError as exc:
+            raise DaemonError(f"Daemon communication error: {exc}") from exc
 
     req_id = uuid.uuid4().hex
-    payload = {
-        "id": req_id,
-        "method": method,
-        "params": params or {},
-    }
-    raw = (json.dumps(payload) + "\n").encode("utf-8")
-
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(timeout)
+    raw = (
+        json.dumps({"id": req_id, "method": method, "params": params or {}}) + "\n"
+    ).encode("utf-8")
     try:
-        sock.connect(str(SOCKET_PATH))
         sock.sendall(raw)
-        chunks: list[bytes] = []
-        while True:
-            chunk = sock.recv(65536)
-            if not chunk:
-                break
-            chunks.append(chunk)
-            if b"\n" in chunk:
-                break
+        resp = _read_rpc_response(sock)
     except OSError as exc:
         raise DaemonError(f"Daemon communication error: {exc}") from exc
     finally:
         sock.close()
-
-    if not chunks:
-        raise DaemonError("Empty response from SkyLin daemon.")
-    line = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8", errors="replace")
-    try:
-        resp = json.loads(line)
-    except json.JSONDecodeError as exc:
-        raise DaemonError(f"Invalid JSON from daemon: {line[:200]}") from exc
-
-    if resp.get("error"):
-        err = resp["error"]
-        msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
-        raise DaemonError(msg)
     return resp.get("result")

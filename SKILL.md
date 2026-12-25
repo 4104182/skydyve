@@ -7,15 +7,39 @@ description: "See, understand, and navigate a real Linux desktop (Wayland, X11, 
 
 **SkyLin** (`skylin`) lets you inspect, understand, and operate Linux desktop apps across distributions and desktop managers through a local daemon — including **background control while the user keeps using their mouse and keyboard**.
 
+## Step 0: MCP Setup & Load Gate (Mandatory)
+
+Before automating anything with SkyLin, check whether `skylin` MCP tools are already loaded in your active tool list:
+
+1. **If `skylin` MCP tools are loaded:** Use them directly. Do **not** shell out to the `skylin` CLI.
+2. **If `skylin` MCP tools are NOT loaded:** Do **not** silently stay on the CLI.
+   - **Do what you can automatically:** Run `skylin mcp-setup --check`, and if any detected agent config is missing, run `skylin mcp-setup` to register `skylin mcp` (across Gemini, Antigravity CLI/App/IDE, Claude Code, Cursor, OpenCode, and Codex) and refresh global `SKILL.md` files.
+   - **Prompt the user for what you cannot do:**
+     - Ask the user to **reload/restart their AI client (or refresh MCP servers)** so `skylin` MCP tools load into this session (you cannot restart your own host client).
+     - If `skylin` is not installed or you lack write/shell access, provide the exact one-line install/setup command or `mcpServers` JSON snippet.
+     - If foreground OS permissions are missing (`needsPairing: true` or `uinputAccessible: false`), prompt the user to run `skylin pair` or approve the OS prompt.
+   - Only continue via the slower CLI fallback if the user explicitly asks to proceed without reloading MCP (or in a CLI-only environment without MCP support).
+
 ## Interface Priority: MCP First, CLI Fallback
 
-1. **Prefer SkyLin MCP tools first.** When the `skylin` MCP server is connected, always call its MCP tools directly (`status`, `windows`, `actions`, `snapshot`, `click`, `fill`, `select`, `set_value`, `workspace`, etc.) — zero shell startup overhead, typed schemas, and native image blocks when screenshots are genuinely needed.
-2. **Fall back to the `skylin` CLI** only when MCP tools are unavailable or in shell-only environments (`skylin status`, `skylin windows`, `skylin actions`, `skylin snapshot --window w2`, etc.). Every CLI tool accepts `--json '<object>'` and `--json-out`.
+1. **Prefer SkyLin MCP tools first.** When the `skylin` MCP server is connected, always call its MCP tools directly (`status`, `memory`, `browser`, `voice`, `windows`, `actions`, `snapshot`, `click`, `fill`, `select`, `set_value`, `workspace`, etc.) — persistent keep-alive IPC, typed schemas, and native PNG image blocks when screenshots are genuinely needed.
+2. **Fall back to the `skylin` CLI** only when MCP tools are unavailable after Step 0 or in shell-only environments (`skylin status`, `skylin memory`, `skylin browser navigate --url https://example.com`, `skylin voice status`, `skylin windows`, `skylin actions`, `skylin snapshot --window w2`, etc.). Every CLI tool accepts `--json '<object>'` and `--json-out`.
+
+## Simultaneous Voice Mode & User Reminder
+
+**Always remind the user** (briefly, whenever operating SkyLin on their machine) that they can use **SkyLin Voice Mode** (`voice` MCP tool or `skylin voice`) to speak instructions hands-free while continuing to use their mouse and keyboard simultaneously.
+
+- **Opt-in microphone only:** Never call `voice { action: "start" }` or open the microphone unless the user asks for voice input. SkyLin never launches an audio screen reader (`ScreenReaderEnabled` is never toggled).
+- **Zero interference:** All `voice` calls return `backgroundSafe: true` and never yield on mouse/keyboard activity.
+- **Audio-only fallback:** When no local STT engine (`whisper-cli`, `faster-whisper`, `pocketsphinx`, `SKYLIN_STT_CMD`, `SKYLIN_STT_URL`) is installed, `voice listen` returns `{ engine: "audio-only", audioPath, transcript: null }` — read/inspect the WAV directly if your model supports audio, or tell the user how to configure a local STT command.
 
 ## Background-First & Screenshot-Last Hierarchy
 
-**Do NOT use screenshots to navigate normal apps or switch windows.** Always start at the highest layer that works:
+**Do NOT use screenshots to navigate web pages, normal apps, or switch windows.** Always start at the highest layer that works:
 
+0. **Tier 0 — Direct CDP Background Browser (`browser` tool):**
+   - For **all web pages and browser workflows**, use `browser` (`start`, `navigate`, `snapshot`, `click`, `fill`, `press`, `scroll`, `text`, `eval`, `tabs`, `screenshot`).
+   - Runs headless (`--headless=new`, port `9225`, persistent profile) with `backgroundSafe: true` — **never moves the user's mouse, steals focus, or yields when the user is working**.
 1. **Tier 1 — Zero-cursor OS IPC (Background-safe, never moves the user's mouse):**
    - `actions`: list/invoke `org.gtk.Actions` (app & window actions) and `org.mpris.MediaPlayer2` media controls.
    - `snapshot` (`e*` refs): compact AT-SPI2 tree (only `showing` widgets, semantic depth so GTK4/libadwaita and Electron trees are intact).
@@ -34,17 +58,22 @@ description: "See, understand, and navigate a real Linux desktop (Wayland, X11, 
 
 ## Standard Workflow
 
-1. `status` (once per session) and `windows` to find the target handle (`w1`, `w2`, ...).
-2. Check `actions { action: "list", window: "wX" }` for direct background D-Bus commands (e.g., `reload`, `scan-folder`, `new-session`).
-3. Call `snapshot { window: "wX", interactive: true }` (use `find` / `within` / `diff` to stay compact).
-4. Act with `actions`, `click`, `fill`, `select`, or `set_value`. For interactive apps that shouldn't disturb the user, prefer `launch { target: "...", background: true }`.
-5. Verify with `snapshot { diff: true }` or `wait_for` — not screenshots.
+1. **Step 0:** Confirm `skylin` MCP tools are loaded (if not, run `skylin mcp-setup` and ask the user to reload their client).
+2. Call `status` (once per session) and `memory { action: "summary" }` (or inspect `status.memory`) to recall recent actions, launched windows/tabs, and the current task. Use `memory { action: "set_task", task: "..." }` on multi-step tasks.
+3. For **web pages**, use `browser` directly in the background (no physical mouse/focus impact).
+4. For **native apps**, list `windows` (`w1`, `w2`, ...), check `actions { action: "list", window: "wX" }` for direct background D-Bus commands, then call `snapshot { window: "wX", interactive: true }` (cached via `Atspi.Cache.ALL`; use `find` / `within` / `diff` to stay compact).
+5. Act with `browser`, `actions`, `click`, `fill`, `select`, or `set_value`. For interactive GUI apps that shouldn't disturb the user, prefer `launch { target: "...", background: true }`.
+6. Verify with `browser snapshot` / `browser text`, `snapshot { diff: true }`, or `wait_for` — not screenshots.
+7. Include a brief reminder that the user can use **Voice Mode** (`voice` / `skylin voice`) to give hands-free instructions while working simultaneously.
 
 ## Tool Reference
 
 | MCP Tool | Key Arguments | CLI Equivalent | Purpose |
 | --- | --- | --- | --- |
-| `status` | — | `skylin status` | Session, inputBackend (`uinput`/`portal`/`x11`), workspace, AT-SPI2, OCR, user idle |
+| `status` | — | `skylin status` | Session, `mcp` setup, `memory`, `browser`, `voice`, `inputBackend`, workspace, AT-SPI2, OCR |
+| `memory` | `action` (`summary`\|`list`\|`set_task`\|`clear`), `limit`, `tool`, `window`, `task`, `note` | `skylin memory [action]` (`history` alias) | Persistent session memory & redacted 500-event action journal |
+| `browser` | `action`, `url`, `ref`, `selector`, `text`, `key`, `tabId`, `headed`, `port` | `skylin browser <action>` | Headless/background Chromium CDP control (`backgroundSafe: true`) |
+| `voice` | `action` (`status`\|`listen`\|`start`\|`stop`\|`poll`\|`command`), `text`, `wakeWord`, `autoDispatch` | `skylin voice [action]` | Opt-in hands-free voice input & safe background command routing |
 | `windows` | `action`, `window`, `workspace` | `skylin windows [action] [window]` | List windows (`/proc` + `inWorkspace`), or focus/close/minimize/maximize |
 | `launch` | `target`, `args`, `background` | `skylin launch [--background] <target>` | Launch app with a11y flags (optionally in isolated Xvfb workspace) |
 | `actions` | `action` (`list`\|`invoke`\|`mpris`), `window`, `name`, `scope`, `param` | `skylin actions [list\|invoke\|mpris]` | Background-safe D-Bus `org.gtk.Actions` & `MPRIS` control |

@@ -72,7 +72,7 @@ class SkyLinDaemon:
         return False  # run once in GLib.idle_add
 
     def serve_forever(self) -> None:
-        set_process_name()
+        set_process_name(with_glib=True)
         ensure_dirs()
         settings = load_settings()
         if settings.get("autoEnableA11y", True):
@@ -89,24 +89,31 @@ class SkyLinDaemon:
 
         class Handler(socketserver.StreamRequestHandler):
             def handle(self) -> None:
-                raw = self.rfile.readline()
-                if not raw:
-                    return
-                req_id = None
-                try:
-                    req = json.loads(raw.decode("utf-8"))
-                    req_id = req.get("id")
-                    method = str(req.get("method", ""))
-                    params = req.get("params") or {}
-                    result = daemon_ref._handle_rpc(method, params)
-                    resp = {"id": req_id, "result": result}
-                except Exception as exc:
-                    resp = {
-                        "id": req_id,
-                        "error": {"code": -32000, "message": str(exc)},
-                    }
-                self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
-                self.wfile.flush()
+                while True:
+                    try:
+                        raw = self.rfile.readline()
+                    except OSError:
+                        return
+                    if not raw:
+                        return
+                    req_id = None
+                    try:
+                        req = json.loads(raw.decode("utf-8"))
+                        req_id = req.get("id")
+                        method = str(req.get("method", ""))
+                        params = req.get("params") or {}
+                        result = daemon_ref._handle_rpc(method, params)
+                        resp = {"id": req_id, "result": result}
+                    except Exception as exc:
+                        resp = {
+                            "id": req_id,
+                            "error": {"code": -32000, "message": str(exc)},
+                        }
+                    try:
+                        self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
+                        self.wfile.flush()
+                    except OSError:
+                        return
 
         self._server = _UnixJSONRPCServer(str(SOCKET_PATH), Handler)
         try:

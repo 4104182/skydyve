@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import time
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -206,6 +207,44 @@ def _safe_extents(node: Any) -> tuple[int, int, int, int] | None:
         return None
 
 
+def _enable_app_cache(app: Any) -> None:
+    """Enable libatspi property caching so tree walks batch D-Bus IPC via Cache.GetItems."""
+    if Atspi is None or app is None or not hasattr(app, "set_cache_mask"):
+        return
+    try:
+        app.set_cache_mask(Atspi.Cache.ALL)
+    except Exception:
+        pass
+
+
+def _safe_interfaces(node: Any) -> set[str] | None:
+    """Return implemented AT-SPI2 interface names when exposed, else None."""
+    if not hasattr(node, "get_interfaces"):
+        return None
+    try:
+        raw = node.get_interfaces()
+        if raw is None:
+            return None
+        return {str(i) for i in raw}
+    except Exception:
+        return None
+
+
+def _is_showing_fast(node: Any) -> bool | None:
+    """Fast check for ATSPI_STATE_SHOWING using StateSet.contains (no full state enum)."""
+    if Atspi is None:
+        return None
+    try:
+        ss = node.get_state_set()
+        if ss is None:
+            return False
+        if hasattr(ss, "contains"):
+            return bool(ss.contains(Atspi.StateType.SHOWING))
+    except Exception:
+        return None
+    return None
+
+
 def _safe_states(node: Any) -> set[str]:
     states: set[str] = set()
     try:
@@ -332,13 +371,33 @@ _DBUS_IGNORED_PREFIXES: tuple[str, ...] = (
 )
 
 
-def extract_node_info(node: Any, *, skip_hidden: bool = False) -> dict[str, Any]:
+def extract_node_info(
+    node: Any,
+    *,
+    skip_hidden: bool = False,
+    need_extents: bool = False,
+    interactive_only: bool = False,
+) -> dict[str, Any]:
     """Safely extract structured accessibility metadata from an AT-SPI2 or mock node."""
     # Fast path for duck-typed test mocks
     if hasattr(node, "to_node_info") and callable(node.to_node_info):
         return node.to_node_info()
 
-    # Check states first so hidden/collapsed subtrees skip all remaining D-Bus calls.
+    # Check ATSPI_STATE_SHOWING first so hidden/collapsed subtrees skip all remaining D-Bus calls.
+    if skip_hidden:
+        showing = _is_showing_fast(node)
+        if showing is False:
+            return {
+                "role": "",
+                "name": "",
+                "description": "",
+                "states": set(),
+                "actions": [],
+                "text": None,
+                "extents": None,
+                "editable": False,
+            }
+
     states = _safe_states(node)
     if skip_hidden and "showing" not in states:
         return {
@@ -363,16 +422,29 @@ def extract_node_info(node: Any, *, skip_hidden: bool = False) -> dict[str, Any]
     except Exception:
         pass
 
-    actions = _safe_actions(node)
-    extents = _safe_extents(node) if (role not in _LAYOUT_ONLY_ROLES or actions) else None
-    text = _safe_text(node, role) if role in _TEXT_VALUE_ROLES else None
-
-    editable = False
-    if role in _EDITABLE_ROLES:
-        try:
-            editable = bool(node.get_editable_text_iface())
-        except Exception:
-            pass
+    ifaces = _safe_interfaces(node)
+    if ifaces is not None:
+        actions = _safe_actions(node) if "Action" in ifaces else []
+        extents = _safe_extents(node) if (need_extents and "Component" in ifaces and (role not in _LAYOUT_ONLY_ROLES or actions)) else None
+        want_text = role in _TEXT_VALUE_ROLES and (not interactive_only or role in _EDITABLE_ROLES or role in ("slider", "spin button"))
+        text = _safe_text(node, role) if (want_text and ("Text" in ifaces or "Value" in ifaces)) else None
+        editable = False
+        if role in _EDITABLE_ROLES and "EditableText" in ifaces:
+            try:
+                editable = bool(node.get_editable_text_iface())
+            except Exception:
+                pass
+    else:
+        actions = [] if role in _LAYOUT_ONLY_ROLES else _safe_actions(node)
+        extents = _safe_extents(node) if (need_extents and (role not in _LAYOUT_ONLY_ROLES or actions)) else None
+        want_text = role in _TEXT_VALUE_ROLES and (not interactive_only or role in _EDITABLE_ROLES or role in ("slider", "spin button"))
+        text = _safe_text(node, role) if want_text else None
+        editable = False
+        if role in _EDITABLE_ROLES:
+            try:
+                editable = bool(node.get_editable_text_iface())
+            except Exception:
+                pass
 
     return {
         "role": role,
@@ -410,28 +482,31 @@ def list_apps() -> list[dict[str, Any]]:
     return apps
 
 
-def list_windows() -> list[WindowInfo]:
-    """Enumerate visible top-level windows enriched with /proc/<pid> metadata."""
+def list_windows_and_app_count() -> tuple[list[WindowInfo], int]:
+    """Enumerate visible top-level windows and AT-SPI2 app count in a single desktop pass."""
     if Atspi is None:
-        return []
+        return [], 0
     windows: list[WindowInfo] = []
     try:
         desktop = Atspi.get_desktop(0)
         app_count = int(desktop.get_child_count())
     except Exception:
-        return []
+        return [], 0
 
     idx = 1
+    apps_seen = 0
     for i in range(app_count):
         app = desktop.get_child_at_index(i)
         if not app:
             continue
+        _enable_app_cache(app)
         try:
             app_name = str(app.get_name() or "")
             pid = int(app.get_process_id())
             frame_count = int(app.get_child_count())
         except Exception:
             continue
+        apps_seen += 1
 
         proc_info = read_proc_info(pid)
         for j in range(frame_count):
@@ -469,7 +544,13 @@ def list_windows() -> list[WindowInfo]:
                 )
             )
             idx += 1
-    return windows
+    return windows, apps_seen
+
+
+def list_windows() -> list[WindowInfo]:
+    """Enumerate visible top-level windows enriched with /proc/<pid> metadata."""
+    wins, _ = list_windows_and_app_count()
+    return wins
 
 
 def resolve_window(
@@ -661,10 +742,26 @@ def _get_session_bus() -> Any:
     return Gio.bus_get_sync(Gio.BusType.SESSION, None)
 
 
+_DBUS_PID_CACHE: dict[int, tuple[float, list[str]]] = {}
+_DBUS_PID_CACHE_TTL = 5.0
+
+
+def invalidate_dbus_pid_cache(pid: int | None = None) -> None:
+    """Invalidate cached session D-Bus service names for one PID or all PIDs."""
+    if pid is None:
+        _DBUS_PID_CACHE.clear()
+    else:
+        _DBUS_PID_CACHE.pop(pid, None)
+
+
 def find_dbus_names_for_pid(pid: int) -> list[str]:
-    """Find well-known session D-Bus service names owned by `pid`."""
+    """Find well-known session D-Bus service names owned by `pid` (cached for 5s)."""
     if pid <= 0 or Gio is None or GLib is None:
         return []
+    now = time.monotonic()
+    cached = _DBUS_PID_CACHE.get(pid)
+    if cached is not None and (now - cached[0]) < _DBUS_PID_CACHE_TTL:
+        return list(cached[1])
     matches: list[str] = []
     try:
         bus = _get_session_bus()
@@ -703,7 +800,9 @@ def find_dbus_names_for_pid(pid: int) -> list[str]:
                 continue
     except Exception:
         return []
-    return sorted(matches)
+    result = sorted(matches)
+    _DBUS_PID_CACHE[pid] = (now, result)
+    return list(result)
 
 
 def _activate_dbus_application(pid: int) -> bool:

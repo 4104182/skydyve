@@ -12,8 +12,8 @@ from typing import Any
 PROCESS_NAME: str = "SkyLin"
 
 
-def set_process_name(name: str = PROCESS_NAME) -> bool:
-    """Set Linux process name (/proc/comm) via prctl and GLib program/application names."""
+def set_process_name(name: str = PROCESS_NAME, *, with_glib: bool = False) -> bool:
+    """Set Linux process name (/proc/comm) via prctl and optionally GLib names."""
     ok = False
     try:
         libc = ctypes.CDLL("libc.so.6")
@@ -21,16 +21,18 @@ def set_process_name(name: str = PROCESS_NAME) -> bool:
         ok = libc.prctl(15, encoded, 0, 0, 0) == 0  # PR_SET_NAME = 15
     except Exception:
         pass
-    try:
-        import gi
+    if with_glib:
+        try:
+            import gi
 
-        gi.require_version("GLib", "2.0")
-        from gi.repository import GLib
+            gi.require_version("GLib", "2.0")
+            from gi.repository import GLib
 
-        GLib.set_prgname(name)
-        GLib.set_application_name(name)
-    except Exception:
-        pass
+            GLib.set_prgname(name)
+            if not GLib.get_application_name():
+                GLib.set_application_name(name)
+        except Exception:
+            pass
     return ok
 
 
@@ -57,10 +59,14 @@ RUNTIME_DIR: Path = _runtime_dir()
 SETTINGS_PATH: Path = CONFIG_DIR / "settings.json"
 RESTORE_TOKEN_PATH: Path = DATA_DIR / "restore-token"
 LOG_PATH: Path = DATA_DIR / "daemon.log"
+HISTORY_PATH: Path = DATA_DIR / "history.jsonl"
+SESSION_PATH: Path = DATA_DIR / "session.json"
+BROWSER_PROFILE_DIR: Path = DATA_DIR / "browser-profile"
 
 SOCKET_PATH: Path = RUNTIME_DIR / "skylin.sock"
 PID_PATH: Path = RUNTIME_DIR / "daemon.pid"
 SCREENSHOTS_DIR: Path = RUNTIME_DIR / "screenshots"
+VOICE_DIR: Path = RUNTIME_DIR / "voice"
 
 ENV_D_PATH: Path = Path.home() / ".config" / "environment.d" / "90-skylin-a11y.conf"
 
@@ -80,7 +86,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "ocrMinConfidence": 45,
     "userPriority": True,
     "userIdleThresholdMs": 2000,
-    "yieldWaitSeconds": 3.0,
+    "yieldWaitSeconds": 0.8,
+    "voiceReminderEnabled": True,
+    "voiceWakeWord": None,
+    "voiceEnergyThreshold": 450,
+    "voiceSilenceSeconds": 1.2,
+    "voiceMaxDurationSeconds": 15.0,
+    "voiceAutoDispatch": False,
+    "voiceSttCommand": None,
 }
 
 
@@ -90,7 +103,8 @@ def ensure_dirs() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
-    for d in (DATA_DIR, RUNTIME_DIR, SCREENSHOTS_DIR):
+    VOICE_DIR.mkdir(parents=True, exist_ok=True)
+    for d in (DATA_DIR, RUNTIME_DIR, SCREENSHOTS_DIR, VOICE_DIR):
         try:
             os.chmod(d, 0o700)
         except OSError:

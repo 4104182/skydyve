@@ -10,19 +10,25 @@ from typing import Any, Callable
 
 from skylin import __version__
 from skylin.config import set_process_name
-from skylin.protocol import compute_tool_timeout, send_request
+from skylin.protocol import DaemonClient, compute_tool_timeout, send_request
 from skylin.tools import TOOL_SCHEMAS
 
 SKILL_URI = "skill://skylin/SKILL.md"
 SERVER_INSTRUCTIONS = (
-    "SkyLin controls the user's real Linux desktop. Read skill://skylin/SKILL.md first. "
-    "Prefer SkyLin MCP tools first (use the `skylin` CLI only as fallback). Follow the "
-    "progressive fallback order: (1) call `snapshot` (AT-SPI2 semantic tree with e* refs; "
-    "auto-wakes Chromium/Electron and auto-falls back to OCR o* refs when tesseract is "
-    "installed), (2) use `screenshot` with `grid: true` for icon-only or visual canvases, "
-    "(3) use `clipboard` (`copy_focused`) for text buffers AT-SPI2 does not expose. User "
-    "input always comes first: if a call returns `yieldedToUser: true`, stop and wait or "
-    "ask the user. Call `handoff` for sudo, passwords, 2FA, or human-only steps."
+    "SkyLin controls the user's real Linux desktop and headless background browsers. "
+    "Read skill://skylin/SKILL.md first. Always prefer SkyLin MCP tools first (use the "
+    "`skylin` CLI only as fallback). Call `memory` (or inspect `status.memory`) to recall "
+    "recent actions, launched windows/tabs, and the current task. For web pages and browser "
+    "automation, use `browser` (background-safe CDP — zero mouse/focus interference, never "
+    "yields when the user moves the mouse). For native desktop apps, follow the hierarchy: "
+    "(1) `actions` (D-Bus org.gtk.Actions / MPRIS) and `snapshot` (AT-SPI2 semantic tree "
+    "with e* refs; auto-falls back to OCR o* refs when tesseract is installed), "
+    "(2) `workspace` / `launch { background: true }` for isolated Xvfb background apps, "
+    "(3) foreground input only when needed (if `yieldedToUser: true`, stop and wait or "
+    "switch to background tools), (4) `screenshot` strictly as a last resort. "
+    "Always remind the user that they can use SkyLin Voice Mode (`voice` tool or "
+    "`skylin voice`) for hands-free simultaneous operation while using their mouse and keyboard. "
+    "Call `handoff` for sudo, passwords, 2FA, or human-only steps."
 )
 
 
@@ -39,9 +45,9 @@ def load_skill_markdown() -> str:
 
 def _format_tool_result(tool_name: str, result: Any) -> dict[str, Any]:
     content: list[dict[str, Any]] = []
-    if tool_name == "screenshot" and isinstance(result, dict) and result.get("path"):
+    if tool_name in ("screenshot", "browser") and isinstance(result, dict) and result.get("path"):
         img_path = Path(result["path"])
-        if img_path.is_file():
+        if img_path.is_file() and img_path.suffix.lower() == ".png":
             encoded = base64.b64encode(img_path.read_bytes()).decode("ascii")
             content.append(
                 {
@@ -175,26 +181,44 @@ def run_stdio_server(
     dispatcher: Callable[[str, dict[str, Any]], Any] | None = None,
 ) -> None:
     """Run the MCP JSON-RPC 2.0 loop over newline-delimited stdio."""
-    set_process_name()
+    set_process_name(with_glib=True)
     reader = in_stream if in_stream is not None else sys.stdin
     writer = out_stream if out_stream is not None else sys.stdout
+    client: DaemonClient | None = None
+    active_dispatcher = dispatcher
+    if active_dispatcher is None:
+        client = DaemonClient(auto_start=True)
 
-    for line in reader:
-        raw = line.strip()
-        if not raw:
-            continue
-        try:
-            msg = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            err_resp = {
-                "jsonrpc": "2.0",
-                "id": None,
-                "error": {"code": -32700, "message": f"Parse error: {exc}"},
-            }
-            writer.write(json.dumps(err_resp) + "\n")
-            writer.flush()
-            continue
-        resp = handle_message(msg, dispatcher=dispatcher)
-        if resp is not None:
-            writer.write(json.dumps(resp) + "\n")
-            writer.flush()
+        def _dispatch(name: str, args: dict[str, Any]) -> Any:
+            assert client is not None
+            return client.call(
+                "tool",
+                {"name": name, "args": args},
+                timeout=compute_tool_timeout(name, args),
+            )
+
+        active_dispatcher = _dispatch
+
+    try:
+        for line in reader:
+            raw = line.strip()
+            if not raw:
+                continue
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                err_resp = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                }
+                writer.write(json.dumps(err_resp) + "\n")
+                writer.flush()
+                continue
+            resp = handle_message(msg, dispatcher=active_dispatcher)
+            if resp is not None:
+                writer.write(json.dumps(resp) + "\n")
+                writer.flush()
+    finally:
+        if client is not None:
+            client.close()

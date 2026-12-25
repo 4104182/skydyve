@@ -288,6 +288,94 @@ def _build_parser() -> argparse.ArgumentParser:
     p_steps.add_argument("steps_json", nargs="?")
     add_json_flag(p_steps)
 
+    p_mcpset = sub.add_parser("mcp-setup", help="Check or register `skylin mcp` in detected AI agent configs.")
+    p_mcpset.add_argument("--check", action="store_true", help="Inspect MCP config status without modifying files.")
+    p_mcpset.add_argument("--agent", "-a", action="append", help="Configure specific agent(s) only.")
+    p_mcpset.add_argument("--no-skills", action="store_true", help="Skip refreshing global SKILL.md files.")
+
+    for mem_name in ("memory", "history"):
+        p_mem = sub.add_parser(mem_name, help="Read or update persistent session memory and action history.")
+        p_mem.add_argument(
+            "action",
+            nargs="?",
+            default="summary",
+            choices=["summary", "list", "set-task", "clear"],
+        )
+        p_mem.add_argument("--limit", type=int, default=15)
+        p_mem.add_argument("--tool")
+        p_mem.add_argument("--window", "-w")
+        p_mem.add_argument("--task")
+        p_mem.add_argument("--note")
+        add_json_flag(p_mem)
+
+    p_br = sub.add_parser("browser", help="Control a background Chromium browser via pure-stdlib CDP.")
+    p_br.add_argument(
+        "action",
+        nargs="?",
+        default="status",
+        choices=[
+            "status",
+            "start",
+            "connect",
+            "stop",
+            "tabs",
+            "open",
+            "navigate",
+            "close",
+            "snapshot",
+            "click",
+            "fill",
+            "press",
+            "scroll",
+            "text",
+            "eval",
+            "screenshot",
+        ],
+    )
+    p_br.add_argument("target", nargs="?", help="Optional URL, ref, key, or JS expression.")
+    p_br.add_argument("--url")
+    p_br.add_argument("--port", type=int)
+    p_br.add_argument("--headed", action="store_true", help="Launch visible browser window instead of headless=new.")
+    p_br.add_argument("--binary")
+    p_br.add_argument("--tab", dest="tab_id")
+    p_br.add_argument("--ref")
+    p_br.add_argument("--selector")
+    p_br.add_argument("--x", type=float)
+    p_br.add_argument("--y", type=float)
+    p_br.add_argument("--text")
+    p_br.add_argument("--key")
+    p_br.add_argument("--dx", type=float, default=0.0)
+    p_br.add_argument("--dy", type=float, default=600.0)
+    p_br.add_argument("--expression")
+    p_br.add_argument("--output", "-o")
+    p_br.add_argument("--find")
+    p_br.add_argument("--full", action="store_true", help="Include headings and text nodes in snapshot.")
+    p_br.add_argument("--max-items", type=int, default=100)
+    p_br.add_argument("--max-chars", type=int, default=8000)
+    p_br.add_argument("--no-clear", action="store_true")
+    p_br.add_argument("--button", choices=["left", "right", "middle"], default="left")
+    p_br.add_argument("--double", action="store_true")
+    add_json_flag(p_br)
+
+    p_voice = sub.add_parser("voice", help="Opt-in hands-free voice input and safe background command routing.")
+    p_voice.add_argument(
+        "action",
+        nargs="?",
+        default="status",
+        choices=["status", "listen", "start", "stop", "poll", "command"],
+    )
+    p_voice.add_argument("text", nargs="?", help="Spoken phrase for `voice command`.")
+    p_voice.add_argument("--timeout", type=float, default=8.0)
+    p_voice.add_argument("--max-duration", type=float)
+    p_voice.add_argument("--silence", type=float)
+    p_voice.add_argument("--threshold", type=float)
+    p_voice.add_argument("--wake-word")
+    p_voice.add_argument("--auto-dispatch", action="store_true")
+    p_voice.add_argument("--no-execute", action="store_true")
+    p_voice.add_argument("--no-keep", action="store_true")
+    p_voice.add_argument("--limit", type=int, default=20)
+    add_json_flag(p_voice)
+
     return parser
 
 
@@ -301,7 +389,7 @@ def _parse_region(raw: str | None) -> list[int] | None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    set_process_name()
+    set_process_name(with_glib=False)
     parser = _build_parser()
     ns = parser.parse_args(argv)
     cmd = ns.command
@@ -343,6 +431,16 @@ def main(argv: list[str] | None = None) -> int:
 
             run_stdio_server()
             return 0
+        if cmd == "mcp-setup":
+            from skylin.installer import check_mcp_setup, setup_mcp
+
+            if ns.check:
+                res = check_mcp_setup()
+                print(json.dumps(res, indent=2))
+                return 0 if res.get("allConfigured") else 1
+            res = setup_mcp(agents=ns.agent, install_skill_files=not ns.no_skills)
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
         if cmd == "install":
             from skylin.installer import run_install
 
@@ -378,7 +476,21 @@ def main(argv: list[str] | None = None) -> int:
 
         # Tool dispatch
         if cmd == "status":
-            return _call_tool("status", _merge_json_arg({}, ns.json_arg), ns.json_out)
+            args = _merge_json_arg({}, ns.json_arg)
+            res = send_request("tool", {"name": "status", "args": args}, timeout=compute_tool_timeout("status", args))
+            _print_result(res, json_out=ns.json_out)
+            if isinstance(res, dict):
+                mcp_info = res.get("mcp") or {}
+                missing_mcp = mcp_info.get("missing") or []
+                if missing_mcp:
+                    print(
+                        f"skylin hint: MCP not configured for {', '.join(missing_mcp)}. "
+                        "Run `skylin mcp-setup` and reload your AI client so MCP tools load.",
+                        file=sys.stderr,
+                    )
+                if res.get("ok") is False:
+                    return 1
+            return 0
         if cmd == "windows":
             args = {"action": ns.action}
             if ns.window:
@@ -634,6 +746,88 @@ def main(argv: list[str] | None = None) -> int:
             if ns.steps_json:
                 args["steps"] = json.loads(ns.steps_json)
             return _call_tool("run_steps", _merge_json_arg(args, ns.json_arg), ns.json_out)
+        if cmd in ("memory", "history"):
+            args = {"action": ns.action, "limit": ns.limit}
+            if ns.tool:
+                args["tool"] = ns.tool
+            if ns.window:
+                args["window"] = ns.window
+            if ns.task is not None:
+                args["task"] = ns.task
+            if ns.note is not None:
+                args["note"] = ns.note
+            return _call_tool("memory", _merge_json_arg(args, ns.json_arg), ns.json_out)
+        if cmd == "browser":
+            act = ns.action
+            args: dict[str, Any] = {
+                "action": act,
+                "interactive": not ns.full,
+                "maxItems": ns.max_items,
+                "maxChars": ns.max_chars,
+                "clear": not ns.no_clear,
+                "button": ns.button,
+                "double": ns.double,
+                "dx": ns.dx,
+                "dy": ns.dy,
+            }
+            if ns.headed:
+                args["headed"] = True
+                args["headless"] = False
+            for k, v in (
+                ("url", ns.url),
+                ("port", ns.port),
+                ("binary", ns.binary),
+                ("tabId", ns.tab_id),
+                ("ref", ns.ref),
+                ("selector", ns.selector),
+                ("x", ns.x),
+                ("y", ns.y),
+                ("text", ns.text),
+                ("key", ns.key),
+                ("expression", ns.expression),
+                ("output", ns.output),
+                ("find", ns.find),
+            ):
+                if v is not None:
+                    args[k] = v
+            if ns.target is not None:
+                if act in ("navigate", "open", "start") and "url" not in args:
+                    args["url"] = ns.target
+                elif act == "click" and "ref" not in args:
+                    args["ref"] = ns.target
+                elif act == "press" and "key" not in args:
+                    args["key"] = ns.target
+                elif act == "eval" and "expression" not in args:
+                    args["expression"] = ns.target
+                elif act == "fill" and "ref" not in args:
+                    args["ref"] = ns.target
+            return _call_tool(
+                "browser",
+                _merge_json_arg(args, ns.json_arg),
+                ns.json_out,
+                raw_text_key="text" if act in ("snapshot", "text") else None,
+            )
+        if cmd == "voice":
+            args = {
+                "action": ns.action,
+                "timeout": ns.timeout,
+                "limit": ns.limit,
+                "execute": not ns.no_execute,
+                "keepAudio": not ns.no_keep,
+            }
+            if ns.text is not None:
+                args["text"] = ns.text
+            if ns.max_duration is not None:
+                args["maxDuration"] = ns.max_duration
+            if ns.silence is not None:
+                args["silenceSeconds"] = ns.silence
+            if ns.threshold is not None:
+                args["energyThreshold"] = ns.threshold
+            if ns.wake_word is not None:
+                args["wakeWord"] = ns.wake_word
+            if ns.auto_dispatch:
+                args["autoDispatch"] = True
+            return _call_tool("voice", _merge_json_arg(args, ns.json_arg), ns.json_out)
 
     except Exception as exc:
         print(f"skylin error: {exc}", file=sys.stderr)

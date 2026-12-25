@@ -12,6 +12,8 @@ from typing import Any, Callable
 from skylin.a11y import ocr as ocr_mod
 from skylin.a11y.tree import (
     WindowInfo,
+    _enable_app_cache,
+    _safe_extents,
     extract_node_info,
     is_chromium_or_electron,
     wake_up_accessible_tree,
@@ -100,6 +102,22 @@ class RefEntry:
     window_active: bool = True
     cx: int | None = None
     cy: int | None = None
+    _extents_resolved: bool = field(default=False, repr=False)
+
+    def ensure_extents(self) -> tuple[int, int, int, int] | None:
+        """Lazily fetch AT-SPI2 bounding box once when coordinates are actually needed."""
+        if self.extents is not None:
+            self._extents_resolved = True
+            return self.extents
+        if self.kind != "atspi" or self._extents_resolved or self.accessible is None:
+            return self.extents
+        self._extents_resolved = True
+        ext = _safe_extents(self.accessible)
+        if ext is not None:
+            self.extents = ext
+            self.cx = ext[0] + ext[2] // 2
+            self.cy = ext[1] + ext[3] // 2
+        return self.extents
 
 
 @dataclass
@@ -174,6 +192,7 @@ def walk_tree(
     interactive_only: bool = False,
     max_nodes: int = 2500,
     max_raw_depth: int = 40,
+    max_emit: int | None = None,
 ) -> WalkResult:
     """Walk an AT-SPI2 (or mock) accessible tree into compact lines and RefEntries."""
     entries: list[tuple[str, str, int, bool, RefEntry | None]] = []
@@ -186,9 +205,16 @@ def walk_tree(
         nonlocal ref_counter, interactive_count, visited
         if node is None or visited >= max_nodes or raw_depth > max_raw_depth or indent_level > max_depth + 1:
             return
+        if max_emit is not None and len(entries) >= max_emit:
+            return
         visited += 1
 
-        info = extract_node_info(node, skip_hidden=(raw_depth > 0))
+        info = extract_node_info(
+            node,
+            skip_hidden=(raw_depth > 0),
+            need_extents=False,
+            interactive_only=interactive_only,
+        )
         role = info["role"]
 
         # Skip non-visible subtrees (except top-level root)
@@ -239,7 +265,7 @@ def walk_tree(
         except Exception:
             count = 0
         for i in range(min(count, 200)):
-            if visited >= max_nodes:
+            if visited >= max_nodes or (max_emit is not None and len(entries) >= max_emit):
                 break
             try:
                 child = node.get_child_at_index(i)
@@ -328,6 +354,7 @@ class SnapshotManager:
         self.refs: dict[str, dict[str, RefEntry]] = {}
         self.last_window_id: str | None = None
         self.prev_lines: dict[str, list[str]] = {}
+        self._wakeup_cache: dict[int, float] = {}
 
     def lookup_ref(self, ref_id: str, window_id: str | None = None) -> RefEntry | None:
         key = ref_id.strip()
@@ -347,8 +374,9 @@ class SnapshotManager:
             table = self.refs.get(target or "", {})
             items: list[dict[str, Any]] = []
             for entry in table.values():
-                if entry.extents:
-                    x, y, w, h = entry.extents
+                ext = entry.ensure_extents()
+                if ext:
+                    x, y, w, h = ext
                     items.append({"ref": entry.ref, "x": x, "y": y, "w": w, "h": h})
             return items
 
@@ -378,19 +406,30 @@ class SnapshotManager:
                 raise ValueError(f"Unknown or non-AT-SPI2 ref for --within: {within!r}")
             root = sub.accessible
 
+        _enable_app_cache(win.app_accessible)
+        early_cap = (
+            int(max_items)
+            if (interactive and not find and not diff and not delta and max_items > 0)
+            else None
+        )
         walk = walk_tree(
             root,
             window_id=win.id,
             max_depth=depth,
             interactive_only=interactive,
+            max_emit=early_cap,
         )
 
         woke_up = False
+        now = time.monotonic()
+        last_wake = self._wakeup_cache.get(win.pid, 0.0)
         if (
             not within
             and walk.interactive_count < SPARSE_INTERACTIVE_THRESHOLD
             and is_chromium_or_electron(win.app, win.exe, win.cmdline)
+            and (last_wake == 0.0 or (now - last_wake) >= 30.0)
         ):
+            self._wakeup_cache[win.pid] = now
             if wake_up_accessible_tree(win.app_accessible, win.accessible):
                 woke_up = True
                 if wakeup_wait > 0:
@@ -400,6 +439,7 @@ class SnapshotManager:
                     window_id=win.id,
                     max_depth=depth,
                     interactive_only=interactive,
+                    max_emit=early_cap,
                 )
 
         merged_refs: dict[str, RefEntry] = {}
@@ -415,7 +455,12 @@ class SnapshotManager:
         should_ocr = False
         if ocr_mode == "always":
             should_ocr = True
-        elif ocr_mode == "auto" and not within and walk.interactive_count < SPARSE_INTERACTIVE_THRESHOLD:
+        elif (
+            ocr_mode == "auto"
+            and win.active
+            and not within
+            and walk.interactive_count < SPARSE_INTERACTIVE_THRESHOLD
+        ):
             should_ocr = True
 
         if should_ocr and has_ocr and ocr_runner is not None:

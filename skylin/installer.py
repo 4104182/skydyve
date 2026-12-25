@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import compileall
 import json
 import os
 import re
@@ -460,6 +461,7 @@ def check_dependencies() -> dict[str, Any]:
         "skills": {
             "globalInstalled": (Path.home() / ".agents" / "skills" / "skylin" / "SKILL.md").is_file(),
         },
+        "mcp": check_mcp_setup(),
         "missingRequired": missing_required,
         "aptCommand": (
             f"sudo apt install -y {' '.join(sorted(set(apt_hints)))}" if apt_hints else None
@@ -558,6 +560,12 @@ def install_launcher(bin_dir: Path | None = None, repo_root: Path | None = None)
     )
     _atomic_write(launcher, script, mode=0o755)
     os.chmod(launcher, launcher.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    try:
+        pkg_dir = root / "skylin"
+        if pkg_dir.is_dir():
+            compileall.compile_dir(str(pkg_dir), quiet=1, force=False)
+    except Exception:
+        pass
     return launcher
 
 
@@ -625,6 +633,121 @@ def _unpatch_codex_toml(path: Path) -> bool:
     return True
 
 
+def _agent_mcp_targets(home: Path) -> list[dict[str, Any]]:
+    """Single source of truth for supported AI agent MCP config paths."""
+    return [
+        {
+            "agent": "gemini",
+            "path": home / ".gemini" / "settings.json",
+            "format": "json",
+            "key": "mcpServers",
+            "detected": (home / ".gemini").exists(),
+        },
+        {
+            "agent": "antigravity-cli",
+            "path": home / ".gemini" / "config" / "mcp_config.json",
+            "format": "json",
+            "key": "mcpServers",
+            "detected": (home / ".gemini" / "config").exists(),
+        },
+        {
+            "agent": "antigravity",
+            "path": home / ".gemini" / "antigravity" / "mcp_config.json",
+            "format": "json",
+            "key": "mcpServers",
+            "detected": (home / ".gemini" / "antigravity").exists(),
+        },
+        {
+            "agent": "antigravity-ide",
+            "path": home / ".gemini" / "antigravity-ide" / "mcp_config.json",
+            "format": "json",
+            "key": "mcpServers",
+            "detected": (home / ".gemini" / "antigravity-ide").exists(),
+        },
+        {
+            "agent": "claude",
+            "path": home / ".claude.json",
+            "format": "json",
+            "key": "mcpServers",
+            "detected": (home / ".claude.json").exists(),
+        },
+        {
+            "agent": "cursor",
+            "path": home / ".cursor" / "mcp.json",
+            "format": "json",
+            "key": "mcpServers",
+            "detected": (home / ".cursor").exists(),
+        },
+        {
+            "agent": "opencode",
+            "path": home / ".config" / "opencode" / "opencode.json",
+            "format": "json",
+            "key": "mcp",
+            "detected": (home / ".config" / "opencode").exists(),
+            "opencode": True,
+        },
+        {
+            "agent": "codex",
+            "path": home / ".codex" / "config.toml",
+            "format": "toml",
+            "detected": (home / ".codex").exists(),
+        },
+    ]
+
+
+def _is_agent_mcp_configured(target: dict[str, Any]) -> bool:
+    path: Path = target["path"]
+    if not path.is_file():
+        return False
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    if target["format"] == "toml":
+        return bool(_CODEX_SECTION_RE.search(raw))
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return False
+    servers = data.get(target["key"]) if isinstance(data, dict) else None
+    return isinstance(servers, dict) and "skylin" in servers
+
+
+def check_mcp_setup(home_dir: Path | None = None) -> dict[str, Any]:
+    """Check whether `skylin mcp` is registered across all detected AI agent configs."""
+    home = home_dir or Path.home()
+    configured: list[str] = []
+    missing: list[str] = []
+    configs: list[dict[str, Any]] = []
+    for target in _agent_mcp_targets(home):
+        if not target["detected"]:
+            continue
+        is_cfg = _is_agent_mcp_configured(target)
+        agent = str(target["agent"])
+        if is_cfg:
+            configured.append(agent)
+        else:
+            missing.append(agent)
+        configs.append(
+            {
+                "agent": agent,
+                "path": str(target["path"]),
+                "exists": target["path"].is_file(),
+                "configured": is_cfg,
+            }
+        )
+    all_ok = len(missing) == 0 and (len(configured) > 0 or len(configs) == 0)
+    return {
+        "configured": configured,
+        "missing": missing,
+        "configs": configs,
+        "allConfigured": all_ok,
+        "reloadRequiredHint": (
+            "Reload/restart your AI client (or refresh MCP servers) so `skylin` MCP tools load into this session."
+        ),
+    }
+
+
 def configure_agents(
     command: str,
     agents: list[str] | None = None,
@@ -635,26 +758,23 @@ def configure_agents(
     selected = {a.lower() for a in agents} if agents else None
     configured: list[str] = []
 
-    def want(name: str) -> bool:
-        return selected is None or "*" in selected or name in selected
-
     std_entry = {"command": command, "args": ["mcp"]}
     opencode_entry = {"type": "local", "command": [command, "mcp"], "enabled": True}
 
-    if want("gemini") and _patch_json_mcp(home / ".gemini" / "settings.json", "mcpServers", std_entry):
-        configured.append("gemini")
-    if want("claude") and (home / ".claude.json").exists():
-        if _patch_json_mcp(home / ".claude.json", "mcpServers", std_entry):
-            configured.append("claude")
-    if want("cursor") and _patch_json_mcp(home / ".cursor" / "mcp.json", "mcpServers", std_entry):
-        configured.append("cursor")
-    if want("opencode") and _patch_json_mcp(
-        home / ".config" / "opencode" / "opencode.json", "mcp", opencode_entry
-    ):
-        configured.append("opencode")
-    if want("codex") and (home / ".codex").exists():
-        if _patch_codex_toml(home / ".codex" / "config.toml", command):
-            configured.append("codex")
+    for target in _agent_mcp_targets(home):
+        name = str(target["agent"])
+        if selected is not None and "*" not in selected and name not in selected:
+            continue
+        if not target["detected"]:
+            continue
+        path: Path = target["path"]
+        if target["format"] == "toml":
+            if _patch_codex_toml(path, command):
+                configured.append(name)
+        else:
+            entry = opencode_entry if target.get("opencode") else std_entry
+            if _patch_json_mcp(path, str(target["key"]), entry):
+                configured.append(name)
 
     return configured
 
@@ -663,17 +783,55 @@ def unconfigure_agents(home_dir: Path | None = None) -> list[str]:
     """Remove `skylin` MCP entries from known agent config files."""
     home = home_dir or Path.home()
     removed: list[str] = []
-    if _unpatch_json_mcp(home / ".gemini" / "settings.json", "mcpServers"):
-        removed.append("gemini")
-    if _unpatch_json_mcp(home / ".claude.json", "mcpServers"):
-        removed.append("claude")
-    if _unpatch_json_mcp(home / ".cursor" / "mcp.json", "mcpServers"):
-        removed.append("cursor")
-    if _unpatch_json_mcp(home / ".config" / "opencode" / "opencode.json", "mcp"):
-        removed.append("opencode")
-    if _unpatch_codex_toml(home / ".codex" / "config.toml"):
-        removed.append("codex")
+    for target in _agent_mcp_targets(home):
+        name = str(target["agent"])
+        path: Path = target["path"]
+        if target["format"] == "toml":
+            if _unpatch_codex_toml(path):
+                removed.append(name)
+        else:
+            if _unpatch_json_mcp(path, str(target["key"])):
+                removed.append(name)
     return removed
+
+
+def setup_mcp(
+    agents: list[str] | None = None,
+    home_dir: Path | None = None,
+    install_skill_files: bool = True,
+    bin_dir: Path | None = None,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Ensure launcher exists, register `skylin mcp` in detected agent configs, and refresh SKILL.md."""
+    home = home_dir or Path.home()
+    before = check_mcp_setup(home_dir=home)
+    launcher = install_launcher(
+        bin_dir=bin_dir if bin_dir is not None else (home / ".local" / "bin"),
+        repo_root=repo_root,
+    )
+    configured = configure_agents(str(launcher), agents=agents, home_dir=home)
+    installed_skills = install_skills(home_dir=home) if install_skill_files else []
+    after = check_mcp_setup(home_dir=home)
+    before_set = set(before["configured"])
+    newly = [a for a in after["configured"] if a not in before_set]
+    reload_required = bool(newly)
+    user_actions: list[str] = []
+    if reload_required or after["configured"]:
+        user_actions.append(after["reloadRequiredHint"])
+    if after["missing"]:
+        user_actions.append(
+            f"Some detected agent configs could not be updated automatically: {', '.join(after['missing'])}."
+        )
+    return {
+        "ok": True,
+        "launcher": str(launcher),
+        "configuredAgents": configured,
+        "newlyConfigured": newly,
+        "installedSkills": installed_skills,
+        "mcp": after,
+        "reloadRequired": reload_required,
+        "userActionRequired": user_actions,
+    }
 
 
 def _skill_source_path() -> Path:

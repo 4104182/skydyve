@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from PIL import Image
 
 
 @dataclass
@@ -160,6 +163,46 @@ def parse_tsv(
     return items
 
 
+def run_ocr_image(
+    img: Image.Image,
+    min_conf: float = 45.0,
+    offset: tuple[int, int] = (0, 0),
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
+    max_width: int = 1280,
+    timeout: float = 15.0,
+) -> list[OcrItem]:
+    """Run Tesseract OCR on an in-memory PIL image via grayscale BMP stdin."""
+    if not is_available():
+        return []
+    gray = img.convert("L")
+    eff_sx = scale_x if scale_x > 0 else 1.0
+    eff_sy = scale_y if scale_y > 0 else 1.0
+    if max_width and gray.size[0] > max_width:
+        ratio = max_width / gray.size[0]
+        new_h = max(1, int(round(gray.size[1] * ratio)))
+        eff_sx *= max_width / gray.size[0]
+        eff_sy *= new_h / gray.size[1]
+        gray = gray.resize((int(max_width), new_h), Image.Resampling.BILINEAR)
+    buf = io.BytesIO()
+    gray.save(buf, format="BMP")
+    proc = subprocess.run(
+        ["tesseract", "stdin", "stdout", "--psm", "11", "tsv"],
+        input=buf.getvalue(),
+        capture_output=True,
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        return []
+    return parse_tsv(
+        proc.stdout.decode("utf-8", errors="replace"),
+        min_conf=min_conf,
+        offset=offset,
+        scale_x=eff_sx,
+        scale_y=eff_sy,
+    )
+
+
 def run_ocr(
     image_path: str | Path,
     min_conf: float = 45.0,
@@ -168,11 +211,24 @@ def run_ocr(
     scale_y: float = 1.0,
     timeout: float = 15.0,
 ) -> list[OcrItem]:
-    """Run Tesseract OCR on `image_path` and return screen-coordinate OcrItems."""
+    """Run Tesseract OCR on `image_path` (fast grayscale BMP stdin) and return OcrItems."""
     if not is_available():
         return []
+    path = Path(image_path)
+    try:
+        with Image.open(path) as img:
+            return run_ocr_image(
+                img,
+                min_conf=min_conf,
+                offset=offset,
+                scale_x=scale_x,
+                scale_y=scale_y,
+                timeout=timeout,
+            )
+    except Exception:
+        pass
     proc = subprocess.run(
-        ["tesseract", str(image_path), "stdout", "--psm", "11", "tsv"],
+        ["tesseract", str(path), "stdout", "--psm", "11", "tsv"],
         capture_output=True,
         text=True,
         timeout=timeout,

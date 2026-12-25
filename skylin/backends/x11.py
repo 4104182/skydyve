@@ -237,7 +237,7 @@ class X11Backend(DesktopBackend):
                 scale_y = new_h / img.size[1]
                 img = img.resize((int(max_width), new_h), Image.Resampling.LANCZOS)
 
-            img.save(target, format="PNG")
+            img.save(target, format="PNG", compress_level=1)
         finally:
             try:
                 raw_path.unlink()
@@ -278,11 +278,12 @@ class X11Backend(DesktopBackend):
             env=self._env(),
             input=text,
             text=True,
-            capture_output=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             timeout=5,
         )
         if proc.returncode != 0:
-            raise BackendError(f"xclip failed: {proc.stderr.strip()}")
+            raise BackendError(f"xclip failed with exit code {proc.returncode}")
 
     def notify_handoff(
         self,

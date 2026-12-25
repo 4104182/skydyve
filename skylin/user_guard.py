@@ -71,7 +71,7 @@ class UserPriorityGuard:
         sleeper: Callable[[float], None] = time.sleep,
         enabled: bool = True,
         idle_threshold_ms: int = 2000,
-        yield_wait_seconds: float = 3.0,
+        yield_wait_seconds: float = 0.8,
     ) -> None:
         self._idle_provider = idle_provider
         self._clock = clock
@@ -110,7 +110,7 @@ class UserPriorityGuard:
                     f"User is actively using the desktop (idle {idle_ms}ms); SkyLin yielded input priority.",
                     idle_ms=idle_ms,
                 )
-            self._sleeper(0.2)
+            self._sleeper(0.1)
 
     def status(self) -> dict[str, Any]:
         """Return current user-priority guard state for `skylin status`."""

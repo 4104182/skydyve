@@ -70,14 +70,19 @@ Your input and output always come first:
 
 `skylin install` configures **both** so agents work out of the box:
 
-1. **MCP server (preferred):** Registers `skylin mcp` (local stdio JSON-RPC 2.0, talking to the daemon over `$XDG_RUNTIME_DIR/skylin/skylin.sock`) in detected configs:
-   - Gemini / Antigravity (`~/.gemini/settings.json`)
+1. **MCP server (preferred):** Registers `skylin mcp` (local stdio JSON-RPC 2.0 over a persistent keep-alive Unix socket to the daemon) in detected configs:
+   - Gemini (`~/.gemini/settings.json`)
+   - Antigravity CLI (`~/.gemini/config/mcp_config.json`)
+   - Antigravity (`~/.gemini/antigravity/mcp_config.json`)
+   - Antigravity IDE (`~/.gemini/antigravity-ide/mcp_config.json`)
    - Claude Code (`~/.claude.json`)
    - Cursor (`~/.cursor/mcp.json`)
    - OpenCode (`~/.config/opencode/opencode.json`)
    - Codex (`~/.codex/config.toml`)
 
-   MCP gives agents typed tool schemas, native PNG image blocks from `screenshot`, and the `skill://skylin/SKILL.md` resource.
+   Run `skylin mcp-setup --check` to inspect or `skylin mcp-setup` to register `skylin mcp` and refresh global `SKILL.md` files anytime. When MCP tools are not yet loaded, agents following `SKILL.md` automatically register what they can and prompt you to reload/restart your AI client (or approve OS pairing).
+
+   MCP gives agents typed tool schemas, persistent low-latency IPC, native PNG image blocks from `screenshot` and `browser screenshot`, and the `skill://skylin/SKILL.md` resource.
 
 2. **Global skill files (CLI fallback & skill discovery):** Installs [SKILL.md](SKILL.md) to `~/.agents/skills/skylin/SKILL.md` and every detected agent's global skills directory (`~/.gemini/skills/`, `~/.claude/skills/`, `~/.codex/skills/`, `~/.cursor/skills/`, `~/.config/opencode/skills/`).
 
@@ -94,17 +99,60 @@ Manual MCP entry:
 }
 ```
 
+## Session Memory, Background Browser & Voice Mode
+
+### Persistent Session Memory (`memory` / `history`)
+SkyLin automatically records a rolling 500-event redacted journal (`~/.local/share/skylin/history.jsonl`) and active working state (`~/.local/share/skylin/session.json`, `0600` permissions) shared across MCP, CLI, and daemon restarts. Sensitive keys (`password`, `secret`, `token`, `cookie`) and long payloads (`>120` chars) are redacted automatically.
+
+### Uninterrupted Background Browser (`browser` via CDP)
+Control Chromium-based browsers (Chrome, Brave, Chromium) directly over Chrome DevTools Protocol using a pure-stdlib RFC 6455 WebSocket client with pooled tab connections. Defaults to `--headless=new` on port `9225` with a persistent profile (`~/.local/share/skylin/browser-profile`). Always `backgroundSafe: true` — never moves your mouse, steals focus, or yields when you use the machine.
+
+### Simultaneous Voice Input & Control (`voice`)
+Speak instructions hands-free while keeping your hands on the mouse and keyboard. SkyLin captures 16 kHz mono audio via native PipeWire (`pw-record`), ALSA (`arecord`), or `ffmpeg` with pure-stdlib RMS Voice Activity Detection.
+
+- **Privacy first (opt-in only):** SkyLin never opens your microphone automatically and never launches an audio screen reader (`ScreenReaderEnabled` is never toggled). Use push-to-talk (`skylin voice listen`) or explicitly start continuous listening (`skylin voice start --wake-word skylin`).
+- **Pluggable STT with zero forced downloads:** Auto-detects `SKYLIN_STT_CMD`, `whisper-cli`/`whisper-cpp`/`whisper`, Python `faster_whisper`/`vosk`, `pocketsphinx`, or opt-in HTTP (`SKYLIN_STT_URL`). If no local STT engine is installed, SkyLin returns the recorded `0600` WAV clip path (`engine: "audio-only"`) for multimodal agents to handle directly.
+- **Agents always remind you:** `SKILL.md` and MCP `SERVER_INSTRUCTIONS` direct agents to remind you that Voice Mode is available for simultaneous hands-free operation.
+
+## Performance Highlights
+
+- **`Atspi.Cache.ALL` batching + lazy `extents`:** Cuts large GTK4 window snapshots (e.g. `Resources`, 663 nodes) from ~709 ms down to ~5–15 ms.
+- **Occluded auto-OCR skip + in-memory grayscale BMP `stdin`:** Avoids 3.5–4.2 s stalls on occluded windows and cuts active OCR overhead.
+- **Fast CLI startup & keep-alive IPC:** Skips `gi`/`GLib` import in short CLI commands, pre-compiles `.pyc` bytecode during install, caches D-Bus PID service names for 5 s, pools CDP WebSockets, and uses a persistent keep-alive socket in `skylin mcp`.
+- **Fast lossless PNGs:** Uses `compress_level=1` for screenshots.
+
 ## CLI Usage
 
 ```bash
-# Inspect state, windows, and semantic UI tree
+# Check / configure MCP registration
+skylin mcp-setup --check
+skylin mcp-setup
+
+# Inspect state, memory, windows, and semantic UI tree
 skylin status
+skylin memory
+skylin memory set-task --task "Organize project files" --note "Started scan"
 skylin doctor
 skylin windows
 skylin snapshot
 skylin snapshot --window w2 --interactive --find "Save"
 skylin snapshot --window w2 --diff
 skylin snapshot --ocr always
+
+# Background browser control (CDP, never interrupts your mouse/focus)
+skylin browser start
+skylin browser navigate https://example.com
+skylin browser snapshot
+skylin browser click b1
+skylin browser text
+skylin browser stop
+
+# Opt-in hands-free voice mode (simultaneous operation)
+skylin voice status
+skylin voice listen
+skylin voice start --wake-word skylin --auto-dispatch
+skylin voice command "what did you do"
+skylin voice stop
 
 # Interact using e* (AT-SPI2) or o* (OCR) refs, or explicit coordinates
 skylin click e3
@@ -132,7 +180,10 @@ Every tool subcommand also accepts `--json '<object>'` and `--json-out`.
 
 | Tool              | Purpose                                                                                                     |
 | ----------------- | ----------------------------------------------------------------------------------------------------------- |
-| `status`          | Session, `inputBackend` (`uinput`/`portal`/`x11`), workspace, AT-SPI2, OCR, user idle, active window        |
+| `status`          | Session, `mcp` setup, `memory`, `browser`, `voice`, `inputBackend`, workspace, AT-SPI2, OCR, user idle      |
+| `memory`          | Persistent session memory & redacted 500-event action journal (`summary`/`list`/`set_task`/`clear`)         |
+| `browser`         | Background Chromium CDP control (tabs, navigate, snapshot, click, fill, press, scroll, text, eval, PNG)     |
+| `voice`           | Opt-in hands-free voice input & safe background command routing (`status`/`listen`/`start`/`stop`/`poll`)   |
 | `windows`         | List windows (`w1`, `w2`, ...) with `/proc/<pid>` & `inWorkspace`, or `focus`/`close`/`minimize`/`maximize` |
 | `launch`          | Launch `.desktop` app, command, file, or URL (supports `--background` isolated workspace)                   |
 | `actions`         | List/invoke background-safe D-Bus `org.gtk.Actions` and `org.mpris.MediaPlayer2` controls                   |
@@ -158,7 +209,7 @@ Every tool subcommand also accepts `--json '<object>'` and `--json-out`.
 
 ### Lifecycle Commands
 
-`skylin install` · `skylin pair` · `skylin doctor` · `skylin status` · `skylin serve` · `skylin restart` · `skylin stop` · `skylin resume` · `skylin mcp` · `skylin tools` · `skylin uninstall` · `skylin version`
+`skylin install` · `skylin mcp-setup` · `skylin pair` · `skylin doctor` · `skylin status` · `skylin memory` · `skylin browser` · `skylin voice` · `skylin serve` · `skylin restart` · `skylin stop` · `skylin resume` · `skylin mcp` · `skylin tools` · `skylin uninstall` · `skylin version`
 
 ## Configuration & Dependencies
 
@@ -173,7 +224,14 @@ Settings live in `~/.config/skylin/settings.json` (defaults applied automaticall
   "ocrMinConfidence": 45,
   "userPriority": true,
   "userIdleThresholdMs": 2000,
-  "yieldWaitSeconds": 3.0
+  "yieldWaitSeconds": 0.8,
+  "voiceReminderEnabled": true,
+  "voiceWakeWord": null,
+  "voiceEnergyThreshold": 450,
+  "voiceSilenceSeconds": 1.2,
+  "voiceMaxDurationSeconds": 15.0,
+  "voiceAutoDispatch": false,
+  "voiceSttCommand": null
 }
 ```
 
