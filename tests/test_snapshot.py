@@ -184,6 +184,55 @@ class TestSnapshot(unittest.TestCase):
         self.assertGreaterEqual(app_node.attr_calls, 1)
         self.assertGreaterEqual(empty_frame.attr_calls, 1)
 
+    def test_deep_gtk4_container_nesting_not_truncated(self) -> None:
+        inner = MockNode("push button", "Home Folder", actions=["click"])
+        cur = inner
+        for _ in range(16):
+            cur = MockNode("panel", "", children=[cur])
+        root = MockNode("frame", "Devices & Locations", children=[cur])
+        walk = walk_tree(root, window_id="w9", max_depth=10)
+        self.assertEqual(walk.interactive_count, 1)
+        self.assertIn('push button "Home Folder"', "\n".join(walk.lines))
+
+    def test_visible_without_showing_is_excluded(self) -> None:
+        root = MockNode(
+            "frame",
+            "LibreOffice",
+            children=[
+                MockNode("menu", "File", states={"showing", "visible"}, actions=["click"]),
+                MockNode("menu item", "Text Document", states={"visible"}, actions=["click"]),
+            ],
+        )
+        walk = walk_tree(root, window_id="w14")
+        out = "\n".join(walk.lines)
+        self.assertIn('menu "File"', out)
+        self.assertNotIn("Text Document", out)
+
+    def test_occluded_window_ocr_emits_warning(self) -> None:
+        sparse_root = MockNode("frame", "HiddenApp", children=[MockNode("canvas", "")])
+        win = WindowInfo(
+            id="w13",
+            app="baobab",
+            title="Devices & Locations",
+            pid=111,
+            role="frame",
+            active=False,
+            accessible=sparse_root,
+        )
+        mgr = SnapshotManager()
+        fake_ocr = [
+            OcrItem(ref="o1", text="OtherWindow", x=10, y=10, w=80, h=20, cx=50, cy=20, conf=90.0),
+        ]
+        snap = mgr.snapshot_window(
+            win,
+            ocr="auto",
+            ocr_available=True,
+            ocr_runner=lambda: fake_ocr,
+        )
+        self.assertTrue(snap["ocrTargetOccluded"])
+        self.assertIn("target window is not active; OCR captured the visible screen", snap["text"])
+        self.assertFalse(mgr.lookup_ref("o1", "w13").window_active)
+
 
 if __name__ == "__main__":
     unittest.main()

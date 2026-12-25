@@ -97,6 +97,7 @@ class RefEntry:
     accessible: Any = field(default=None, repr=False)
     extents: tuple[int, int, int, int] | None = None
     window_extents: tuple[int, int, int, int] | None = None
+    window_active: bool = True
     cx: int | None = None
     cy: int | None = None
 
@@ -126,7 +127,7 @@ def _is_visible(info: dict[str, Any]) -> bool:
     states = info["states"]
     if states is None:
         return True
-    return "showing" in states or "visible" in states
+    return "showing" in states
 
 
 def _format_node_line(
@@ -172,6 +173,7 @@ def walk_tree(
     max_depth: int = 10,
     interactive_only: bool = False,
     max_nodes: int = 2500,
+    max_raw_depth: int = 40,
 ) -> WalkResult:
     """Walk an AT-SPI2 (or mock) accessible tree into compact lines and RefEntries."""
     entries: list[tuple[str, str, int, bool, RefEntry | None]] = []
@@ -180,23 +182,23 @@ def walk_tree(
     interactive_count = 0
     visited = 0
 
-    def _visit(node: Any, depth: int, indent_level: int) -> None:
+    def _visit(node: Any, raw_depth: int, indent_level: int) -> None:
         nonlocal ref_counter, interactive_count, visited
-        if node is None or visited >= max_nodes or depth > max_depth:
+        if node is None or visited >= max_nodes or raw_depth > max_raw_depth or indent_level > max_depth + 1:
             return
         visited += 1
 
-        info = extract_node_info(node)
+        info = extract_node_info(node, skip_hidden=(raw_depth > 0))
         role = info["role"]
 
         # Skip non-visible subtrees (except top-level root)
-        if depth > 0 and not _is_visible(info):
+        if raw_depth > 0 and not _is_visible(info):
             return
 
         is_inter = _is_interactive(info)
         is_container = role in CONTAINER_ROLES and not is_inter and not info["name"] and not info["text"]
         should_emit = False
-        if depth == 0:
+        if raw_depth == 0:
             should_emit = False
         elif interactive_only:
             should_emit = is_inter or role in ("alert", "dialog", "notification")
@@ -205,7 +207,7 @@ def walk_tree(
                 should_emit = True
 
         next_indent = indent_level
-        if should_emit:
+        if should_emit and indent_level <= max_depth:
             ref_id: str | None = None
             entry: RefEntry | None = None
             if is_inter:
@@ -228,6 +230,9 @@ def walk_tree(
             line = _format_node_line(info, ref_id, indent_level)
             entries.append((line, role, indent_level, is_inter, entry))
             next_indent = indent_level + 1
+        elif should_emit and interactive_only:
+            # Keep scanning deep interactive controls even past semantic indent cap
+            next_indent = indent_level
 
         try:
             count = int(node.get_child_count())
@@ -240,7 +245,7 @@ def walk_tree(
                 child = node.get_child_at_index(i)
             except Exception:
                 continue
-            _visit(child, depth + 1, next_indent)
+            _visit(child, raw_depth + 1, next_indent)
 
     _visit(root, 0, 1)
     lines = [e[0] for e in entries]
@@ -400,6 +405,7 @@ class SnapshotManager:
         merged_refs: dict[str, RefEntry] = {}
         for k, entry in walk.refs.items():
             entry.window_extents = win.extents
+            entry.window_active = win.active
             merged_refs[k] = entry
         ocr_mode = (ocr or "auto").lower()
         ocr_items: list[ocr_mod.OcrItem] = []
@@ -426,6 +432,7 @@ class SnapshotManager:
                         accessible=None,
                         extents=(item.x, item.y, item.w, item.h),
                         window_extents=win.extents,
+                        window_active=win.active,
                         cx=item.cx,
                         cy=item.cy,
                     )
@@ -443,6 +450,8 @@ class SnapshotManager:
         else:
             source = "atspi"
 
+        ocr_target_occluded = bool(ocr_used and not win.active)
+
         # Header
         active_tag = " active" if win.active else ""
         header = f'window "{win.title or win.app}" [win={win.id} app={win.app}{active_tag} source={source}]'
@@ -454,6 +463,16 @@ class SnapshotManager:
                 else "  [ocr results]"
             )
             body_entries.append((tag_line, "note", 1, False, None))
+            if ocr_target_occluded:
+                body_entries.append(
+                    (
+                        "  [warning: target window is not active; OCR captured the visible screen]",
+                        "note",
+                        1,
+                        False,
+                        None,
+                    )
+                )
             for item in ocr_items:
                 entry = merged_refs[item.ref]
                 body_entries.append(("  " + item.format_line(), "text", 1, True, entry))
@@ -479,6 +498,7 @@ class SnapshotManager:
                     "interactiveCount": walk.interactive_count,
                     "ocrCount": len(ocr_items),
                     "ocrAvailable": has_ocr,
+                    "ocrTargetOccluded": ocr_target_occluded,
                     "wokeUp": woke_up,
                     "refCount": len(merged_refs),
                     "isDiff": True,
@@ -491,6 +511,7 @@ class SnapshotManager:
                     "interactiveCount": walk.interactive_count,
                     "ocrCount": len(ocr_items),
                     "ocrAvailable": has_ocr,
+                    "ocrTargetOccluded": ocr_target_occluded,
                     "wokeUp": woke_up,
                     "refCount": len(merged_refs),
                     "isDiff": True,
@@ -517,6 +538,7 @@ class SnapshotManager:
             "interactiveCount": walk.interactive_count,
             "ocrCount": len(ocr_items),
             "ocrAvailable": has_ocr,
+            "ocrTargetOccluded": ocr_target_occluded,
             "wokeUp": woke_up,
             "refCount": len(merged_refs),
             "refs": sorted(merged_refs.keys()),

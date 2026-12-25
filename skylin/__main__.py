@@ -71,6 +71,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument("--no-a11y", action="store_true", help="Skip session-wide accessibility setup.")
     p_inst.add_argument("--no-pair", action="store_true", help="Skip interactive Wayland portal pairing.")
     p_inst.add_argument("--no-skills", action="store_true", help="Skip installing global SKILL.md files.")
+    p_inst.add_argument("--no-uinput", action="store_true", help="Skip installing the /dev/uinput udev rule.")
     p_inst.add_argument("--agent", "-a", action="append", help="Configure specific agent(s) only.")
 
     p_res = sub.add_parser("resume", help="Resume a waiting handoff prompt.")
@@ -83,12 +84,16 @@ def _build_parser() -> argparse.ArgumentParser:
     def add_force_flag(p: argparse.ArgumentParser) -> None:
         p.add_argument("--force", action="store_true", help="Proceed even if user input was recently detected.")
 
-    p_status = sub.add_parser("status", help="Report desktop, daemon, AT-SPI2, OCR, and portal status.")
+    def add_workspace_flag(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--workspace", action="store_true", help="Target SkyLin's isolated background Xvfb workspace.")
+
+    p_status = sub.add_parser("status", help="Report desktop, daemon, AT-SPI2, OCR, uinput, workspace, and portal status.")
     add_json_flag(p_status)
 
     p_win = sub.add_parser("windows", help="List or control desktop windows.")
     p_win.add_argument("action", nargs="?", default="list", choices=["list", "focus", "close", "minimize", "maximize"])
     p_win.add_argument("window", nargs="?")
+    add_workspace_flag(p_win)
     add_force_flag(p_win)
     add_json_flag(p_win)
 
@@ -96,8 +101,38 @@ def _build_parser() -> argparse.ArgumentParser:
     p_launch.add_argument("target", nargs="?")
     p_launch.add_argument("--wait", type=float, default=5.0)
     p_launch.add_argument("--no-a11y-flags", action="store_true")
+    p_launch.add_argument("--background", action="store_true", help="Launch in the isolated background Xvfb workspace.")
+    add_workspace_flag(p_launch)
     p_launch.add_argument("extra_args", nargs=argparse.REMAINDER)
     add_json_flag(p_launch)
+
+    p_actions = sub.add_parser("actions", help="List or invoke background-safe D-Bus org.gtk.Actions / MPRIS actions.")
+    p_actions.add_argument("action", nargs="?", default="list", choices=["list", "invoke", "mpris"])
+    p_actions.add_argument("name", nargs="?", help="Action name (for invoke) or MPRIS command (for mpris).")
+    p_actions.add_argument("--window", "-w")
+    p_actions.add_argument("--scope", choices=["auto", "app", "window"], default="auto")
+    p_actions.add_argument("--window-index", type=int, default=1)
+    p_actions.add_argument("--param")
+    p_actions.add_argument("--target", help="Optional MPRIS player name filter.")
+    add_json_flag(p_actions)
+
+    p_select = sub.add_parser("select", help="Select a list/tab/menu item via AT-SPI2 Selection (background-safe).")
+    p_select.add_argument("ref", nargs="?")
+    p_select.add_argument("--index", type=int)
+    p_select.add_argument("--window", "-w")
+    add_json_flag(p_select)
+
+    p_val = sub.add_parser("set-value", help="Set a slider/spinbutton value via AT-SPI2 Value (background-safe).")
+    p_val.add_argument("ref", nargs="?")
+    p_val.add_argument("value", nargs="?", type=float)
+    p_val.add_argument("--window", "-w")
+    add_json_flag(p_val)
+
+    p_ws = sub.add_parser("workspace", help="Manage isolated background Xvfb workspace.")
+    p_ws.add_argument("action", nargs="?", default="status", choices=["status", "start", "stop"])
+    p_ws.add_argument("--width", type=int, default=1920)
+    p_ws.add_argument("--height", type=int, default=1080)
+    add_json_flag(p_ws)
 
     p_snap = sub.add_parser("snapshot", help="Read compact semantic UI tree (with OCR fallback).")
     p_snap.add_argument("--window", "-w")
@@ -120,8 +155,32 @@ def _build_parser() -> argparse.ArgumentParser:
     p_click.add_argument("--button", choices=["left", "right", "middle"], default="left")
     p_click.add_argument("--double", action="store_true")
     p_click.add_argument("--pointer", action="store_true")
+    add_workspace_flag(p_click)
     add_force_flag(p_click)
     add_json_flag(p_click)
+
+    p_move = sub.add_parser("move", help="Move pointer absolutely, relatively (dx/dy), or smoothly.")
+    p_move.add_argument("ref", nargs="?")
+    p_move.add_argument("--x", type=float)
+    p_move.add_argument("--y", type=float)
+    p_move.add_argument("--dx", type=float)
+    p_move.add_argument("--dy", type=float)
+    p_move.add_argument("--window", "-w")
+    p_move.add_argument("--smooth", action="store_true")
+    p_move.add_argument("--steps", type=int, default=12)
+    p_move.add_argument("--duration-ms", type=int, default=180)
+    add_workspace_flag(p_move)
+    add_force_flag(p_move)
+    add_json_flag(p_move)
+
+    p_mbtn = sub.add_parser("mouse-button", help="Press ('down') or release ('up') a mouse button.")
+    p_mbtn.add_argument("action", nargs="?", choices=["down", "up"])
+    p_mbtn.add_argument("--button", choices=["left", "right", "middle"], default="left")
+    p_mbtn.add_argument("--x", type=float)
+    p_mbtn.add_argument("--y", type=float)
+    add_workspace_flag(p_mbtn)
+    add_force_flag(p_mbtn)
+    add_json_flag(p_mbtn)
 
     p_fill = sub.add_parser("fill", help="Fill an input ref.")
     p_fill.add_argument("ref", nargs="?")
@@ -129,6 +188,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_fill.add_argument("--window", "-w")
     p_fill.add_argument("--paste", action="store_true")
     p_fill.add_argument("--no-clear", action="store_true")
+    add_workspace_flag(p_fill)
     add_force_flag(p_fill)
     add_json_flag(p_fill)
 
@@ -137,6 +197,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_type.add_argument("--ref")
     p_type.add_argument("--window", "-w")
     p_type.add_argument("--paste", action="store_true")
+    add_workspace_flag(p_type)
     add_force_flag(p_type)
     add_json_flag(p_type)
 
@@ -144,6 +205,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_press.add_argument("combo", nargs="?")
     p_press.add_argument("--ref")
     p_press.add_argument("--window", "-w")
+    add_workspace_flag(p_press)
     add_force_flag(p_press)
     add_json_flag(p_press)
 
@@ -152,6 +214,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_hover.add_argument("--x", type=float)
     p_hover.add_argument("--y", type=float)
     p_hover.add_argument("--window", "-w")
+    add_workspace_flag(p_hover)
     add_force_flag(p_hover)
     add_json_flag(p_hover)
 
@@ -164,6 +227,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_drag.add_argument("--to-ref")
     p_drag.add_argument("--window", "-w")
     p_drag.add_argument("--button", choices=["left", "right", "middle"], default="left")
+    add_workspace_flag(p_drag)
     add_force_flag(p_drag)
     add_json_flag(p_drag)
 
@@ -174,6 +238,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_scroll.add_argument("--y", type=float)
     p_scroll.add_argument("--ref")
     p_scroll.add_argument("--window", "-w")
+    add_workspace_flag(p_scroll)
     add_force_flag(p_scroll)
     add_json_flag(p_scroll)
 
@@ -185,6 +250,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_shot.add_argument("--grid-step", type=int, default=100)
     p_shot.add_argument("--labels", action="store_true")
     p_shot.add_argument("--window", "-w")
+    add_workspace_flag(p_shot)
     add_json_flag(p_shot)
 
     p_sdiff = sub.add_parser("screenshot-diff", help="Diff a fresh screenshot against a baseline PNG.")
@@ -207,6 +273,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_clip = sub.add_parser("clipboard", help="Read, write, or copy focused text.")
     p_clip.add_argument("action", nargs="?", default="get", choices=["get", "set", "copy_focused"])
     p_clip.add_argument("text", nargs="?")
+    add_workspace_flag(p_clip)
     add_force_flag(p_clip)
     add_json_flag(p_clip)
 
@@ -282,6 +349,7 @@ def main(argv: list[str] | None = None) -> int:
                 no_a11y=ns.no_a11y,
                 no_pair=ns.no_pair,
                 no_skills=ns.no_skills,
+                no_uinput=ns.no_uinput,
                 yes=ns.yes,
                 non_interactive=ns.non_interactive,
                 agents=ns.agent,
@@ -311,6 +379,8 @@ def main(argv: list[str] | None = None) -> int:
             args = {"action": ns.action}
             if ns.window:
                 args["window"] = ns.window
+            if ns.workspace:
+                args["workspace"] = True
             if ns.force:
                 args["force"] = True
             return _call_tool("windows", _merge_json_arg(args, ns.json_arg), ns.json_out)
@@ -319,12 +389,48 @@ def main(argv: list[str] | None = None) -> int:
                 "waitSeconds": ns.wait,
                 "noA11yFlags": ns.no_a11y_flags,
             }
+            if ns.background or ns.workspace:
+                args["background"] = True
             if ns.target:
                 args["target"] = ns.target
             extra = [a for a in (ns.extra_args or []) if a != "--"]
             if extra:
                 args["args"] = extra
             return _call_tool("launch", _merge_json_arg(args, ns.json_arg), ns.json_out)
+        if cmd == "actions":
+            args = {"action": ns.action, "scope": ns.scope, "windowIndex": ns.window_index}
+            if ns.window:
+                args["window"] = ns.window
+            if ns.action == "mpris" and ns.name:
+                args["mprisAction"] = ns.name
+            elif ns.name:
+                args["name"] = ns.name
+            if ns.param is not None:
+                args["param"] = ns.param
+            if ns.target:
+                args["target"] = ns.target
+            return _call_tool("actions", _merge_json_arg(args, ns.json_arg), ns.json_out)
+        if cmd == "select":
+            args = {}
+            if ns.ref:
+                args["ref"] = ns.ref
+            if ns.index is not None:
+                args["index"] = ns.index
+            if ns.window:
+                args["window"] = ns.window
+            return _call_tool("select", _merge_json_arg(args, ns.json_arg), ns.json_out)
+        if cmd == "set-value":
+            args = {}
+            if ns.ref:
+                args["ref"] = ns.ref
+            if ns.value is not None:
+                args["value"] = ns.value
+            if ns.window:
+                args["window"] = ns.window
+            return _call_tool("set_value", _merge_json_arg(args, ns.json_arg), ns.json_out)
+        if cmd == "workspace":
+            args = {"action": ns.action, "width": ns.width, "height": ns.height}
+            return _call_tool("workspace", _merge_json_arg(args, ns.json_arg), ns.json_out)
         if cmd == "snapshot":
             args: dict[str, Any] = {
                 "interactive": ns.interactive,
@@ -352,9 +458,41 @@ def main(argv: list[str] | None = None) -> int:
                 args["y"] = ns.y
             if ns.window:
                 args["window"] = ns.window
+            if ns.workspace:
+                args["workspace"] = True
             if ns.force:
                 args["force"] = True
             return _call_tool("click", _merge_json_arg(args, ns.json_arg), ns.json_out)
+        if cmd == "move":
+            args = {"smooth": ns.smooth, "steps": ns.steps, "durationMs": ns.duration_ms}
+            for k, v in (
+                ("ref", ns.ref),
+                ("x", ns.x),
+                ("y", ns.y),
+                ("dx", ns.dx),
+                ("dy", ns.dy),
+                ("window", ns.window),
+            ):
+                if v is not None:
+                    args[k] = v
+            if ns.workspace:
+                args["workspace"] = True
+            if ns.force:
+                args["force"] = True
+            return _call_tool("move", _merge_json_arg(args, ns.json_arg), ns.json_out)
+        if cmd == "mouse-button":
+            args = {"button": ns.button}
+            if ns.action:
+                args["action"] = ns.action
+            if ns.x is not None:
+                args["x"] = ns.x
+            if ns.y is not None:
+                args["y"] = ns.y
+            if ns.workspace:
+                args["workspace"] = True
+            if ns.force:
+                args["force"] = True
+            return _call_tool("mouse_button", _merge_json_arg(args, ns.json_arg), ns.json_out)
         if cmd == "fill":
             args = {"paste": ns.paste, "clear": not ns.no_clear}
             if ns.ref:
@@ -363,6 +501,8 @@ def main(argv: list[str] | None = None) -> int:
                 args["text"] = ns.text
             if ns.window:
                 args["window"] = ns.window
+            if ns.workspace:
+                args["workspace"] = True
             if ns.force:
                 args["force"] = True
             return _call_tool("fill", _merge_json_arg(args, ns.json_arg), ns.json_out)
@@ -374,6 +514,8 @@ def main(argv: list[str] | None = None) -> int:
                 args["ref"] = ns.ref
             if ns.window:
                 args["window"] = ns.window
+            if ns.workspace:
+                args["workspace"] = True
             if ns.force:
                 args["force"] = True
             return _call_tool("type", _merge_json_arg(args, ns.json_arg), ns.json_out)
@@ -385,6 +527,8 @@ def main(argv: list[str] | None = None) -> int:
                 args["ref"] = ns.ref
             if ns.window:
                 args["window"] = ns.window
+            if ns.workspace:
+                args["workspace"] = True
             if ns.force:
                 args["force"] = True
             return _call_tool("press", _merge_json_arg(args, ns.json_arg), ns.json_out)
@@ -398,6 +542,8 @@ def main(argv: list[str] | None = None) -> int:
                 args["y"] = ns.y
             if ns.window:
                 args["window"] = ns.window
+            if ns.workspace:
+                args["workspace"] = True
             if ns.force:
                 args["force"] = True
             return _call_tool("hover", _merge_json_arg(args, ns.json_arg), ns.json_out)
@@ -414,6 +560,8 @@ def main(argv: list[str] | None = None) -> int:
             ):
                 if v is not None:
                     args[k] = v
+            if ns.workspace:
+                args["workspace"] = True
             if ns.force:
                 args["force"] = True
             return _call_tool("drag", _merge_json_arg(args, ns.json_arg), ns.json_out)
@@ -422,6 +570,8 @@ def main(argv: list[str] | None = None) -> int:
             for k, v in (("x", ns.x), ("y", ns.y), ("ref", ns.ref), ("window", ns.window)):
                 if v is not None:
                     args[k] = v
+            if ns.workspace:
+                args["workspace"] = True
             if ns.force:
                 args["force"] = True
             return _call_tool("scroll", _merge_json_arg(args, ns.json_arg), ns.json_out)
@@ -436,6 +586,8 @@ def main(argv: list[str] | None = None) -> int:
                 args["maxWidth"] = ns.max_width
             if ns.window:
                 args["window"] = ns.window
+            if ns.workspace:
+                args["workspace"] = True
             return _call_tool("screenshot", _merge_json_arg(args, ns.json_arg), ns.json_out)
         if cmd == "screenshot-diff":
             args = {"threshold": ns.threshold}
@@ -463,6 +615,8 @@ def main(argv: list[str] | None = None) -> int:
             args = {"action": ns.action}
             if ns.text is not None:
                 args["text"] = ns.text
+            if ns.workspace:
+                args["workspace"] = True
             if ns.force:
                 args["force"] = True
             return _call_tool("clipboard", _merge_json_arg(args, ns.json_arg), ns.json_out)

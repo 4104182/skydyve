@@ -273,15 +273,87 @@ def _safe_text(node: Any, role: str) -> str | None:
     return None
 
 
-def extract_node_info(node: Any) -> dict[str, Any]:
+_LAYOUT_ONLY_ROLES: set[str] = {
+    "filler",
+    "panel",
+    "section",
+    "scroll pane",
+    "viewport",
+    "split pane",
+    "layered pane",
+    "root pane",
+    "grouping",
+    "redundant object",
+    "internal frame",
+    "separator",
+    "image",
+    "icon",
+}
+
+_TEXT_VALUE_ROLES: set[str] = {
+    "entry",
+    "text",
+    "password text",
+    "spin button",
+    "slider",
+    "combo box",
+    "label",
+    "paragraph",
+    "document web",
+    "document frame",
+    "terminal",
+    "heading",
+    "status bar",
+    "alert",
+    "notification",
+    "progress bar",
+    "level bar",
+    "scroll bar",
+}
+
+_EDITABLE_ROLES: set[str] = {
+    "entry",
+    "text",
+    "password text",
+    "spin button",
+    "document web",
+    "document frame",
+    "paragraph",
+    "combo box",
+    "terminal",
+}
+
+_DBUS_IGNORED_PREFIXES: tuple[str, ...] = (
+    ":",
+    "org.freedesktop.DBus",
+    "org.freedesktop.portal.",
+    "org.gnome.Shell",
+    "org.a11y.",
+)
+
+
+def extract_node_info(node: Any, *, skip_hidden: bool = False) -> dict[str, Any]:
     """Safely extract structured accessibility metadata from an AT-SPI2 or mock node."""
     # Fast path for duck-typed test mocks
     if hasattr(node, "to_node_info") and callable(node.to_node_info):
         return node.to_node_info()
 
+    # Check states first so hidden/collapsed subtrees skip all remaining D-Bus calls.
+    states = _safe_states(node)
+    if skip_hidden and "showing" not in states:
+        return {
+            "role": "",
+            "name": "",
+            "description": "",
+            "states": states,
+            "actions": [],
+            "text": None,
+            "extents": None,
+            "editable": False,
+        }
+
     role = ""
     name = ""
-    desc = ""
     try:
         role = str(node.get_role_name() or "").lower()
     except Exception:
@@ -290,26 +362,22 @@ def extract_node_info(node: Any) -> dict[str, Any]:
         name = str(node.get_name() or "").strip()
     except Exception:
         pass
-    try:
-        desc = str(node.get_description() or "").strip()
-    except Exception:
-        pass
 
-    states = _safe_states(node)
     actions = _safe_actions(node)
-    extents = _safe_extents(node)
-    text = _safe_text(node, role)
+    extents = _safe_extents(node) if (role not in _LAYOUT_ONLY_ROLES or actions) else None
+    text = _safe_text(node, role) if role in _TEXT_VALUE_ROLES else None
 
     editable = False
-    try:
-        editable = bool(node.get_editable_text_iface())
-    except Exception:
-        pass
+    if role in _EDITABLE_ROLES:
+        try:
+            editable = bool(node.get_editable_text_iface())
+        except Exception:
+            pass
 
     return {
         "role": role,
         "name": name,
-        "description": desc,
+        "description": "",
         "states": states,
         "actions": actions,
         "text": text,
@@ -473,9 +541,9 @@ def perform_node_action(
     ),
 ) -> tuple[bool, str | None]:
     """Invoke the best AT-SPI2 Action on a node."""
-    if hasattr(node, "perform_action") and callable(node.perform_action):
-        return node.perform_action(preferred)
     try:
+        if hasattr(node, "perform_action") and callable(node.perform_action):
+            return node.perform_action(preferred)
         act = node.get_action_iface()
         if act is None:
             return False, None
@@ -510,22 +578,22 @@ def perform_node_action(
 
 def grab_node_focus(node: Any) -> bool:
     """Attempt to focus an accessible node via AT-SPI2 Component interface."""
-    if hasattr(node, "grab_focus") and callable(node.grab_focus):
-        return bool(node.grab_focus())
     try:
+        if hasattr(node, "grab_focus") and callable(node.grab_focus):
+            return bool(node.grab_focus())
         comp = node.get_component_iface()
         if comp is not None:
             return bool(comp.grab_focus())
     except Exception:
-        pass
+        return False
     return False
 
 
 def set_node_text(node: Any, text: str) -> bool:
     """Set text via AT-SPI2 EditableText when available."""
-    if hasattr(node, "set_text") and callable(node.set_text):
-        return bool(node.set_text(text))
     try:
+        if hasattr(node, "set_text") and callable(node.set_text):
+            return bool(node.set_text(text))
         et = node.get_editable_text_iface()
         if et is None:
             return False
@@ -534,30 +602,478 @@ def set_node_text(node: Any, text: str) -> bool:
         return False
 
 
-def focus_window(win: WindowInfo, session_type: str = "wayland") -> bool:
-    """Focus a window via AT-SPI2 grab_focus, frame action, or wmctrl (X11)."""
+def select_node(node: Any, child_index: int | None = None) -> bool:
+    """Select a child or this node via AT-SPI2 Selection interface (zero cursor)."""
+    try:
+        if hasattr(node, "select") and callable(node.select):
+            return bool(node.select(child_index))
+        if child_index is not None:
+            sel = node.get_selection_iface() if hasattr(node, "get_selection_iface") else None
+            if sel is None:
+                return False
+            return bool(sel.select_child(int(child_index)))
+        parent = node.get_parent() if hasattr(node, "get_parent") else None
+        if parent is not None:
+            sel = parent.get_selection_iface() if hasattr(parent, "get_selection_iface") else None
+            if sel is not None and hasattr(node, "get_index_in_parent"):
+                idx = int(node.get_index_in_parent())
+                if idx >= 0:
+                    return bool(sel.select_child(idx))
+    except Exception:
+        return False
+    return False
+
+
+def set_node_value(node: Any, value: float) -> bool:
+    """Set a numeric control value via AT-SPI2 Value interface (zero cursor)."""
+    try:
+        if hasattr(node, "set_value") and callable(node.set_value):
+            return bool(node.set_value(float(value)))
+        vi = node.get_value_iface() if hasattr(node, "get_value_iface") else None
+        if vi is None:
+            return False
+        return bool(vi.set_current_value(float(value)))
+    except Exception:
+        return False
+
+
+def scroll_node_into_view(node: Any) -> bool:
+    """Scroll an accessible node into view via AT-SPI2 Component interface (zero cursor)."""
+    try:
+        if hasattr(node, "scroll_into_view") and callable(node.scroll_into_view):
+            return bool(node.scroll_into_view())
+        comp = node.get_component_iface() if hasattr(node, "get_component_iface") else None
+        if comp is None or not hasattr(comp, "scroll_to"):
+            return False
+        scroll_type = getattr(Atspi.ScrollType, "ANYWHERE", 6) if Atspi is not None else 6
+        return bool(comp.scroll_to(scroll_type))
+    except Exception:
+        return False
+
+
+def _dbus_object_path_from_name(name: str) -> str:
+    return "/" + name.replace(".", "/")
+
+
+def _get_session_bus() -> Any:
+    if Gio is None or GLib is None:
+        return None
+    return Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+
+def find_dbus_names_for_pid(pid: int) -> list[str]:
+    """Find well-known session D-Bus service names owned by `pid`."""
+    if pid <= 0 or Gio is None or GLib is None:
+        return []
+    matches: list[str] = []
+    try:
+        bus = _get_session_bus()
+        res = bus.call_sync(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "ListNames",
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            1500,
+            None,
+        )
+        names = res.unpack()[0]
+        for raw_name in names:
+            name = str(raw_name)
+            if any(name.startswith(pref) for pref in _DBUS_IGNORED_PREFIXES):
+                continue
+            try:
+                owner_res = bus.call_sync(
+                    "org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                    "GetConnectionUnixProcessID",
+                    GLib.Variant("(s)", (name,)),
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    1500,
+                    None,
+                )
+                owner_pid = int(owner_res.unpack()[0])
+                if owner_pid == pid:
+                    matches.append(name)
+            except Exception:
+                continue
+    except Exception:
+        return []
+    return sorted(matches)
+
+
+def _activate_dbus_application(pid: int) -> bool:
+    """Ask a running app to focus/present itself via org.freedesktop.Application.Activate."""
+    if pid <= 0 or Gio is None or GLib is None:
+        return False
+    names = find_dbus_names_for_pid(pid)
+    if not names:
+        return False
+    try:
+        bus = _get_session_bus()
+    except Exception:
+        return False
+    for name in names:
+        path = _dbus_object_path_from_name(name)
+        try:
+            bus.call_sync(
+                name,
+                path,
+                "org.freedesktop.Application",
+                "Activate",
+                GLib.Variant("(a{sv})", ({},)),
+                None,
+                Gio.DBusCallFlags.NONE,
+                1500,
+                None,
+            )
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def list_dbus_app_actions(pid: int) -> dict[str, Any]:
+    """List background-safe org.gtk.Actions exposed by `pid` on app and window paths."""
+    result: dict[str, Any] = {"pid": pid, "services": []}
+    if pid <= 0 or Gio is None or GLib is None:
+        return result
+    names = find_dbus_names_for_pid(pid)
+    if not names:
+        return result
+    try:
+        bus = _get_session_bus()
+    except Exception:
+        return result
+    for name in names:
+        base_path = _dbus_object_path_from_name(name)
+        app_actions: list[str] = []
+        win_actions: dict[str, list[str]] = {}
+        try:
+            res = bus.call_sync(
+                name,
+                base_path,
+                "org.gtk.Actions",
+                "List",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                1500,
+                None,
+            )
+            app_actions = sorted(str(a) for a in res.unpack()[0])
+        except Exception:
+            pass
+        for win_idx in range(1, 4):
+            try:
+                wres = bus.call_sync(
+                    name,
+                    f"{base_path}/window/{win_idx}",
+                    "org.gtk.Actions",
+                    "List",
+                    None,
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    1500,
+                    None,
+                )
+                win_actions[str(win_idx)] = sorted(str(a) for a in wres.unpack()[0])
+            except Exception:
+                break
+        if app_actions or win_actions:
+            result["services"].append(
+                {
+                    "busName": name,
+                    "app": app_actions,
+                    "windows": win_actions,
+                }
+            )
+    return result
+
+
+def _to_glib_variant(value: Any) -> Any:
+    if isinstance(value, bool):
+        return GLib.Variant("b", value)
+    if isinstance(value, int):
+        return GLib.Variant("i", value)
+    if isinstance(value, float):
+        return GLib.Variant("d", value)
+    return GLib.Variant("s", str(value))
+
+
+def invoke_dbus_app_action(
+    pid: int,
+    action_name: str,
+    *,
+    scope: str = "auto",
+    window_index: int = 1,
+    param: Any = None,
+) -> dict[str, Any]:
+    """Invoke a background-safe org.gtk.Actions action without touching focus or pointer."""
+    if Gio is None or GLib is None:
+        return {"ok": False, "error": "GLib/Gio D-Bus support is unavailable."}
+    listing = list_dbus_app_actions(pid)
+    services = listing.get("services") or []
+    if not services:
+        return {"ok": False, "error": f"No org.gtk.Actions D-Bus service found for PID {pid}."}
+
+    scope_low = (scope or "auto").lower()
+    win_key = str(max(1, int(window_index)))
+    chosen: tuple[str, str, str] | None = None
+    for svc in services:
+        bus_name = svc["busName"]
+        base_path = _dbus_object_path_from_name(bus_name)
+        if scope_low in ("window", "auto"):
+            wlist = (svc.get("windows") or {}).get(win_key) or []
+            if action_name in wlist or scope_low == "window":
+                chosen = (bus_name, f"{base_path}/window/{win_key}", f"window/{win_key}")
+                break
+        if scope_low in ("app", "auto"):
+            alist = svc.get("app") or []
+            if action_name in alist or scope_low == "app":
+                chosen = (bus_name, base_path, "app")
+                break
+    if chosen is None:
+        return {
+            "ok": False,
+            "error": f"Action {action_name!r} not found for PID {pid}.",
+            "available": services,
+        }
+
+    bus_name, obj_path, chosen_scope = chosen
+    params_list = [] if param is None else [_to_glib_variant(param)]
+    try:
+        bus = _get_session_bus()
+        bus.call_sync(
+            bus_name,
+            obj_path,
+            "org.gtk.Actions",
+            "Activate",
+            GLib.Variant("(sava{sv})", (action_name, params_list, {})),
+            None,
+            Gio.DBusCallFlags.NONE,
+            2000,
+            None,
+        )
+        return {
+            "ok": True,
+            "method": "dbus-gtk-action",
+            "backgroundSafe": True,
+            "busName": bus_name,
+            "scope": chosen_scope,
+            "action": action_name,
+        }
+    except Exception as exc:
+        return {"ok": False, "error": f"D-Bus action {action_name!r} failed: {exc}"}
+
+
+_MPRIS_METHODS: dict[str, str] = {
+    "play_pause": "PlayPause",
+    "playpause": "PlayPause",
+    "play": "Play",
+    "pause": "Pause",
+    "next": "Next",
+    "previous": "Previous",
+    "prev": "Previous",
+    "stop": "Stop",
+}
+
+
+def mpris_control(action: str = "status", target: str | None = None) -> dict[str, Any]:
+    """Query or control media players via universal org.mpris.MediaPlayer2 D-Bus API."""
+    if Gio is None or GLib is None:
+        return {"ok": False, "error": "GLib/Gio D-Bus support is unavailable."}
+    try:
+        bus = _get_session_bus()
+        res = bus.call_sync(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "ListNames",
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            1500,
+            None,
+        )
+        players = sorted(str(n) for n in res.unpack()[0] if str(n).startswith("org.mpris.MediaPlayer2."))
+    except Exception as exc:
+        return {"ok": False, "error": f"Failed to query MPRIS players: {exc}"}
+
+    if target:
+        needle = target.strip().lower()
+        players = [p for p in players if needle in p.lower()]
+
+    if not players:
+        return {"ok": False, "players": [], "error": "No matching MPRIS media player found."}
+
+    act_low = (action or "status").strip().lower()
+    if act_low == "status":
+        info: list[dict[str, Any]] = []
+        for bus_name in players:
+            entry: dict[str, Any] = {"busName": bus_name}
+            try:
+                pres = bus.call_sync(
+                    bus_name,
+                    "/org/mpris/MediaPlayer2",
+                    "org.freedesktop.DBus.Properties",
+                    "GetAll",
+                    GLib.Variant("(s)", ("org.mpris.MediaPlayer2.Player",)),
+                    None,
+                    Gio.DBusCallFlags.NONE,
+                    1500,
+                    None,
+                )
+                props = pres.unpack()[0]
+                entry["playbackStatus"] = props.get("PlaybackStatus")
+                md = props.get("Metadata") or {}
+                entry["title"] = md.get("xesam:title")
+                entry["artist"] = md.get("xesam:artist")
+                entry["album"] = md.get("xesam:album")
+            except Exception as exc:
+                entry["error"] = str(exc)
+            info.append(entry)
+        return {"ok": True, "backgroundSafe": True, "players": info}
+
+    method = _MPRIS_METHODS.get(act_low)
+    if not method:
+        return {"ok": False, "error": f"Unknown MPRIS action: {action!r}"}
+
+    bus_name = players[0]
+    try:
+        bus.call_sync(
+            bus_name,
+            "/org/mpris/MediaPlayer2",
+            "org.mpris.MediaPlayer2.Player",
+            method,
+            None,
+            None,
+            Gio.DBusCallFlags.NONE,
+            1500,
+            None,
+        )
+        return {
+            "ok": True,
+            "method": "dbus-mpris",
+            "backgroundSafe": True,
+            "busName": bus_name,
+            "action": method,
+        }
+    except Exception as exc:
+        return {"ok": False, "error": f"MPRIS {method} failed on {bus_name}: {exc}"}
+
+
+def _subprocess_env(display: str | None = None) -> dict[str, str] | None:
+    if not display:
+        return None
+    env = dict(os.environ)
+    env["DISPLAY"] = display
+    env.pop("WAYLAND_DISPLAY", None)
+    return env
+
+
+def focus_window(
+    win: WindowInfo,
+    session_type: str = "wayland",
+    display: str | None = None,
+) -> bool:
+    """Focus a window across DEs: AT-SPI2 -> D-Bus Application -> X11 -> DE CLI."""
     if win.accessible is not None:
         if grab_node_focus(win.accessible):
             return True
         ok, _ = perform_node_action(win.accessible, ("activate", "raise", "dodefault"))
         if ok:
             return True
-    if session_type == "x11" and shutil.which("wmctrl") and win.title:
-        proc = subprocess.run(
-            ["wmctrl", "-a", win.title],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        return proc.returncode == 0
+
+    if display is None and win.pid > 0:
+        if _activate_dbus_application(win.pid):
+            return True
+
+    env = _subprocess_env(display)
+    if session_type == "x11" or display is not None:
+        if shutil.which("wmctrl") and win.title:
+            try:
+                proc = subprocess.run(
+                    ["wmctrl", "-a", win.title],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if proc.returncode == 0:
+                    return True
+            except Exception:
+                pass
+        if shutil.which("xdotool") and win.pid > 0:
+            try:
+                proc = subprocess.run(
+                    ["xdotool", "search", "--pid", str(win.pid), "windowactivate"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if proc.returncode == 0:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    # Optional DE-native Wayland focus commands (only used if present on the host)
+    if win.pid > 0:
+        if os.environ.get("SWAYSOCK") and shutil.which("swaymsg"):
+            try:
+                proc = subprocess.run(
+                    ["swaymsg", f"[pid={win.pid}]", "focus"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if proc.returncode == 0:
+                    return True
+            except Exception:
+                pass
+        if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
+            try:
+                proc = subprocess.run(
+                    ["hyprctl", "dispatch", "focuswindow", f"pid:{win.pid}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if proc.returncode == 0:
+                    return True
+            except Exception:
+                pass
+        if shutil.which("kdotool"):
+            try:
+                proc = subprocess.run(
+                    ["kdotool", "search", "--pid", str(win.pid), "windowactivate"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if proc.returncode == 0:
+                    return True
+            except Exception:
+                pass
     return False
 
 
-def window_action(win: WindowInfo, action: str, session_type: str = "wayland") -> bool:
+def window_action(
+    win: WindowInfo,
+    action: str,
+    session_type: str = "wayland",
+    display: str | None = None,
+) -> bool:
     """Execute focus, close, minimize, or maximize on a window."""
     act = action.lower()
     if act == "focus":
-        return focus_window(win, session_type=session_type)
+        return focus_window(win, session_type=session_type, display=display)
 
     action_aliases = {
         "close": ("window.close", "close"),
@@ -589,16 +1105,39 @@ def window_action(win: WindowInfo, action: str, session_type: str = "wayland") -
             except Exception:
                 continue
 
-    if session_type == "x11" and shutil.which("wmctrl") and win.title:
-        if act == "close":
-            return subprocess.run(["wmctrl", "-c", win.title], capture_output=True, timeout=5).returncode == 0
-        if act == "maximize":
-            return (
-                subprocess.run(
-                    ["wmctrl", "-r", win.title, "-b", "toggle,maximized_vert,maximized_horz"],
-                    capture_output=True,
-                    timeout=5,
-                ).returncode
-                == 0
-            )
+    env = _subprocess_env(display)
+    if (session_type == "x11" or display is not None) and shutil.which("wmctrl") and win.title:
+        try:
+            if act == "close":
+                return (
+                    subprocess.run(
+                        ["wmctrl", "-c", win.title],
+                        env=env,
+                        capture_output=True,
+                        timeout=5,
+                    ).returncode
+                    == 0
+                )
+            if act == "maximize":
+                return (
+                    subprocess.run(
+                        ["wmctrl", "-r", win.title, "-b", "toggle,maximized_vert,maximized_horz"],
+                        env=env,
+                        capture_output=True,
+                        timeout=5,
+                    ).returncode
+                    == 0
+                )
+            if act == "minimize" and shutil.which("xdotool") and win.pid > 0:
+                return (
+                    subprocess.run(
+                        ["xdotool", "search", "--pid", str(win.pid), "windowminimize"],
+                        env=env,
+                        capture_output=True,
+                        timeout=5,
+                    ).returncode
+                    == 0
+                )
+        except Exception:
+            return False
     return False

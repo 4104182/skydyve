@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from skylin.__main__ import _build_parser
 from skylin.a11y.snapshot import RefEntry, SnapshotManager
-from skylin.a11y.tree import WindowInfo
+from skylin.a11y.tree import WindowInfo, grab_node_focus
 from skylin.backends.x11 import X11Backend
 from skylin.installer import _patch_codex_toml
 from skylin.protocol import compute_tool_timeout
@@ -180,6 +180,39 @@ class TestAuditFixes(unittest.TestCase):
             self.assertTrue(_patch_codex_toml(cfg, cmd))
             content = cfg.read_text(encoding="utf-8")
             self.assertIn(r'command = "/home/u/my \"quoted\"\\bin/skylin"', content)
+
+    def test_grab_node_focus_catches_direct_gerror(self) -> None:
+        class BrokenAtspiNode:
+            def grab_focus(self) -> bool:
+                raise RuntimeError("atspi_error:  (1)")
+
+        self.assertFalse(grab_node_focus(BrokenAtspiNode()))
+
+    def test_occluded_visible_window_click_ref_guarded(self) -> None:
+        backend = FakeBackend()
+        backend.session_type = "x11"
+        guard = UserPriorityGuard(idle_provider=lambda: 9000, clock=FakeClock())
+        engine = SkyLinEngine(backend, user_guard=guard)
+
+        occluded_entry = RefEntry(
+            ref="e1",
+            kind="atspi",
+            window_id="w16",
+            role="button",
+            name="Profile",
+            accessible=MockNode("button", "Profile", actions=[]),
+            extents=(100, 100, 120, 40),
+            window_extents=(26, 60, 700, 700),
+            window_active=False,
+            cx=160,
+            cy=120,
+        )
+        engine.snapshots.refs["w16"] = {"e1": occluded_entry}
+        engine.snapshots.last_window_id = "w16"
+
+        with self.assertRaises(ValueError) as ctx:
+            engine.dispatch("click", {"ref": "e1"})
+        self.assertIn("not active (occluded)", str(ctx.exception))
 
 
 if __name__ == "__main__":

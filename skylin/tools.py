@@ -21,13 +21,19 @@ from skylin.a11y.tree import (
     focus_window,
     get_dbus_a11y_status,
     grab_node_focus,
+    invoke_dbus_app_action,
     is_atspi_available,
     is_chromium_or_electron,
     list_apps,
+    list_dbus_app_actions,
     list_windows,
+    mpris_control,
     perform_node_action,
     resolve_window,
+    scroll_node_into_view,
+    select_node,
     set_node_text,
+    set_node_value,
     window_action,
 )
 from skylin.backends.base import BackendError, DesktopBackend
@@ -36,6 +42,7 @@ from skylin.backends.overlay import (
     draw_coordinate_grid,
     draw_ref_labels,
 )
+from skylin.backends.uinput import can_type_ascii
 from skylin.config import (
     DEFAULT_A11Y_ENV,
     SCREENSHOTS_DIR,
@@ -44,6 +51,7 @@ from skylin.config import (
     load_settings,
 )
 from skylin.user_guard import UserActiveError, UserPriorityGuard
+from skylin.workspace import WorkspaceManager
 
 
 DESKTOP_SEARCH_DIRS: tuple[Path, ...] = (
@@ -198,6 +206,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "default": "list",
                 },
                 "window": {"type": "string", "description": "Window id (e.g. w1), app name, or title substring."},
+                "workspace": {"type": "boolean", "default": False, "description": "Target the isolated background workspace."},
                 "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
             },
             "additionalProperties": False,
@@ -207,7 +216,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "launch",
         "description": (
             "Launch an application (.desktop id, command, or file/URL) with accessibility "
-            "env vars and automatic --force-renderer-accessibility for Chromium/Electron apps."
+            "env vars and automatic --force-renderer-accessibility for Chromium/Electron apps. "
+            "Set background=true to launch inside the isolated background workspace."
         ),
         "inputSchema": {
             "type": "object",
@@ -216,8 +226,72 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "args": {"type": "array", "items": {"type": "string"}},
                 "waitSeconds": {"type": "number", "default": 5.0},
                 "noA11yFlags": {"type": "boolean", "default": False},
+                "background": {"type": "boolean", "default": False, "description": "Launch in the isolated background Xvfb workspace (never steals user focus/mouse)."},
+                "workspace": {"type": "boolean", "default": False, "description": "Alias for background=true."},
             },
             "required": ["target"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "actions",
+        "description": (
+            "List or invoke zero-cursor background OS actions via D-Bus (org.gtk.Actions "
+            "and org.mpris.MediaPlayer2). Runs safely while the user moves the mouse or types."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "invoke", "mpris"], "default": "list"},
+                "window": {"type": "string", "description": "Window id (w1), app name, or title substring."},
+                "name": {"type": "string", "description": "D-Bus action name to invoke (for action='invoke')."},
+                "scope": {"type": "string", "enum": ["auto", "app", "window"], "default": "auto"},
+                "windowIndex": {"type": "integer", "default": 1},
+                "param": {"description": "Optional action parameter (string, number, or boolean)."},
+                "mprisAction": {"type": "string", "default": "status", "description": "status|play_pause|play|pause|next|previous|stop"},
+                "target": {"type": "string", "description": "Optional MPRIS player name filter."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "select",
+        "description": "Select a list row, tab, combo item, or child index via AT-SPI2 Selection (zero cursor, background-safe).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ref": {"type": "string"},
+                "index": {"type": "integer", "description": "Optional child index to select inside a container ref."},
+                "window": {"type": "string"},
+            },
+            "required": ["ref"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "set_value",
+        "description": "Set a slider, spin button, or numeric control via AT-SPI2 Value (zero cursor, background-safe).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ref": {"type": "string"},
+                "value": {"type": "number"},
+                "window": {"type": "string"},
+            },
+            "required": ["ref", "value"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "workspace",
+        "description": "Manage SkyLin's isolated background virtual desktop (Xvfb + optional Openbox) with independent mouse, keyboard, and clipboard.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["status", "start", "stop"], "default": "status"},
+                "width": {"type": "integer", "default": 1920},
+                "height": {"type": "integer", "default": 1080},
+            },
             "additionalProperties": False,
         },
     },
@@ -261,8 +335,47 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "button": {"type": "string", "enum": ["left", "right", "middle"], "default": "left"},
                 "double": {"type": "boolean", "default": False},
                 "pointer": {"type": "boolean", "default": False},
+                "workspace": {"type": "boolean", "default": False},
                 "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
             },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "move",
+        "description": "Move the pointer to absolute (x, y), a ref, or relative (dx, dy), with optional smooth glide.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "dx": {"type": "number"},
+                "dy": {"type": "number"},
+                "ref": {"type": "string"},
+                "window": {"type": "string"},
+                "smooth": {"type": "boolean", "default": False},
+                "steps": {"type": "integer", "default": 12},
+                "durationMs": {"type": "integer", "default": 180},
+                "workspace": {"type": "boolean", "default": False},
+                "force": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "mouse_button",
+        "description": "Press and hold ('down') or release ('up') a mouse button.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["down", "up"]},
+                "button": {"type": "string", "enum": ["left", "right", "middle"], "default": "left"},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "workspace": {"type": "boolean", "default": False},
+                "force": {"type": "boolean", "default": False},
+            },
+            "required": ["action"],
             "additionalProperties": False,
         },
     },
@@ -280,6 +393,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "window": {"type": "string"},
                 "paste": {"type": "boolean", "default": False},
                 "clear": {"type": "boolean", "default": True},
+                "workspace": {"type": "boolean", "default": False},
                 "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
             },
             "required": ["ref", "text"],
@@ -296,6 +410,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "ref": {"type": "string"},
                 "window": {"type": "string"},
                 "paste": {"type": "boolean", "default": False},
+                "workspace": {"type": "boolean", "default": False},
                 "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
             },
             "required": ["text"],
@@ -311,6 +426,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "combo": {"type": "string"},
                 "ref": {"type": "string"},
                 "window": {"type": "string"},
+                "workspace": {"type": "boolean", "default": False},
                 "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
             },
             "required": ["combo"],
@@ -327,6 +443,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "x": {"type": "number"},
                 "y": {"type": "number"},
                 "window": {"type": "string"},
+                "workspace": {"type": "boolean", "default": False},
                 "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
             },
             "additionalProperties": False,
@@ -346,6 +463,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "toRef": {"type": "string"},
                 "window": {"type": "string"},
                 "button": {"type": "string", "enum": ["left", "right", "middle"], "default": "left"},
+                "workspace": {"type": "boolean", "default": False},
                 "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
             },
             "additionalProperties": False,
@@ -353,7 +471,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "scroll",
-        "description": "Scroll horizontally (dx) or vertically (dy) at optional ref or screen coordinates.",
+        "description": "Scroll horizontally (dx) or vertically (dy) at optional ref or screen coordinates. With ref and dx=dy=0, uses background-safe AT-SPI2 scroll_to.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -363,6 +481,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "y": {"type": "number"},
                 "ref": {"type": "string"},
                 "window": {"type": "string"},
+                "workspace": {"type": "boolean", "default": False},
                 "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
             },
             "additionalProperties": False,
@@ -371,8 +490,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "screenshot",
         "description": (
-            "Capture the desktop (or region) as PNG. Supports --grid for a labeled screen-coordinate "
-            "grid overlay and --labels for bounding-box badges on known e*/o* refs."
+            "Capture the desktop (or region) as PNG. Use as a last resort after semantic "
+            "snapshots and D-Bus actions. Supports --grid and --labels overlays."
         ),
         "inputSchema": {
             "type": "object",
@@ -390,6 +509,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "gridStep": {"type": "integer", "default": 100},
                 "labels": {"type": "boolean", "default": False},
                 "window": {"type": "string"},
+                "workspace": {"type": "boolean", "default": False},
             },
             "additionalProperties": False,
         },
@@ -439,6 +559,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "properties": {
                 "action": {"type": "string", "enum": ["get", "set", "copy_focused"], "default": "get"},
                 "text": {"type": "string"},
+                "workspace": {"type": "boolean", "default": False},
                 "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
             },
             "additionalProperties": False,
@@ -492,9 +613,11 @@ class SkyLinEngine:
         self,
         backend: DesktopBackend,
         user_guard: UserPriorityGuard | None = None,
+        workspace: WorkspaceManager | None = None,
     ) -> None:
         self.backend = backend
         self.snapshots = SnapshotManager()
+        self.workspace = workspace if workspace is not None else WorkspaceManager()
         if user_guard is None:
             settings = load_settings()
             self.user_guard = UserPriorityGuard(
@@ -506,6 +629,41 @@ class SkyLinEngine:
             self.user_guard = user_guard
         self._handoffs: dict[str, threading.Event] = {}
         self._handoff_lock = threading.Lock()
+        self._window_pids: dict[str, int] = {}
+
+    def shutdown(self) -> None:
+        """Stop owned background workspace resources cleanly."""
+        self.workspace.stop()
+
+    def _use_workspace(
+        self,
+        args: dict[str, Any],
+        *,
+        window_id: str | None = None,
+        pid: int | None = None,
+    ) -> bool:
+        if args.get("workspace") or args.get("background"):
+            return True
+        if pid is not None and self.workspace.owns_pid(pid):
+            return True
+        if window_id is not None:
+            wpid = self._window_pids.get(window_id)
+            if wpid and self.workspace.owns_pid(wpid):
+                return True
+        return False
+
+    def _select_backend(self, use_ws: bool) -> DesktopBackend:
+        if use_ws:
+            return self.workspace.ensure_backend()
+        return self.backend
+
+    def _guard_if_foreground(self, use_ws: bool, force: bool) -> None:
+        if not use_ws:
+            self.user_guard.ensure_user_idle(force=force)
+
+    def _mark_if_foreground(self, use_ws: bool) -> None:
+        if not use_ws:
+            self.user_guard.mark_skylin_input()
 
     def dispatch(self, tool_name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         params = args or {}
@@ -514,8 +672,14 @@ class SkyLinEngine:
             "status": self._tool_status,
             "windows": self._tool_windows,
             "launch": self._tool_launch,
+            "actions": self._tool_actions,
+            "select": self._tool_select,
+            "set_value": self._tool_set_value,
+            "workspace": self._tool_workspace,
             "snapshot": self._tool_snapshot,
             "click": self._tool_click,
+            "move": self._tool_move,
+            "mouse_button": self._tool_mouse_button,
             "fill": self._tool_fill,
             "type": self._tool_type,
             "press": self._tool_press,
@@ -561,6 +725,7 @@ class SkyLinEngine:
     def _tool_status(self, _args: dict[str, Any]) -> dict[str, Any]:
         bstatus = self.backend.status()
         wins = list_windows()
+        self._window_pids = {w.id: w.pid for w in wins}
         active = resolve_window(None, wins)
         apps = list_apps()
         ocr_ok = ocr_mod.is_available()
@@ -572,6 +737,7 @@ class SkyLinEngine:
             "daemon": "running",
             "sessionType": detect_session_type(),
             "backend": bstatus,
+            "workspace": self.workspace.status(),
             "atspi": {
                 "available": is_atspi_available(),
                 "appsCount": len(apps),
@@ -590,26 +756,49 @@ class SkyLinEngine:
     def _tool_windows(self, args: dict[str, Any]) -> dict[str, Any]:
         action = str(args.get("action") or "list").lower()
         wins = list_windows()
+        self._window_pids = {w.id: w.pid for w in wins}
         if action == "list":
-            return {"windows": [w.to_dict() for w in wins]}
+            ws_running = self.workspace.is_running()
+            out = []
+            for w in wins:
+                d = w.to_dict()
+                if ws_running:
+                    d["inWorkspace"] = self.workspace.owns_pid(w.pid)
+                out.append(d)
+            return {"windows": out}
 
-        self.user_guard.ensure_user_idle(force=bool(args.get("force", False)))
         query = args.get("window")
         win = resolve_window(query, wins)
         if win is None:
             raise ValueError(f"Window not found: {query!r}")
-        ok = window_action(win, action, session_type=self.backend.session_type)
-        self.user_guard.mark_skylin_input()
-        return {"ok": ok, "action": action, "window": win.to_dict()}
+        use_ws = self._use_workspace(args, window_id=win.id, pid=win.pid)
+        self._guard_if_foreground(use_ws, force=bool(args.get("force", False)))
+        target_display = self.workspace.display if use_ws and self.workspace.is_running() else None
+        ok = window_action(
+            win,
+            action,
+            session_type="x11" if use_ws else self.backend.session_type,
+            display=target_display,
+        )
+        self._mark_if_foreground(use_ws)
+        return {
+            "ok": ok,
+            "action": action,
+            "window": win.to_dict(),
+            "workspace": use_ws,
+            "backgroundSafe": use_ws,
+        }
 
     def _tool_launch(self, args: dict[str, Any]) -> dict[str, Any]:
         target = str(args["target"])
         extra = [str(a) for a in (args.get("args") or [])]
         wait_seconds = float(args.get("waitSeconds", 5.0))
         no_a11y_flags = bool(args.get("noA11yFlags", False))
+        use_ws = bool(args.get("background") or args.get("workspace"))
 
         before_ids = {(w.pid, w.title) for w in list_windows()}
-        spec = prepare_launch_spec(target, extra, no_a11y_flags=no_a11y_flags)
+        base_env = self.workspace.isolated_env() if use_ws else None
+        spec = prepare_launch_spec(target, extra, no_a11y_flags=no_a11y_flags, base_env=base_env)
         cmd = spec["cmd"]
         if not cmd:
             raise ValueError(f"Could not resolve launch command for {target!r}")
@@ -624,6 +813,8 @@ class SkyLinEngine:
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
+        if use_ws:
+            self.workspace.track_pid(proc.pid)
         # Reap child exit status in background so launched apps do not become zombies.
         threading.Thread(target=proc.wait, daemon=True).start()
 
@@ -642,14 +833,102 @@ class SkyLinEngine:
                     break
                 time.sleep(0.25)
 
-        return {
+        if new_win is not None:
+            self._window_pids[new_win.id] = new_win.pid
+            if use_ws:
+                self.workspace.track_pid(new_win.pid)
+
+        res: dict[str, Any] = {
             "launched": True,
             "pid": proc.pid,
             "command": cmd,
             "kind": spec["kind"],
             "a11yFlagAdded": spec["a11yFlagAdded"],
+            "workspace": use_ws,
+            "backgroundSafe": use_ws,
             "window": new_win.to_dict() if new_win else None,
         }
+        if use_ws:
+            res["display"] = self.workspace.display
+        return res
+
+    def _tool_actions(self, args: dict[str, Any]) -> dict[str, Any]:
+        mode = str(args.get("action") or "list").lower()
+        if mode == "mpris":
+            return mpris_control(
+                action=str(args.get("mprisAction") or "status"),
+                target=args.get("target"),
+            )
+
+        wins = list_windows()
+        self._window_pids = {w.id: w.pid for w in wins}
+        win = resolve_window(args.get("window"), wins)
+        if win is None:
+            raise ValueError(f"Window not found: {args.get('window')!r}")
+
+        if mode == "list":
+            listing = list_dbus_app_actions(win.pid)
+            return {
+                "ok": True,
+                "backgroundSafe": True,
+                "window": win.to_dict(),
+                **listing,
+            }
+        if mode == "invoke":
+            action_name = args.get("name")
+            if not action_name:
+                raise ValueError("Provide `name` for actions invoke.")
+            return invoke_dbus_app_action(
+                win.pid,
+                str(action_name),
+                scope=str(args.get("scope") or "auto"),
+                window_index=int(args.get("windowIndex", 1)),
+                param=args.get("param"),
+            )
+        raise ValueError(f"Unknown actions mode: {mode!r}")
+
+    def _tool_select(self, args: dict[str, Any]) -> dict[str, Any]:
+        ref_id = str(args["ref"])
+        child_index = args.get("index")
+        entry = self.snapshots.lookup_ref(ref_id, args.get("window"))
+        if entry is None or entry.accessible is None:
+            raise ValueError(f"Unknown or non-AT-SPI2 ref: {ref_id!r}. Run snapshot first.")
+        ok = select_node(entry.accessible, int(child_index) if child_index is not None else None)
+        return {
+            "ok": ok,
+            "method": "atspi-selection",
+            "backgroundSafe": True,
+            "ref": ref_id,
+            "index": child_index,
+        }
+
+    def _tool_set_value(self, args: dict[str, Any]) -> dict[str, Any]:
+        ref_id = str(args["ref"])
+        value = float(args["value"])
+        entry = self.snapshots.lookup_ref(ref_id, args.get("window"))
+        if entry is None or entry.accessible is None:
+            raise ValueError(f"Unknown or non-AT-SPI2 ref: {ref_id!r}. Run snapshot first.")
+        ok = set_node_value(entry.accessible, value)
+        return {
+            "ok": ok,
+            "method": "atspi-value",
+            "backgroundSafe": True,
+            "ref": ref_id,
+            "value": value,
+        }
+
+    def _tool_workspace(self, args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action") or "status").lower()
+        if action == "status":
+            return self.workspace.status()
+        if action == "start":
+            return self.workspace.start(
+                width=int(args.get("width", 1920)),
+                height=int(args.get("height", 1080)),
+            )
+        if action == "stop":
+            return self.workspace.stop()
+        raise ValueError(f"Unknown workspace action: {action!r}")
 
     def _run_ocr_capture(self) -> list[ocr_mod.OcrItem]:
         if not ocr_mod.is_available():
@@ -677,6 +956,7 @@ class SkyLinEngine:
         win = resolve_window(args.get("window"))
         if win is None:
             raise ValueError("No desktop windows found via AT-SPI2.")
+        self._window_pids[win.id] = win.pid
         return self.snapshots.snapshot_window(
             win,
             depth=int(args.get("depth", 10)),
@@ -691,19 +971,20 @@ class SkyLinEngine:
             ocr_runner=self._run_ocr_capture,
         )
 
-    def _entry_has_valid_global_coords(self, entry: RefEntry) -> bool:
+    def _entry_has_valid_global_coords(self, entry: RefEntry, *, backend: DesktopBackend | None = None) -> bool:
         if entry.cx is None or entry.cy is None:
             return False
         if entry.kind == "ocr":
             return True
-        if self.backend.session_type == "x11":
+        active_backend = backend or self.backend
+        if active_backend.session_type == "x11":
             return True
         # On Wayland, native GTK/Qt windows report (0,0) frame origin and window-relative child coords.
         w_ext = entry.window_extents
         if w_ext is not None:
             wx, wy, ww, wh = w_ext
             if wx == 0 and wy == 0:
-                screen = self.backend.status().get("screenSize")
+                screen = active_backend.status().get("screenSize")
                 if screen and len(screen) == 2:
                     sw, sh = int(screen[0]), int(screen[1])
                     if ww >= sw - 4 and wh >= sh - 80:
@@ -724,34 +1005,73 @@ class SkyLinEngine:
             entry = self.snapshots.lookup_ref(str(ref_id), args.get("window"))
             if entry is None:
                 raise ValueError(f"Unknown ref: {ref_id!r}. Run snapshot first.")
+            use_ws = self._use_workspace(args, window_id=entry.window_id)
+            target_backend = self._select_backend(use_ws)
 
             if entry.kind == "ocr":
                 if entry.cx is None or entry.cy is None:
                     raise ValueError(f"OCR ref {ref_id!r} has no coordinates.")
-                self.user_guard.ensure_user_idle(force=force)
-                self.backend.pointer_click(entry.cx, entry.cy, button=button, count=count)
-                self.user_guard.mark_skylin_input()
-                return {"ok": True, "method": "ocr-pointer", "ref": ref_id, "x": entry.cx, "y": entry.cy}
+                self._guard_if_foreground(use_ws, force=force)
+                target_backend.pointer_click(entry.cx, entry.cy, button=button, count=count)
+                self._mark_if_foreground(use_ws)
+                return {
+                    "ok": True,
+                    "method": "ocr-pointer",
+                    "backgroundSafe": use_ws,
+                    "workspace": use_ws,
+                    "ref": ref_id,
+                    "x": entry.cx,
+                    "y": entry.cy,
+                }
 
-            # Tier 1: AT-SPI2 direct action (non-invasive, does not fight user pointer)
+            # Tier 1: AT-SPI2 direct action (non-invasive, background-safe, never moves user pointer)
             if not force_pointer and button == "left" and count == 1 and entry.accessible is not None:
                 ok, action_name = perform_node_action(entry.accessible)
                 if ok:
-                    return {"ok": True, "method": "atspi-action", "action": action_name, "ref": ref_id}
+                    return {
+                        "ok": True,
+                        "method": "atspi-action",
+                        "backgroundSafe": True,
+                        "action": action_name,
+                        "ref": ref_id,
+                    }
+
+            # Occluded visible-desktop guard: avoid clicking through onto the foreground window.
+            if not use_ws and not entry.window_active and not force_pointer:
+                raise ValueError(
+                    f"Window {entry.window_id!r} is not active (occluded) and ref {ref_id!r} "
+                    "has no direct AT-SPI2 action. Focus the window first with `windows focus`, "
+                    "use `actions` for background D-Bus actions, or launch the app with "
+                    "`launch --background`."
+                )
 
             # Tier 2: Pointer click if valid coordinates exist
-            if self._entry_has_valid_global_coords(entry):
-                self.user_guard.ensure_user_idle(force=force)
-                self.backend.pointer_click(entry.cx, entry.cy, button=button, count=count)
-                self.user_guard.mark_skylin_input()
-                return {"ok": True, "method": "pointer", "ref": ref_id, "x": entry.cx, "y": entry.cy}
+            if self._entry_has_valid_global_coords(entry, backend=target_backend):
+                self._guard_if_foreground(use_ws, force=force)
+                target_backend.pointer_click(entry.cx, entry.cy, button=button, count=count)
+                self._mark_if_foreground(use_ws)
+                return {
+                    "ok": True,
+                    "method": "pointer",
+                    "backgroundSafe": use_ws,
+                    "workspace": use_ws,
+                    "ref": ref_id,
+                    "x": entry.cx,
+                    "y": entry.cy,
+                }
 
             # Tier 3: Focus + Return/Space fallback
-            self.user_guard.ensure_user_idle(force=force)
+            self._guard_if_foreground(use_ws, force=force)
             if entry.accessible is not None and grab_node_focus(entry.accessible):
-                self.backend.key_combo("Return")
-                self.user_guard.mark_skylin_input()
-                return {"ok": True, "method": "focus+return", "ref": ref_id}
+                target_backend.key_combo("Return")
+                self._mark_if_foreground(use_ws)
+                return {
+                    "ok": True,
+                    "method": "focus+return",
+                    "backgroundSafe": use_ws,
+                    "workspace": use_ws,
+                    "ref": ref_id,
+                }
 
             raise ValueError(
                 f"Could not click ref {ref_id!r} without global coordinates. "
@@ -762,34 +1082,132 @@ class SkyLinEngine:
         y = args.get("y")
         if x is None or y is None:
             raise ValueError("Provide either `ref` or both `x` and `y`.")
-        self.user_guard.ensure_user_idle(force=force)
-        self.backend.pointer_click(float(x), float(y), button=button, count=count)
-        self.user_guard.mark_skylin_input()
-        return {"ok": True, "method": "pointer", "x": float(x), "y": float(y)}
+        use_ws = self._use_workspace(args)
+        target_backend = self._select_backend(use_ws)
+        self._guard_if_foreground(use_ws, force=force)
+        target_backend.pointer_click(float(x), float(y), button=button, count=count)
+        self._mark_if_foreground(use_ws)
+        return {
+            "ok": True,
+            "method": "pointer",
+            "backgroundSafe": use_ws,
+            "workspace": use_ws,
+            "x": float(x),
+            "y": float(y),
+        }
 
-    def _enter_text(self, text: str, paste: bool = False) -> str:
-        use_paste = paste or ("\n" in text) or (len(text) > 120)
+    def _tool_move(self, args: dict[str, Any]) -> dict[str, Any]:
+        force = bool(args.get("force", False))
+        smooth = bool(args.get("smooth", False))
+        steps = int(args.get("steps", 12))
+        duration_ms = int(args.get("durationMs", 180))
+        ref_id = args.get("ref")
+        dx = args.get("dx")
+        dy = args.get("dy")
+
+        if dx is not None or dy is not None:
+            use_ws = self._use_workspace(args)
+            target_backend = self._select_backend(use_ws)
+            self._guard_if_foreground(use_ws, force=force)
+            target_backend.pointer_move_relative(float(dx or 0.0), float(dy or 0.0))
+            self._mark_if_foreground(use_ws)
+            return {
+                "ok": True,
+                "method": "move-relative",
+                "backgroundSafe": use_ws,
+                "workspace": use_ws,
+                "dx": float(dx or 0.0),
+                "dy": float(dy or 0.0),
+            }
+
+        if ref_id:
+            entry = self.snapshots.lookup_ref(str(ref_id), args.get("window"))
+            if entry is None:
+                raise ValueError(f"Unknown ref: {ref_id!r}. Run snapshot first.")
+            use_ws = self._use_workspace(args, window_id=entry.window_id)
+            target_backend = self._select_backend(use_ws)
+            if not self._entry_has_valid_global_coords(entry, backend=target_backend):
+                raise ValueError(f"Ref {ref_id!r} has no reliable global screen coordinates.")
+            tx, ty = float(entry.cx), float(entry.cy)
+        else:
+            x, y = args.get("x"), args.get("y")
+            if x is None or y is None:
+                raise ValueError("Provide `ref`, (`x`, `y`), or (`dx`, `dy`).")
+            use_ws = self._use_workspace(args)
+            target_backend = self._select_backend(use_ws)
+            tx, ty = float(x), float(y)
+
+        self._guard_if_foreground(use_ws, force=force)
+        if smooth:
+            target_backend.pointer_move_smooth(tx, ty, steps=steps, duration_ms=duration_ms)
+        else:
+            target_backend.pointer_move(tx, ty)
+        self._mark_if_foreground(use_ws)
+        return {
+            "ok": True,
+            "method": "move-smooth" if smooth else "move",
+            "backgroundSafe": use_ws,
+            "workspace": use_ws,
+            "x": tx,
+            "y": ty,
+        }
+
+    def _tool_mouse_button(self, args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action") or "").lower()
+        if action not in ("down", "up"):
+            raise ValueError("`action` must be 'down' or 'up'.")
+        button = str(args.get("button") or "left")
+        use_ws = self._use_workspace(args)
+        target_backend = self._select_backend(use_ws)
+        self._guard_if_foreground(use_ws, force=bool(args.get("force", False)))
+        x, y = args.get("x"), args.get("y")
+        if x is not None and y is not None:
+            target_backend.pointer_move(float(x), float(y))
+        target_backend.pointer_button(button, action == "down")
+        self._mark_if_foreground(use_ws)
+        return {
+            "ok": True,
+            "action": action,
+            "button": button,
+            "backgroundSafe": use_ws,
+            "workspace": use_ws,
+        }
+
+    def _enter_text(
+        self,
+        text: str,
+        paste: bool = False,
+        *,
+        backend: DesktopBackend | None = None,
+        use_ws: bool = False,
+    ) -> str:
+        target_backend = backend or self.backend
+        non_ascii_uinput = False
+        if not use_ws and target_backend.session_type == "wayland":
+            if target_backend.status().get("inputBackend") == "uinput" and not can_type_ascii(text):
+                non_ascii_uinput = True
+        use_paste = paste or ("\n" in text) or (len(text) > 120) or non_ascii_uinput
         if use_paste:
             prev_clip: str | None = None
             try:
-                prev_clip = self.backend.clipboard_get()
+                prev_clip = target_backend.clipboard_get()
             except Exception:
                 prev_clip = None
-            self.backend.clipboard_set(text)
+            target_backend.clipboard_set(text)
             time.sleep(0.05)
             try:
-                self.backend.key_combo("Control+v")
-                self.user_guard.mark_skylin_input()
+                target_backend.key_combo("Control+v")
+                self._mark_if_foreground(use_ws)
                 time.sleep(0.12)
             finally:
                 if prev_clip is not None:
                     try:
-                        self.backend.clipboard_set(prev_clip)
+                        target_backend.clipboard_set(prev_clip)
                     except Exception:
                         pass
             return "paste"
-        self.backend.type_text(text)
-        self.user_guard.mark_skylin_input()
+        target_backend.type_text(text)
+        self._mark_if_foreground(use_ws)
         return "type"
 
     def _tool_fill(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -806,82 +1224,125 @@ class SkyLinEngine:
         # Non-invasive direct AT-SPI2 EditableText does not hijack keyboard/mouse
         if entry.kind == "atspi" and entry.accessible is not None and not paste:
             if set_node_text(entry.accessible, text):
-                return {"ok": True, "method": "atspi-editable-text", "ref": ref_id}
+                return {"ok": True, "method": "atspi-editable-text", "backgroundSafe": True, "ref": ref_id}
 
-        self.user_guard.ensure_user_idle(force=force)
+        use_ws = self._use_workspace(args, window_id=entry.window_id)
+        target_backend = self._select_backend(use_ws)
+        self._guard_if_foreground(use_ws, force=force)
         if entry.kind == "ocr" and entry.cx is not None and entry.cy is not None:
-            self.backend.pointer_click(entry.cx, entry.cy, button="left", count=1)
+            target_backend.pointer_click(entry.cx, entry.cy, button="left", count=1)
         elif entry.accessible is not None:
             if not grab_node_focus(entry.accessible):
-                if self._entry_has_valid_global_coords(entry):
-                    self.backend.pointer_click(entry.cx, entry.cy, button="left", count=1)
+                if self._entry_has_valid_global_coords(entry, backend=target_backend):
+                    target_backend.pointer_click(entry.cx, entry.cy, button="left", count=1)
                 else:
                     perform_node_action(entry.accessible)
 
         time.sleep(0.05)
         if clear:
-            self.backend.key_combo("Control+a")
+            target_backend.key_combo("Control+a")
             time.sleep(0.03)
-        mode = self._enter_text(text, paste=paste)
-        return {"ok": True, "method": f"focus+{mode}", "ref": ref_id}
+        mode = self._enter_text(text, paste=paste, backend=target_backend, use_ws=use_ws)
+        return {
+            "ok": True,
+            "method": f"focus+{mode}",
+            "backgroundSafe": use_ws,
+            "workspace": use_ws,
+            "ref": ref_id,
+        }
 
     def _tool_type(self, args: dict[str, Any]) -> dict[str, Any]:
         text = str(args["text"])
         ref_id = args.get("ref")
         paste = bool(args.get("paste", False))
         force = bool(args.get("force", False))
-        self.user_guard.ensure_user_idle(force=force)
-        if ref_id:
-            entry = self.snapshots.lookup_ref(str(ref_id), args.get("window"))
-            if entry is None:
-                raise ValueError(f"Unknown ref: {ref_id!r}")
+        entry = self.snapshots.lookup_ref(str(ref_id), args.get("window")) if ref_id else None
+        if ref_id and entry is None:
+            raise ValueError(f"Unknown ref: {ref_id!r}")
+        use_ws = self._use_workspace(args, window_id=entry.window_id if entry else None)
+        target_backend = self._select_backend(use_ws)
+        self._guard_if_foreground(use_ws, force=force)
+        if entry is not None:
             if entry.kind == "ocr" and entry.cx is not None and entry.cy is not None:
-                self.backend.pointer_click(entry.cx, entry.cy)
+                target_backend.pointer_click(entry.cx, entry.cy)
             elif entry.accessible is not None:
                 grab_node_focus(entry.accessible)
             time.sleep(0.05)
-        mode = self._enter_text(text, paste=paste)
-        return {"ok": True, "method": mode, "length": len(text)}
+        mode = self._enter_text(text, paste=paste, backend=target_backend, use_ws=use_ws)
+        return {
+            "ok": True,
+            "method": mode,
+            "backgroundSafe": use_ws,
+            "workspace": use_ws,
+            "length": len(text),
+        }
 
     def _tool_press(self, args: dict[str, Any]) -> dict[str, Any]:
         combo = str(args["combo"])
         ref_id = args.get("ref")
-        self.user_guard.ensure_user_idle(force=bool(args.get("force", False)))
-        if ref_id:
-            entry = self.snapshots.lookup_ref(str(ref_id), args.get("window"))
-            if entry is not None and entry.accessible is not None:
-                grab_node_focus(entry.accessible)
-                time.sleep(0.04)
-        self.backend.key_combo(combo)
-        self.user_guard.mark_skylin_input()
-        return {"ok": True, "combo": combo}
+        entry = self.snapshots.lookup_ref(str(ref_id), args.get("window")) if ref_id else None
+        use_ws = self._use_workspace(args, window_id=entry.window_id if entry else None)
+        target_backend = self._select_backend(use_ws)
+        self._guard_if_foreground(use_ws, force=bool(args.get("force", False)))
+        if entry is not None and entry.accessible is not None:
+            grab_node_focus(entry.accessible)
+            time.sleep(0.04)
+        target_backend.key_combo(combo)
+        self._mark_if_foreground(use_ws)
+        return {"ok": True, "combo": combo, "backgroundSafe": use_ws, "workspace": use_ws}
 
     def _tool_hover(self, args: dict[str, Any]) -> dict[str, Any]:
         force = bool(args.get("force", False))
         ref_id = args.get("ref")
         if ref_id:
             entry = self.snapshots.lookup_ref(str(ref_id), args.get("window"))
-            if entry is None or not self._entry_has_valid_global_coords(entry):
+            if entry is None:
+                raise ValueError(f"Unknown ref: {ref_id!r}. Run snapshot first.")
+            use_ws = self._use_workspace(args, window_id=entry.window_id)
+            target_backend = self._select_backend(use_ws)
+            if not self._entry_has_valid_global_coords(entry, backend=target_backend):
                 raise ValueError(
                     f"Ref {ref_id!r} has no reliable global screen coordinates on Wayland. "
                     "Use OCR refs or `screenshot --grid` with --x/--y."
                 )
-            self.user_guard.ensure_user_idle(force=force)
-            self.backend.pointer_move(entry.cx, entry.cy)
-            self.user_guard.mark_skylin_input()
-            return {"ok": True, "x": entry.cx, "y": entry.cy}
+            self._guard_if_foreground(use_ws, force=force)
+            target_backend.pointer_move(entry.cx, entry.cy)
+            self._mark_if_foreground(use_ws)
+            return {
+                "ok": True,
+                "x": entry.cx,
+                "y": entry.cy,
+                "backgroundSafe": use_ws,
+                "workspace": use_ws,
+            }
         x, y = args.get("x"), args.get("y")
         if x is None or y is None:
             raise ValueError("Provide either `ref` or `x` and `y`.")
-        self.user_guard.ensure_user_idle(force=force)
-        self.backend.pointer_move(float(x), float(y))
-        self.user_guard.mark_skylin_input()
-        return {"ok": True, "x": float(x), "y": float(y)}
+        use_ws = self._use_workspace(args)
+        target_backend = self._select_backend(use_ws)
+        self._guard_if_foreground(use_ws, force=force)
+        target_backend.pointer_move(float(x), float(y))
+        self._mark_if_foreground(use_ws)
+        return {
+            "ok": True,
+            "x": float(x),
+            "y": float(y),
+            "backgroundSafe": use_ws,
+            "workspace": use_ws,
+        }
 
-    def _resolve_point(self, ref_id: Any, x: Any, y: Any, window: str | None) -> tuple[float, float]:
+    def _resolve_point(
+        self,
+        ref_id: Any,
+        x: Any,
+        y: Any,
+        window: str | None,
+        *,
+        backend: DesktopBackend | None = None,
+    ) -> tuple[float, float]:
         if ref_id:
             entry = self.snapshots.lookup_ref(str(ref_id), window)
-            if entry is None or not self._entry_has_valid_global_coords(entry):
+            if entry is None or not self._entry_has_valid_global_coords(entry, backend=backend):
                 raise ValueError(
                     f"Ref {ref_id!r} has no reliable global screen coordinates. "
                     "Use OCR refs or explicit x/y coordinates."
@@ -893,13 +1354,22 @@ class SkyLinEngine:
 
     def _tool_drag(self, args: dict[str, Any]) -> dict[str, Any]:
         win = args.get("window")
-        x1, y1 = self._resolve_point(args.get("fromRef"), args.get("x1"), args.get("y1"), win)
-        x2, y2 = self._resolve_point(args.get("toRef"), args.get("x2"), args.get("y2"), win)
+        use_ws = self._use_workspace(args)
+        target_backend = self._select_backend(use_ws)
+        x1, y1 = self._resolve_point(args.get("fromRef"), args.get("x1"), args.get("y1"), win, backend=target_backend)
+        x2, y2 = self._resolve_point(args.get("toRef"), args.get("x2"), args.get("y2"), win, backend=target_backend)
         button = str(args.get("button") or "left")
-        self.user_guard.ensure_user_idle(force=bool(args.get("force", False)))
-        self.backend.pointer_drag(x1, y1, x2, y2, button=button)
-        self.user_guard.mark_skylin_input()
-        return {"ok": True, "from": [x1, y1], "to": [x2, y2], "button": button}
+        self._guard_if_foreground(use_ws, force=bool(args.get("force", False)))
+        target_backend.pointer_drag(x1, y1, x2, y2, button=button)
+        self._mark_if_foreground(use_ws)
+        return {
+            "ok": True,
+            "from": [x1, y1],
+            "to": [x2, y2],
+            "button": button,
+            "backgroundSafe": use_ws,
+            "workspace": use_ws,
+        }
 
     def _tool_scroll(self, args: dict[str, Any]) -> dict[str, Any]:
         dx = float(args.get("dx", 0))
@@ -907,27 +1377,35 @@ class SkyLinEngine:
         x = args.get("x")
         y = args.get("y")
         ref_id = args.get("ref")
-        if ref_id:
-            entry = self.snapshots.lookup_ref(str(ref_id), args.get("window"))
-            if entry is not None and self._entry_has_valid_global_coords(entry):
-                x, y = entry.cx, entry.cy
-        self.user_guard.ensure_user_idle(force=bool(args.get("force", False)))
-        self.backend.pointer_scroll(
+        entry = self.snapshots.lookup_ref(str(ref_id), args.get("window")) if ref_id else None
+        if entry is not None and dx == 0.0 and dy == 0.0 and entry.accessible is not None:
+            if scroll_node_into_view(entry.accessible):
+                return {"ok": True, "method": "atspi-scroll-to", "backgroundSafe": True, "ref": ref_id}
+
+        use_ws = self._use_workspace(args, window_id=entry.window_id if entry else None)
+        target_backend = self._select_backend(use_ws)
+        if entry is not None and self._entry_has_valid_global_coords(entry, backend=target_backend):
+            x, y = entry.cx, entry.cy
+        self._guard_if_foreground(use_ws, force=bool(args.get("force", False)))
+        target_backend.pointer_scroll(
             dx=dx,
             dy=dy,
             x=float(x) if x is not None else None,
             y=float(y) if y is not None else None,
         )
-        self.user_guard.mark_skylin_input()
-        return {"ok": True, "dx": dx, "dy": dy}
+        self._mark_if_foreground(use_ws)
+        return {"ok": True, "dx": dx, "dy": dy, "backgroundSafe": use_ws, "workspace": use_ws}
 
     def _tool_screenshot(self, args: dict[str, Any]) -> dict[str, Any]:
         output = Path(args["output"]) if args.get("output") else None
         region_raw = args.get("region")
         region = tuple(int(v) for v in region_raw) if region_raw and len(region_raw) == 4 else None
         max_width = int(args["maxWidth"]) if args.get("maxWidth") else None
+        use_ws = self._use_workspace(args)
+        target_backend = self._select_backend(use_ws)
 
-        meta = self.backend.screenshot(output_path=output, region=region, max_width=max_width)
+        meta = target_backend.screenshot(output_path=output, region=region, max_width=max_width)
+        meta["workspace"] = use_ws
         use_grid = bool(args.get("grid", False))
         use_labels = bool(args.get("labels", False))
 
@@ -1022,19 +1500,38 @@ class SkyLinEngine:
     def _tool_clipboard(self, args: dict[str, Any]) -> dict[str, Any]:
         action = str(args.get("action") or "get").lower()
         force = bool(args.get("force", False))
+        use_ws = self._use_workspace(args)
+        target_backend = self._select_backend(use_ws)
         if action == "get":
-            return {"ok": True, "action": "get", "text": self.backend.clipboard_get()}
+            return {
+                "ok": True,
+                "action": "get",
+                "workspace": use_ws,
+                "text": target_backend.clipboard_get(),
+            }
         if action == "set":
-            self.user_guard.ensure_user_idle(force=force)
+            self._guard_if_foreground(use_ws, force=force)
             text = str(args.get("text", ""))
-            self.backend.clipboard_set(text)
-            return {"ok": True, "action": "set", "length": len(text)}
+            target_backend.clipboard_set(text)
+            return {
+                "ok": True,
+                "action": "set",
+                "backgroundSafe": use_ws,
+                "workspace": use_ws,
+                "length": len(text),
+            }
         if action == "copy_focused":
-            self.user_guard.ensure_user_idle(force=force)
-            self.backend.key_combo("Control+c")
-            self.user_guard.mark_skylin_input()
+            self._guard_if_foreground(use_ws, force=force)
+            target_backend.key_combo("Control+c")
+            self._mark_if_foreground(use_ws)
             time.sleep(0.12)
-            return {"ok": True, "action": "copy_focused", "text": self.backend.clipboard_get()}
+            return {
+                "ok": True,
+                "action": "copy_focused",
+                "backgroundSafe": use_ws,
+                "workspace": use_ws,
+                "text": target_backend.clipboard_get(),
+            }
         raise ValueError(f"Unknown clipboard action: {action!r}")
 
     def _tool_handoff(self, args: dict[str, Any]) -> dict[str, Any]:

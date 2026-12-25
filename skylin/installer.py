@@ -15,6 +15,7 @@ from typing import Any
 
 from skylin.a11y import ocr as ocr_mod
 from skylin.a11y.tree import enable_dbus_a11y_status, get_dbus_a11y_status
+from skylin.backends.uinput import UINPUT_PATH, uinput_available
 from skylin.config import (
     CONFIG_DIR,
     DATA_DIR,
@@ -27,6 +28,9 @@ from skylin.config import (
 )
 from skylin.protocol import send_request, stop_daemon
 
+
+UDEV_UINPUT_RULE_PATH = Path("/etc/udev/rules.d/80-skylin-uinput.rules")
+UDEV_UINPUT_RULE_CONTENT = 'KERNEL=="uinput", MODE="0660", TAG+="uaccess"\n'
 
 PACKAGE_MANAGERS: dict[str, dict[str, str]] = {
     "apt-get": {
@@ -42,6 +46,8 @@ PACKAGE_MANAGERS: dict[str, dict[str, str]] = {
         "xclip": "xclip",
         "import": "imagemagick",
         "tesseractOcr": "tesseract-ocr",
+        "xvfb": "xvfb",
+        "openbox": "openbox",
     },
     "dnf": {
         "gi": "python3-gobject",
@@ -56,6 +62,8 @@ PACKAGE_MANAGERS: dict[str, dict[str, str]] = {
         "xclip": "xclip",
         "import": "ImageMagick",
         "tesseractOcr": "tesseract",
+        "xvfb": "xorg-x11-server-Xvfb",
+        "openbox": "openbox",
     },
     "pacman": {
         "gi": "python-gobject",
@@ -70,6 +78,8 @@ PACKAGE_MANAGERS: dict[str, dict[str, str]] = {
         "xclip": "xclip",
         "import": "imagemagick",
         "tesseractOcr": "tesseract",
+        "xvfb": "xorg-server-xvfb",
+        "openbox": "openbox",
     },
 }
 
@@ -348,6 +358,10 @@ def check_dependencies() -> dict[str, Any]:
     has_xclip = bool(shutil.which("xclip"))
     has_import = bool(shutil.which("import"))
     has_tesseract = ocr_mod.is_available()
+    has_xvfb = bool(shutil.which("Xvfb"))
+    has_openbox = bool(shutil.which("openbox"))
+    uinput_exists = os.path.exists(UINPUT_PATH)
+    uinput_ok = uinput_available()
 
     gsettings_a11y = None
     if shutil.which("gsettings"):
@@ -407,6 +421,13 @@ def check_dependencies() -> dict[str, Any]:
         },
         "optional": {
             "tesseractOcr": has_tesseract,
+            "xvfb": has_xvfb,
+            "openbox": has_openbox,
+        },
+        "kernel": {
+            "uinputExists": uinput_exists,
+            "uinputAccessible": uinput_ok,
+            "uinputRuleInstalled": UDEV_UINPUT_RULE_PATH.is_file(),
         },
         "accessibility": {
             "gsettingsToolkitAccessibility": gsettings_a11y,
@@ -696,6 +717,68 @@ def uninstall_skills(home_dir: Path | None = None) -> list[str]:
     return removed
 
 
+def setup_uinput_rule(
+    *,
+    rule_path: Path | None = None,
+    runner: Any = subprocess.run,
+    is_root: bool | None = None,
+    non_interactive: bool = False,
+) -> dict[str, Any]:
+    """Install a local uaccess udev rule granting the active desktop user /dev/uinput access."""
+    target = rule_path or UDEV_UINPUT_RULE_PATH
+    if uinput_available():
+        return {"needed": False, "ok": True, "uinputAccessible": True, "rulePath": str(target)}
+    if not os.path.exists(UINPUT_PATH):
+        return {
+            "needed": False,
+            "ok": False,
+            "uinputAccessible": False,
+            "warning": f"{UINPUT_PATH} not present on this kernel; falling back to portal/X11 input.",
+        }
+
+    root = (os.geteuid() == 0) if is_root is None else is_root
+    prefix: list[str] = [] if root else (["sudo", "-n"] if non_interactive else ["sudo"])
+    manual = [
+        f"echo '{UDEV_UINPUT_RULE_CONTENT.strip()}' | sudo tee {target}",
+        "sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=uinput",
+    ]
+
+    try:
+        write_proc = runner(
+            [*prefix, "tee", str(target)],
+            input=UDEV_UINPUT_RULE_CONTENT,
+            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if int(getattr(write_proc, "returncode", 1)) != 0:
+            return {
+                "needed": True,
+                "ok": False,
+                "uinputAccessible": False,
+                "rulePath": str(target),
+                "manualCommands": manual,
+                "warning": "Could not write /dev/uinput udev rule; falling back to portal/X11 input.",
+            }
+        runner([*prefix, "udevadm", "control", "--reload-rules"], capture_output=True)
+        runner([*prefix, "udevadm", "trigger", "--name-match=uinput"], capture_output=True)
+        return {
+            "needed": True,
+            "ok": True,
+            "uinputAccessible": uinput_available(),
+            "rulePath": str(target),
+        }
+    except Exception as exc:
+        return {
+            "needed": True,
+            "ok": False,
+            "uinputAccessible": False,
+            "rulePath": str(target),
+            "manualCommands": manual,
+            "warning": f"udev setup skipped ({exc}); falling back to portal/X11 input.",
+        }
+
+
 def run_install(
     *,
     auto_install_deps: bool = True,
@@ -703,11 +786,12 @@ def run_install(
     no_a11y: bool = False,
     no_pair: bool = False,
     no_skills: bool = False,
+    no_uinput: bool = False,
     yes: bool = False,
     non_interactive: bool = False,
     agents: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Check/install missing deps, launcher, global skills, session a11y, MCP configs, and pairing."""
+    """Check/install missing deps, launcher, global skills, session a11y, uinput rule, MCP configs, and pairing."""
     effective_non_interactive = non_interactive or (yes and not sys.stdin.isatty())
     deps = check_dependencies()
     dep_install: dict[str, Any] | None = None
@@ -724,6 +808,9 @@ def run_install(
     a11y_res = None
     if not no_a11y:
         a11y_res = install_a11y_session(apply_live=True)
+    uinput_res = None
+    if not no_uinput:
+        uinput_res = setup_uinput_rule(non_interactive=effective_non_interactive)
     configured = configure_agents(str(launcher), agents=agents)
     installed_skills = [] if no_skills else install_skills()
 
@@ -743,7 +830,7 @@ def run_install(
         else:
             pair_res = send_request("pair", {}, timeout=180.0, auto_start=True)
 
-    # Refresh dependency/state report so envDInstalled, skills, and restoreToken are accurate.
+    # Refresh dependency/state report so envDInstalled, skills, uinput, and restoreToken are accurate.
     deps = check_dependencies()
 
     return {
@@ -752,6 +839,7 @@ def run_install(
         "dependencyInstall": dep_install,
         "dependencies": deps,
         "accessibility": a11y_res,
+        "uinput": uinput_res,
         "configuredAgents": configured,
         "installedSkills": installed_skills,
         "pairing": pair_res,
@@ -776,12 +864,26 @@ def run_uninstall() -> dict[str, Any]:
         if d.exists():
             shutil.rmtree(d, ignore_errors=True)
 
-    return {
+    uinput_note = None
+    if UDEV_UINPUT_RULE_PATH.exists():
+        if os.geteuid() == 0:
+            try:
+                UDEV_UINPUT_RULE_PATH.unlink()
+                subprocess.run(["udevadm", "control", "--reload-rules"], capture_output=True)
+            except OSError:
+                pass
+        else:
+            uinput_note = f"To remove the uinput udev rule, run: sudo rm -f {UDEV_UINPUT_RULE_PATH} && sudo udevadm control --reload-rules"
+
+    out: dict[str, Any] = {
         "removedAgents": removed_agents,
         "removedSkills": removed_skills,
         "launcherRemoved": launcher_removed,
         "accessibility": a11y_res,
     }
+    if uinput_note:
+        out["uinputNote"] = uinput_note
+    return out
 
 
 def run_doctor() -> dict[str, Any]:

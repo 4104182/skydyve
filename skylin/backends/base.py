@@ -32,6 +32,20 @@ class DesktopBackend(ABC):
     def pointer_move(self, x: float, y: float) -> None:
         """Move pointer to absolute screen coordinates."""
 
+    def pointer_move_relative(self, dx: float, dy: float) -> None:
+        """Move pointer by a relative (dx, dy) pixel offset."""
+        raise BackendError("Relative pointer movement is not supported by this backend.")
+
+    def pointer_move_smooth(
+        self,
+        x: float,
+        y: float,
+        steps: int = 12,
+        duration_ms: int = 180,
+    ) -> None:
+        """Smoothly glide pointer to (x, y) (default falls back to instant move)."""
+        self.pointer_move(x, y)
+
     @abstractmethod
     def pointer_button(self, button: str, pressed: bool) -> None:
         """Press or release a pointer button ('left', 'right', 'middle')."""

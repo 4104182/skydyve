@@ -1,0 +1,235 @@
+"""Isolated background virtual display workspace (Xvfb + optional Openbox)."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from skylin.backends.base import BackendError
+from skylin.backends.x11 import X11Backend
+from skylin.config import DEFAULT_A11Y_ENV
+
+
+def _is_display_free(num: int) -> bool:
+    sock = Path(f"/tmp/.X11-unix/X{num}")
+    lock = Path(f"/tmp/.X{num}-lock")
+    return not sock.exists() and not lock.exists()
+
+
+def find_free_display(start: int = 99, end: int = 199) -> str:
+    """Return the first unused X11 display string (e.g. ':99')."""
+    for num in range(start, end + 1):
+        if _is_display_free(num):
+            return f":{num}"
+    raise RuntimeError(f"No free X11 display found in range :{start}-:{end}")
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _proc_has_display(pid: int, display: str) -> bool:
+    if pid <= 0 or not display:
+        return False
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return False
+    needle = f"DISPLAY={display}".encode("utf-8")
+    return needle in raw.split(b"\x00")
+
+
+class WorkspaceManager:
+    """Manages an isolated Xvfb virtual desktop with independent pointer, keyboard, and clipboard."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._xvfb_proc: subprocess.Popen[Any] | None = None
+        self._wm_proc: subprocess.Popen[Any] | None = None
+        self._wm_name: str | None = None
+        self.display: str | None = None
+        self.size: tuple[int, int] | None = None
+        self.backend: X11Backend | None = None
+        self._tracked_pids: set[int] = set()
+
+    @staticmethod
+    def is_available() -> dict[str, bool]:
+        return {
+            "xvfb": bool(shutil.which("Xvfb")),
+            "openbox": bool(shutil.which("openbox")),
+            "fluxbox": bool(shutil.which("fluxbox")),
+            "xdotool": bool(shutil.which("xdotool")),
+            "wmctrl": bool(shutil.which("wmctrl")),
+            "xclip": bool(shutil.which("xclip")),
+            "import": bool(shutil.which("import")),
+        }
+
+    def is_running(self) -> bool:
+        with self._lock:
+            return (
+                self._xvfb_proc is not None
+                and self._xvfb_proc.poll() is None
+                and self.display is not None
+            )
+
+    def start(self, width: int = 1920, height: int = 1080) -> dict[str, Any]:
+        with self._lock:
+            if self.is_running():
+                return self.status()
+            if not shutil.which("Xvfb"):
+                raise BackendError(
+                    "Xvfb is not installed for background workspaces. "
+                    "Install with: sudo apt install -y xvfb openbox"
+                )
+
+            w = max(640, int(width))
+            h = max(480, int(height))
+            disp = find_free_display()
+            disp_num = disp.lstrip(":")
+            xvfb_cmd = [
+                "Xvfb",
+                disp,
+                "-screen",
+                "0",
+                f"{w}x{h}x24",
+                "-nolisten",
+                "tcp",
+                "-ac",
+            ]
+            xvfb_proc = subprocess.Popen(
+                xvfb_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+
+            sock = Path(f"/tmp/.X11-unix/X{disp_num}")
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if xvfb_proc.poll() is not None:
+                    raise BackendError(f"Xvfb exited unexpectedly (code={xvfb_proc.returncode})")
+                if sock.exists():
+                    break
+                time.sleep(0.05)
+            else:
+                xvfb_proc.terminate()
+                raise BackendError(f"Timed out waiting for Xvfb display {disp}")
+
+            wm_proc: subprocess.Popen[Any] | None = None
+            wm_name: str | None = None
+            for candidate in ("openbox", "fluxbox"):
+                if shutil.which(candidate):
+                    wm_env = dict(os.environ)
+                    wm_env["DISPLAY"] = disp
+                    wm_env.pop("WAYLAND_DISPLAY", None)
+                    wm_proc = subprocess.Popen(
+                        [candidate],
+                        env=wm_env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    wm_name = candidate
+                    time.sleep(0.1)
+                    break
+
+            self._xvfb_proc = xvfb_proc
+            self._wm_proc = wm_proc
+            self._wm_name = wm_name
+            self.display = disp
+            self.size = (w, h)
+            self.backend = X11Backend(display=disp)
+            return self.status()
+
+    def stop(self) -> dict[str, Any]:
+        with self._lock:
+            for proc in (self._wm_proc, self._xvfb_proc):
+                if proc is not None and proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+            self._wm_proc = None
+            self._xvfb_proc = None
+            self._wm_name = None
+            self.display = None
+            self.size = None
+            self.backend = None
+            self._tracked_pids.clear()
+            return self.status()
+
+    def ensure_backend(self) -> X11Backend:
+        with self._lock:
+            if not self.is_running() or self.backend is None:
+                self.start()
+            assert self.backend is not None
+            return self.backend
+
+    def isolated_env(self, base_env: dict[str, str] | None = None) -> dict[str, str]:
+        with self._lock:
+            if not self.is_running() or not self.display:
+                self.start()
+            env = dict(os.environ if base_env is None else base_env)
+            env["DISPLAY"] = str(self.display)
+            env.pop("WAYLAND_DISPLAY", None)
+            env["GDK_BACKEND"] = "x11"
+            env["QT_QPA_PLATFORM"] = "xcb"
+            env["MOZ_ENABLE_WAYLAND"] = "0"
+            env["ELECTRON_OZONE_PLATFORM_HINT"] = "x11"
+            for k, v in DEFAULT_A11Y_ENV.items():
+                if k == "GTK_MODULES":
+                    existing = env.get(k, "")
+                    parts = [p for p in existing.split(":") if p]
+                    for mod in v.split(":"):
+                        if mod not in parts:
+                            parts.append(mod)
+                    env[k] = ":".join(parts)
+                else:
+                    env[k] = v
+            return env
+
+    def track_pid(self, pid: int) -> None:
+        if pid > 0:
+            with self._lock:
+                self._tracked_pids.add(int(pid))
+
+    def owns_pid(self, pid: int) -> bool:
+        with self._lock:
+            if not self.is_running() or not self.display or pid <= 0:
+                return False
+            if int(pid) in self._tracked_pids:
+                return True
+            if _proc_has_display(pid, self.display):
+                self._tracked_pids.add(int(pid))
+                return True
+            return False
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            self._tracked_pids = {p for p in self._tracked_pids if _pid_alive(p)}
+            running = self.is_running()
+            return {
+                "running": running,
+                "display": self.display if running else None,
+                "size": list(self.size) if running and self.size else None,
+                "wm": self._wm_name if running else None,
+                "pids": sorted(self._tracked_pids),
+                "available": self.is_available(),
+            }

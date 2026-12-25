@@ -1,6 +1,6 @@
-# SkyLin
+# SkyLin (pronounced _skyline_)
 
-**SkyLin** (pronounced _skyline_) is a lightweight Linux desktop automation CLI, background daemon, and MCP server that lets AI agents **see, understand, and navigate** a real Linux/Ubuntu desktop on **Wayland** and **X11** — with zero external pip dependencies.
+**SkyLin** is a lightweight Linux desktop automation CLI, background daemon, and MCP server that lets AI agents **see, understand, and navigate** a real Linux/Ubuntu desktop on **Wayland** and **X11** — with zero external pip dependencies.
 
 ## Install
 
@@ -25,6 +25,7 @@ curl -fsSL https://raw.githubusercontent.com/MO3-Labs/skylin/main/install.sh | b
 | `--no-a11y`            | Skip session-wide accessibility setup (`gsettings`, `environment.d`, D-Bus).                                           |
 | `--no-pair`            | Skip interactive Wayland portal pairing during install (run `skylin pair` later).                                      |
 | `--no-skills`          | Skip installing global `SKILL.md` files.                                                                               |
+| `--no-uinput`          | Skip installing `/etc/udev/rules.d/80-skylin-uinput.rules` (`TAG+="uaccess"`).                                         |
 | `--no-modify-path`     | Do not append `~/.local/bin` to shell profiles (`~/.bashrc`, `~/.zshrc`, `~/.profile`).                                |
 | `-a`, `--agent <name>` | Configure only the named agent(s) (repeatable: `gemini`, `claude`, `cursor`, `opencode`, `codex`).                     |
 | `--dir <path>`         | Custom checkout directory for remote installs (default: `${XDG_DATA_HOME:-~/.local/share}/skylin/app`).                |
@@ -33,23 +34,20 @@ curl -fsSL https://raw.githubusercontent.com/MO3-Labs/skylin/main/install.sh | b
 
 > When `git` is missing and cannot be bootstrapped, `install.sh` falls back to downloading the archive tarball via `curl` + `tar`.
 
-## How It Works (4-Tier Progressive Fallback)
+## Universal 3-Pillar OS Architecture
 
-SkyLin always starts with the lightest, highest-signal layer and falls back only when needed:
+SkyLin works across Linux distributions and desktop managers (GNOME, KDE Plasma, Sway, Hyprland, XFCE, X11, Wayland, headless) with **zero GNOME Shell extensions** and **zero external pip dependencies**:
 
-0. **Silent Upfront Accessibility (Tier 0):**
-   - Sets `org.a11y.Status.IsEnabled = true` via D-Bus on `install` and daemon startup — **never toggles `ScreenReaderEnabled` or launches an audio screen reader**.
-   - Enables `gsettings org.gnome.desktop.interface toolkit-accessibility true` and writes `~/.config/environment.d/90-skylin-a11y.conf` (`QT_ACCESSIBILITY=1`, `ACCESSIBILITY_ENABLED=1`, `GTK_MODULES=gail:atk-bridge`), applying them live via `systemctl --user set-environment` and `dbus-update-activation-environment` so apps launched normally from the Dock or launcher expose full trees.
-   - `skylin launch` injects those env vars immediately and auto-appends `--force-renderer-accessibility` for Chromium/Electron apps (Chrome, Chromium, Brave, Edge, Vivaldi, VS Code, Cursor, Discord, Slack, Spotify, Obsidian, etc.).
-   - For already-running Chromium/Electron windows with shallow trees, `snapshot` performs a live AT-SPI2 wake-up probe (`get_attributes()` + `get_relation_set()`).
-1. **AT-SPI2 Semantic Tree (`e1`, `e2` refs):**
-   - Compact, password-redacted outlines of windows, roles, names, states, and interactive controls with `--interactive`, `--find`, `--context`, `--within`, `--diff`, and `--delta`.
-2. **Local OCR (`o1`, `o2` refs via optional `tesseract-ocr`):**
-   - Triggers automatically (`--ocr auto`) when AT-SPI2 returns fewer than 3 interactive controls, turning visible text in games, remote viewers, or custom GPU UIs into clickable screen-coordinate refs.
-3. **Screenshots with Coordinate Grid (`screenshot`):**
-   - On-demand visual capture with `--grid` (labeled rulers in original screen coordinates), `--labels` (ref bounding-box badges), and `screenshot-diff` for visual verification.
-4. **Clipboard & `/proc/<pid>` Introspection:**
-   - `clipboard copy_focused` reads text from apps with poor text-buffer exposure; `windows` includes `/proc/<pid>` `exe` and `cmdline` metadata even when a window's UI tree is empty.
+1. **Zero-Cursor OS IPC (Background-Safe on Any DE):**
+   - Fast lazy **AT-SPI2** semantic tree (`e1`, `e2` refs): checks `showing` first (skipping hidden/collapsed subtrees and skipping redundant D-Bus calls on layout containers), tracks semantic depth so GTK4/libadwaita & Electron trees stay intact, and exposes background `Action`, `EditableText`, `Selection`, `Value`, and `scroll_to`.
+   - Universal **D-Bus** control (`actions` tool): `org.gtk.Actions` (app & window actions), `org.mpris.MediaPlayer2` media control, and `org.freedesktop.Application.Activate` window focus.
+   - Silent upfront accessibility: sets `org.a11y.Status.IsEnabled = true`, `gsettings toolkit-accessibility true`, and `~/.config/environment.d/90-skylin-a11y.conf` — **never toggles `ScreenReaderEnabled` or launches an audio screen reader**.
+2. **Isolated Background Workspace (`Xvfb` + optional `openbox`):**
+   - `skylin launch --background <app>` (or `workspace` tool) runs interactive GUI apps inside a private virtual X11 display with its own independent pointer, keyboard, clipboard, and EWMH window focus — your real mouse, keyboard, and visible desktop stay 100% untouched.
+3. **Kernel `/dev/uinput` Virtual HID + Hardened Portal / X11 Fallback:**
+   - Pure-stdlib Linux kernel `/dev/uinput` virtual keyboard & pointer (`<0.5 ms` latency, zero portal session drops, works across Wayland & X11). `skylin install` sets up a 1-line `TAG+="uaccess"` udev rule (`/etc/udev/rules.d/80-skylin-uinput.rules`, no root daemon, no re-login).
+   - When `/dev/uinput` is unavailable or for Wayland screenshots, falls back to a hardened `RemoteDesktop` v2 + `ScreenCast` v5 portal (with `Session.Closed` handling, PipeWire EOS detection, and silent `restore-token` auto-reconnect), `grim` on wlroots, or `X11Backend` (`xdotool`/`wmctrl`/`xclip`/`import`).
+   - Local OCR (`o1`, `o2` refs via optional `tesseract-ocr`) and `screenshot` (`--grid` / `--labels`) remain available strictly as last-resort fallbacks for custom canvases.
 
 ## User Input Priority & Safety
 
@@ -63,8 +61,8 @@ Your input and output always come first:
 
 ## Wayland vs X11
 
-- **Wayland (Ubuntu GNOME default):** Uses a single combined `org.freedesktop.portal.RemoteDesktop` v2 + `org.freedesktop.portal.ScreenCast` v5 session with `persist_mode = 2` and a rotating single-use `restore-token` (`0600`). One approval grants real mouse/keyboard input and zero-popup, damage-driven PipeWire screenshots — no `sudo`, no `/dev/uinput`, and no GNOME Shell extensions.
-  - Because native Wayland windows often report `(0, 0)` frame origins, ref clicks always prefer AT-SPI2 actions first and reject window-relative child coordinates for raw pointer clicks.
+- **Wayland (Ubuntu GNOME / KDE / Sway / Hyprland):** Uses Linux kernel `/dev/uinput` for fast foreground input when accessible (no portal session drops), with automatic fallback to a hardened `org.freedesktop.portal.RemoteDesktop` v2 + `org.freedesktop.portal.ScreenCast` v5 session (`persist_mode = 2`, rotating `restore-token`, `Session.Closed` handling, PipeWire EOS guard, and silent auto-reconnect). On wlroots compositors, `grim` is also supported for zero-popup capture.
+  - Because native Wayland windows often report `(0, 0)` frame origins, ref clicks always prefer AT-SPI2 actions first and guard against clicking occluded windows via raw coordinates.
 - **X11 fallback:** Automatically switches to `xdotool`, `wmctrl`, `xclip`, and `import` (or `gnome-screenshot`) with zero portal prompts.
 
 ## MCP & Global Skills (MCP First, CLI Fallback)
@@ -131,25 +129,31 @@ Every tool subcommand also accepts `--json '<object>'` and `--json-out`.
 
 ### Tool Reference
 
-| Tool              | Purpose                                                                                          |
-| ----------------- | ------------------------------------------------------------------------------------------------ |
-| `status`          | Session type, daemon, AT-SPI2, D-Bus status, OCR, user idle, portal pairing, active window       |
-| `windows`         | List windows (`w1`, `w2`, ...) with `/proc/<pid>` info, or `focus`/`close`/`minimize`/`maximize` |
-| `launch`          | Launch `.desktop` app, command, file, or URL with accessibility flags enabled                    |
-| `snapshot`        | Compact semantic UI outline (`e*`) with auto Chromium wake-up and auto/forced OCR (`o*`)         |
-| `click`           | Click `e*` ref (AT-SPI2 → pointer → focus+Enter), `o*` OCR ref, or `(x, y)`                      |
-| `fill`            | Fill an input ref (`EditableText` → focus + `Ctrl+A` + type or clipboard-safe paste)             |
-| `type`            | Type literal text (or paste with previous clipboard preserved)                                   |
-| `press`           | Press a key or shortcut (`Return`, `Escape`, `Control+S`, `Alt+Tab`, `Super`)                    |
-| `hover`           | Move pointer to a coordinate-valid ref or `(x, y)`                                               |
-| `drag`            | Drag and drop between refs or coordinates                                                        |
-| `scroll`          | Scroll horizontally/vertically at optional ref or `(x, y)`                                       |
-| `screenshot`      | Capture PNG with optional `--region`, `--max-width`, `--grid`, `--labels`                        |
-| `screenshot_diff` | Compare fresh capture against a baseline PNG                                                     |
-| `wait_for`        | Stateless polling for `text`, `textGone`, `window`, `app`, or `ref`                              |
-| `clipboard`       | `get`, `set`, or `copy_focused` (`Ctrl+C` + read)                                                |
-| `handoff`         | Notify user (`Continue` button / `skylin resume`) and wait                                       |
-| `run_steps`       | Execute ordered `{tool, args}` steps sequentially, stopping on error or user yield               |
+| Tool              | Purpose                                                                                                     |
+| ----------------- | ----------------------------------------------------------------------------------------------------------- |
+| `status`          | Session, `inputBackend` (`uinput`/`portal`/`x11`), workspace, AT-SPI2, OCR, user idle, active window        |
+| `windows`         | List windows (`w1`, `w2`, ...) with `/proc/<pid>` & `inWorkspace`, or `focus`/`close`/`minimize`/`maximize` |
+| `launch`          | Launch `.desktop` app, command, file, or URL (supports `--background` isolated workspace)                   |
+| `actions`         | List/invoke background-safe D-Bus `org.gtk.Actions` and `org.mpris.MediaPlayer2` controls                   |
+| `select`          | Select a list/tab/menu item via AT-SPI2 `Selection` (background-safe)                                       |
+| `set_value`       | Set a slider/spinbutton value via AT-SPI2 `Value` (background-safe)                                         |
+| `workspace`       | Manage isolated `Xvfb` (+ optional `openbox`) background desktop (`status`/`start`/`stop`)                  |
+| `snapshot`        | Compact semantic UI outline (`e*`) with auto Chromium wake-up and auto/forced OCR (`o*`)                    |
+| `click`           | Click `e*` ref (AT-SPI2 → occluded guard → pointer → focus+Enter), `o*` OCR ref, or `(x, y)`                |
+| `move`            | Move pointer to `(x, y)`, ref, or relative `(dx, dy)` with optional smooth glide                            |
+| `mouse_button`    | Press (`down`) or release (`up`) a mouse button                                                             |
+| `fill`            | Fill an input ref (`EditableText` → focus + `Ctrl+A` + type or clipboard-safe paste)                        |
+| `type`            | Type literal text (or paste with previous clipboard preserved)                                              |
+| `press`           | Press a key or shortcut (`Return`, `Escape`, `Control+S`, `Alt+Tab`, `Super`)                               |
+| `hover`           | Move pointer to a coordinate-valid ref or `(x, y)`                                                          |
+| `drag`            | Drag and drop between refs or coordinates                                                                   |
+| `scroll`          | Scroll horizontally/vertically at optional ref or `(x, y)`                                                  |
+| `screenshot`      | Capture PNG with optional `--region`, `--max-width`, `--grid`, `--labels`                                   |
+| `screenshot_diff` | Compare fresh capture against a baseline PNG                                                                |
+| `wait_for`        | Stateless polling for `text`, `textGone`, `window`, `app`, or `ref`                                         |
+| `clipboard`       | `get`, `set`, or `copy_focused` (`Ctrl+C` + read)                                                           |
+| `handoff`         | Notify user (`Continue` button / `skylin resume`) and wait                                                  |
+| `run_steps`       | Execute ordered `{tool, args}` steps sequentially, stopping on error or user yield                          |
 
 ### Lifecycle Commands
 

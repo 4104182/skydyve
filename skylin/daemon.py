@@ -130,6 +130,7 @@ class SkyLinDaemon:
                 self._start_background_reconnect()
                 self._stop_event.wait()
         finally:
+            self.engine.shutdown()
             self.backend.disconnect()
             if self._server is not None:
                 self._server.server_close()

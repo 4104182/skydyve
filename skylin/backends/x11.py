@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import time
@@ -22,12 +23,21 @@ _XDO_BUTTONS = {
 
 
 class X11Backend(DesktopBackend):
-    """Lean X11 desktop backend requiring zero portal prompts."""
+    """Lean X11 desktop backend requiring zero portal prompts (also supports isolated Xvfb displays)."""
 
     session_type = "x11"
 
-    def __init__(self) -> None:
+    def __init__(self, display: str | None = None) -> None:
+        self.display = display
         self._connected = True
+
+    def _env(self) -> dict[str, str] | None:
+        if not self.display:
+            return None
+        env = dict(os.environ)
+        env["DISPLAY"] = self.display
+        env.pop("WAYLAND_DISPLAY", None)
+        return env
 
     def connect(self, interactive: bool = False) -> dict[str, Any]:
         self._connected = bool(shutil.which("xdotool"))
@@ -41,6 +51,7 @@ class X11Backend(DesktopBackend):
             return None
         proc = subprocess.run(
             ["xdotool", "getdisplaygeometry"],
+            env=self._env(),
             capture_output=True,
             text=True,
             timeout=5,
@@ -57,6 +68,8 @@ class X11Backend(DesktopBackend):
         info: dict[str, Any] = {
             "connected": has_xdo,
             "sessionType": self.session_type,
+            "display": self.display or os.environ.get("DISPLAY"),
+            "inputBackend": "x11",
             "hasRestoreToken": False,
             "screenSize": list(size) if size else None,
             "xdotool": has_xdo,
@@ -71,12 +84,51 @@ class X11Backend(DesktopBackend):
     def _run_xdo(self, args: list[str]) -> None:
         if not shutil.which("xdotool"):
             raise BackendError("xdotool is not installed. Run: sudo apt install xdotool")
-        proc = subprocess.run(["xdotool", *args], capture_output=True, text=True, timeout=10)
+        proc = subprocess.run(
+            ["xdotool", *args],
+            env=self._env(),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
         if proc.returncode != 0:
             raise BackendError(f"xdotool failed: {proc.stderr.strip()}")
 
     def pointer_move(self, x: float, y: float) -> None:
         self._run_xdo(["mousemove", "--sync", str(int(round(x))), str(int(round(y)))])
+
+    def pointer_move_relative(self, dx: float, dy: float) -> None:
+        self._run_xdo(["mousemove_relative", "--sync", "--", str(int(round(dx))), str(int(round(dy)))])
+
+    def pointer_move_smooth(
+        self,
+        x: float,
+        y: float,
+        steps: int = 12,
+        duration_ms: int = 180,
+    ) -> None:
+        x0, y0 = float(x), float(y)
+        if shutil.which("xdotool"):
+            proc = subprocess.run(
+                ["xdotool", "getmouselocation", "--shell"],
+                env=self._env(),
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if proc.returncode == 0:
+                kv = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
+                try:
+                    x0, y0 = float(kv["X"]), float(kv["Y"])
+                except (KeyError, ValueError):
+                    pass
+        n = max(2, int(steps))
+        delay = max(0.0, float(duration_ms) / 1000.0 / n)
+        for i in range(1, n + 1):
+            t = i / n
+            self.pointer_move(x0 + (x - x0) * t, y0 + (y - y0) * t)
+            if delay > 0:
+                time.sleep(delay)
 
     def pointer_button(self, button: str, pressed: bool) -> None:
         btn = _XDO_BUTTONS.get(button.lower(), "1")
@@ -141,6 +193,7 @@ class X11Backend(DesktopBackend):
         if shutil.which("import"):
             proc = subprocess.run(
                 ["import", "-window", "root", str(raw_path)],
+                env=self._env(),
                 capture_output=True,
                 text=True,
                 timeout=15,
@@ -150,6 +203,7 @@ class X11Backend(DesktopBackend):
         elif shutil.which("gnome-screenshot"):
             proc = subprocess.run(
                 ["gnome-screenshot", "-f", str(raw_path)],
+                env=self._env(),
                 capture_output=True,
                 text=True,
                 timeout=15,
@@ -207,6 +261,7 @@ class X11Backend(DesktopBackend):
             raise BackendError("xclip is not installed. Run: sudo apt install xclip")
         proc = subprocess.run(
             ["xclip", "-selection", "clipboard", "-o"],
+            env=self._env(),
             capture_output=True,
             text=True,
             timeout=5,
@@ -220,6 +275,7 @@ class X11Backend(DesktopBackend):
             raise BackendError("xclip is not installed. Run: sudo apt install xclip")
         proc = subprocess.run(
             ["xclip", "-selection", "clipboard"],
+            env=self._env(),
             input=text,
             text=True,
             capture_output=True,
