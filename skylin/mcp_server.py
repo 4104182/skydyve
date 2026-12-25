@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from skylin import __version__
+from skylin.config import set_process_name
 from skylin.protocol import compute_tool_timeout, send_request
 from skylin.tools import TOOL_SCHEMAS
 
@@ -174,6 +175,7 @@ def run_stdio_server(
     dispatcher: Callable[[str, dict[str, Any]], Any] | None = None,
 ) -> None:
     """Run the MCP JSON-RPC 2.0 loop over newline-delimited stdio."""
+    set_process_name()
     reader = in_stream if in_stream is not None else sys.stdin
     writer = out_stream if out_stream is not None else sys.stdout
 

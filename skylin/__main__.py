@@ -8,6 +8,7 @@ import sys
 from typing import Any
 
 from skylin import __version__
+from skylin.config import set_process_name
 from skylin.protocol import compute_tool_timeout, send_request, start_daemon_background, stop_daemon
 
 
@@ -300,6 +301,7 @@ def _parse_region(raw: str | None) -> list[int] | None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    set_process_name()
     parser = _build_parser()
     ns = parser.parse_args(argv)
     cmd = ns.command

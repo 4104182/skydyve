@@ -11,7 +11,7 @@ from typing import Any
 
 from skylin.a11y.tree import enable_dbus_a11y_status
 from skylin.backends import create_backend
-from skylin.config import PID_PATH, SOCKET_PATH, ensure_dirs, load_settings
+from skylin.config import PID_PATH, SOCKET_PATH, ensure_dirs, load_settings, set_process_name
 from skylin.tools import SkyLinEngine
 
 try:
@@ -72,6 +72,7 @@ class SkyLinDaemon:
         return False  # run once in GLib.idle_add
 
     def serve_forever(self) -> None:
+        set_process_name()
         ensure_dirs()
         settings = load_settings()
         if settings.get("autoEnableA11y", True):

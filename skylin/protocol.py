@@ -12,7 +12,7 @@ import time
 import uuid
 from typing import Any
 
-from skylin.config import LOG_PATH, PID_PATH, SOCKET_PATH, ensure_dirs
+from skylin.config import LOG_PATH, PID_PATH, PROCESS_NAME, SOCKET_PATH, ensure_dirs
 
 
 class DaemonError(RuntimeError):
@@ -47,8 +47,15 @@ def start_daemon_background(wait_seconds: float = 5.0) -> bool:
     if repo_root not in existing_pp.split(os.pathsep):
         env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
     try:
+        # Use argv[0]="SkyLin" on system Python so ps/cmdline show SkyLin cleanly;
+        # keep sys.executable inside virtualenvs so pyvenv.cfg resolves properly.
+        if sys.prefix == sys.base_prefix:
+            cmd = [PROCESS_NAME, "-m", "skylin", "serve"]
+        else:
+            cmd = [sys.executable, "-m", "skylin", "serve"]
         subprocess.Popen(
-            [sys.executable, "-m", "skylin", "serve"],
+            cmd,
+            executable=sys.executable,
             stdin=subprocess.DEVNULL,
             stdout=log_fh,
             stderr=log_fh,

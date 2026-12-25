@@ -2,11 +2,36 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import tempfile
 from pathlib import Path
 from typing import Any
+
+PROCESS_NAME: str = "SkyLin"
+
+
+def set_process_name(name: str = PROCESS_NAME) -> bool:
+    """Set Linux process name (/proc/comm) via prctl and GLib program/application names."""
+    ok = False
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        encoded = name.encode("utf-8")[:15] + b"\x00"
+        ok = libc.prctl(15, encoded, 0, 0, 0) == 0  # PR_SET_NAME = 15
+    except Exception:
+        pass
+    try:
+        import gi
+
+        gi.require_version("GLib", "2.0")
+        from gi.repository import GLib
+
+        GLib.set_prgname(name)
+        GLib.set_application_name(name)
+    except Exception:
+        pass
+    return ok
 
 
 def _xdg_dir(env_var: str, fallback: Path) -> Path:

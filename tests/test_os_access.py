@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -301,6 +303,38 @@ class TestOsAccess(unittest.TestCase):
         with patch.object(ws, "start", side_effect=fake_start):
             self.assertFalse(ws._on_xvfb_exit(old_proc))
         self.assertEqual(restarted, [])
+
+    def test_set_process_name_sets_comm_cmdline_and_glib(self) -> None:
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        code = (
+            f"import json, sys; sys.path.insert(0, {repo_root!r}); "
+            "from skylin.config import set_process_name; "
+            "ok = set_process_name('SkyLin'); "
+            "comm = open('/proc/self/comm').read().strip(); "
+            "cmdline = open('/proc/self/cmdline', 'rb').read().split(b'\\0')[0].decode(); "
+            "prg = None; "
+            "\ntry:\n"
+            " import gi; gi.require_version('GLib', '2.0'); from gi.repository import GLib; prg = GLib.get_prgname()\n"
+            "except Exception:\n pass\n"
+            "print(json.dumps({'ok': ok, 'comm': comm, 'argv0': cmdline, 'prg': prg}))"
+        )
+        proc = subprocess.Popen(
+            ["SkyLin", "-c", code],
+            executable=sys.executable,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        out, err = proc.communicate(timeout=5)
+        self.assertEqual(proc.returncode, 0, err)
+        import json
+
+        info = json.loads(out.strip())
+        self.assertTrue(info["ok"])
+        self.assertEqual(info["comm"], "SkyLin")
+        self.assertEqual(info["argv0"], "SkyLin")
+        if info["prg"] is not None:
+            self.assertEqual(info["prg"], "SkyLin")
 
 
 if __name__ == "__main__":
