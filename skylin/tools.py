@@ -41,7 +41,9 @@ from skylin.config import (
     SCREENSHOTS_DIR,
     detect_session_type,
     ensure_dirs,
+    load_settings,
 )
+from skylin.user_guard import UserActiveError, UserPriorityGuard
 
 
 DESKTOP_SEARCH_DIRS: tuple[Path, ...] = (
@@ -197,6 +199,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "default": "list",
                 },
                 "window": {"type": "string", "description": "Window id (e.g. w1), app name, or title substring."},
+                "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
             },
             "additionalProperties": False,
         },
@@ -259,6 +262,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "button": {"type": "string", "enum": ["left", "right", "middle"], "default": "left"},
                 "double": {"type": "boolean", "default": False},
                 "pointer": {"type": "boolean", "default": False},
+                "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
             },
             "additionalProperties": False,
         },
@@ -277,6 +281,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "window": {"type": "string"},
                 "paste": {"type": "boolean", "default": False},
                 "clear": {"type": "boolean", "default": True},
+                "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
             },
             "required": ["ref", "text"],
             "additionalProperties": False,
@@ -292,6 +297,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "ref": {"type": "string"},
                 "window": {"type": "string"},
                 "paste": {"type": "boolean", "default": False},
+                "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
             },
             "required": ["text"],
             "additionalProperties": False,
@@ -306,6 +312,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "combo": {"type": "string"},
                 "ref": {"type": "string"},
                 "window": {"type": "string"},
+                "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
             },
             "required": ["combo"],
             "additionalProperties": False,
@@ -321,6 +328,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "x": {"type": "number"},
                 "y": {"type": "number"},
                 "window": {"type": "string"},
+                "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
             },
             "additionalProperties": False,
         },
@@ -339,6 +347,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "toRef": {"type": "string"},
                 "window": {"type": "string"},
                 "button": {"type": "string", "enum": ["left", "right", "middle"], "default": "left"},
+                "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
             },
             "additionalProperties": False,
         },
@@ -355,6 +364,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "y": {"type": "number"},
                 "ref": {"type": "string"},
                 "window": {"type": "string"},
+                "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
             },
             "additionalProperties": False,
         },
@@ -430,6 +440,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "properties": {
                 "action": {"type": "string", "enum": ["get", "set", "copy_focused"], "default": "get"},
                 "text": {"type": "string"},
+                "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
             },
             "additionalProperties": False,
         },
@@ -478,9 +489,22 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 class SkyLinEngine:
     """Stateful execution engine hosted inside the SkyLin daemon."""
 
-    def __init__(self, backend: DesktopBackend) -> None:
+    def __init__(
+        self,
+        backend: DesktopBackend,
+        user_guard: UserPriorityGuard | None = None,
+    ) -> None:
         self.backend = backend
         self.snapshots = SnapshotManager()
+        if user_guard is None:
+            settings = load_settings()
+            self.user_guard = UserPriorityGuard(
+                enabled=bool(settings.get("userPriority", True)),
+                idle_threshold_ms=int(settings.get("userIdleThresholdMs", 2000)),
+                yield_wait_seconds=float(settings.get("yieldWaitSeconds", 3.0)),
+            )
+        else:
+            self.user_guard = user_guard
         self._handoffs: dict[str, threading.Event] = {}
         self._handoff_lock = threading.Lock()
 
@@ -509,7 +533,15 @@ class SkyLinEngine:
         handler = handlers.get(name)
         if handler is None:
             raise ValueError(f"Unknown tool: {tool_name!r}")
-        return handler(params)
+        try:
+            return handler(params)
+        except UserActiveError as exc:
+            return {
+                "ok": False,
+                "yieldedToUser": True,
+                "userIdleMs": exc.idle_ms,
+                "message": str(exc),
+            }
 
     def resume_handoff(self, handoff_id: str | None = None) -> dict[str, Any]:
         with self._handoff_lock:
@@ -551,6 +583,7 @@ class SkyLinEngine:
                 "available": ocr_ok,
                 "engine": "tesseract" if ocr_ok else None,
             },
+            "userPriority": self.user_guard.status(),
             "activeWindow": active.to_dict() if active else None,
             "nextStep": next_step,
         }
@@ -561,11 +594,13 @@ class SkyLinEngine:
         if action == "list":
             return {"windows": [w.to_dict() for w in wins]}
 
+        self.user_guard.ensure_user_idle(force=bool(args.get("force", False)))
         query = args.get("window")
         win = resolve_window(query, wins)
         if win is None:
             raise ValueError(f"Window not found: {query!r}")
         ok = window_action(win, action, session_type=self.backend.session_type)
+        self.user_guard.mark_skylin_input()
         return {"ok": ok, "action": action, "window": win.to_dict()}
 
     def _tool_launch(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -671,6 +706,7 @@ class SkyLinEngine:
         button = str(args.get("button") or "left")
         count = 2 if args.get("double") else 1
         force_pointer = bool(args.get("pointer", False))
+        force = bool(args.get("force", False))
         ref_id = args.get("ref")
 
         if ref_id:
@@ -681,10 +717,12 @@ class SkyLinEngine:
             if entry.kind == "ocr":
                 if entry.cx is None or entry.cy is None:
                     raise ValueError(f"OCR ref {ref_id!r} has no coordinates.")
+                self.user_guard.ensure_user_idle(force=force)
                 self.backend.pointer_click(entry.cx, entry.cy, button=button, count=count)
+                self.user_guard.mark_skylin_input()
                 return {"ok": True, "method": "ocr-pointer", "ref": ref_id, "x": entry.cx, "y": entry.cy}
 
-            # Tier 1: AT-SPI2 direct action (best on Wayland)
+            # Tier 1: AT-SPI2 direct action (non-invasive, does not fight user pointer)
             if not force_pointer and button == "left" and count == 1 and entry.accessible is not None:
                 ok, action_name = perform_node_action(entry.accessible)
                 if ok:
@@ -692,12 +730,16 @@ class SkyLinEngine:
 
             # Tier 2: Pointer click if valid coordinates exist
             if self._entry_has_valid_global_coords(entry):
+                self.user_guard.ensure_user_idle(force=force)
                 self.backend.pointer_click(entry.cx, entry.cy, button=button, count=count)
+                self.user_guard.mark_skylin_input()
                 return {"ok": True, "method": "pointer", "ref": ref_id, "x": entry.cx, "y": entry.cy}
 
             # Tier 3: Focus + Return/Space fallback
+            self.user_guard.ensure_user_idle(force=force)
             if entry.accessible is not None and grab_node_focus(entry.accessible):
                 self.backend.key_combo("Return")
+                self.user_guard.mark_skylin_input()
                 return {"ok": True, "method": "focus+return", "ref": ref_id}
 
             raise ValueError(
@@ -709,17 +751,34 @@ class SkyLinEngine:
         y = args.get("y")
         if x is None or y is None:
             raise ValueError("Provide either `ref` or both `x` and `y`.")
+        self.user_guard.ensure_user_idle(force=force)
         self.backend.pointer_click(float(x), float(y), button=button, count=count)
+        self.user_guard.mark_skylin_input()
         return {"ok": True, "method": "pointer", "x": float(x), "y": float(y)}
 
     def _enter_text(self, text: str, paste: bool = False) -> str:
         use_paste = paste or ("\n" in text) or (len(text) > 120)
         if use_paste:
+            prev_clip: str | None = None
+            try:
+                prev_clip = self.backend.clipboard_get()
+            except Exception:
+                prev_clip = None
             self.backend.clipboard_set(text)
             time.sleep(0.05)
-            self.backend.key_combo("Control+v")
+            try:
+                self.backend.key_combo("Control+v")
+                self.user_guard.mark_skylin_input()
+                time.sleep(0.12)
+            finally:
+                if prev_clip is not None:
+                    try:
+                        self.backend.clipboard_set(prev_clip)
+                    except Exception:
+                        pass
             return "paste"
         self.backend.type_text(text)
+        self.user_guard.mark_skylin_input()
         return "type"
 
     def _tool_fill(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -727,15 +786,18 @@ class SkyLinEngine:
         text = str(args["text"])
         paste = bool(args.get("paste", False))
         clear = bool(args.get("clear", True))
+        force = bool(args.get("force", False))
 
         entry = self.snapshots.lookup_ref(ref_id, args.get("window"))
         if entry is None:
             raise ValueError(f"Unknown ref: {ref_id!r}. Run snapshot first.")
 
+        # Non-invasive direct AT-SPI2 EditableText does not hijack keyboard/mouse
         if entry.kind == "atspi" and entry.accessible is not None and not paste:
             if set_node_text(entry.accessible, text):
                 return {"ok": True, "method": "atspi-editable-text", "ref": ref_id}
 
+        self.user_guard.ensure_user_idle(force=force)
         if entry.kind == "ocr" and entry.cx is not None and entry.cy is not None:
             self.backend.pointer_click(entry.cx, entry.cy, button="left", count=1)
         elif entry.accessible is not None:
@@ -756,6 +818,8 @@ class SkyLinEngine:
         text = str(args["text"])
         ref_id = args.get("ref")
         paste = bool(args.get("paste", False))
+        force = bool(args.get("force", False))
+        self.user_guard.ensure_user_idle(force=force)
         if ref_id:
             entry = self.snapshots.lookup_ref(str(ref_id), args.get("window"))
             if entry is None:
@@ -771,26 +835,33 @@ class SkyLinEngine:
     def _tool_press(self, args: dict[str, Any]) -> dict[str, Any]:
         combo = str(args["combo"])
         ref_id = args.get("ref")
+        self.user_guard.ensure_user_idle(force=bool(args.get("force", False)))
         if ref_id:
             entry = self.snapshots.lookup_ref(str(ref_id), args.get("window"))
             if entry is not None and entry.accessible is not None:
                 grab_node_focus(entry.accessible)
                 time.sleep(0.04)
         self.backend.key_combo(combo)
+        self.user_guard.mark_skylin_input()
         return {"ok": True, "combo": combo}
 
     def _tool_hover(self, args: dict[str, Any]) -> dict[str, Any]:
+        force = bool(args.get("force", False))
         ref_id = args.get("ref")
         if ref_id:
             entry = self.snapshots.lookup_ref(str(ref_id), args.get("window"))
             if entry is None or entry.cx is None or entry.cy is None:
                 raise ValueError(f"Ref {ref_id!r} has no coordinates for hover.")
+            self.user_guard.ensure_user_idle(force=force)
             self.backend.pointer_move(entry.cx, entry.cy)
+            self.user_guard.mark_skylin_input()
             return {"ok": True, "x": entry.cx, "y": entry.cy}
         x, y = args.get("x"), args.get("y")
         if x is None or y is None:
             raise ValueError("Provide either `ref` or `x` and `y`.")
+        self.user_guard.ensure_user_idle(force=force)
         self.backend.pointer_move(float(x), float(y))
+        self.user_guard.mark_skylin_input()
         return {"ok": True, "x": float(x), "y": float(y)}
 
     def _resolve_point(self, ref_id: Any, x: Any, y: Any, window: str | None) -> tuple[float, float]:
@@ -808,7 +879,9 @@ class SkyLinEngine:
         x1, y1 = self._resolve_point(args.get("fromRef"), args.get("x1"), args.get("y1"), win)
         x2, y2 = self._resolve_point(args.get("toRef"), args.get("x2"), args.get("y2"), win)
         button = str(args.get("button") or "left")
+        self.user_guard.ensure_user_idle(force=bool(args.get("force", False)))
         self.backend.pointer_drag(x1, y1, x2, y2, button=button)
+        self.user_guard.mark_skylin_input()
         return {"ok": True, "from": [x1, y1], "to": [x2, y2], "button": button}
 
     def _tool_scroll(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -821,12 +894,14 @@ class SkyLinEngine:
             entry = self.snapshots.lookup_ref(str(ref_id), args.get("window"))
             if entry is not None and entry.cx is not None and entry.cy is not None:
                 x, y = entry.cx, entry.cy
+        self.user_guard.ensure_user_idle(force=bool(args.get("force", False)))
         self.backend.pointer_scroll(
             dx=dx,
             dy=dy,
             x=float(x) if x is not None else None,
             y=float(y) if y is not None else None,
         )
+        self.user_guard.mark_skylin_input()
         return {"ok": True, "dx": dx, "dy": dy}
 
     def _tool_screenshot(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -925,14 +1000,18 @@ class SkyLinEngine:
 
     def _tool_clipboard(self, args: dict[str, Any]) -> dict[str, Any]:
         action = str(args.get("action") or "get").lower()
+        force = bool(args.get("force", False))
         if action == "get":
             return {"ok": True, "action": "get", "text": self.backend.clipboard_get()}
         if action == "set":
+            self.user_guard.ensure_user_idle(force=force)
             text = str(args.get("text", ""))
             self.backend.clipboard_set(text)
             return {"ok": True, "action": "set", "length": len(text)}
         if action == "copy_focused":
+            self.user_guard.ensure_user_idle(force=force)
             self.backend.key_combo("Control+c")
+            self.user_guard.mark_skylin_input()
             time.sleep(0.12)
             return {"ok": True, "action": "copy_focused", "text": self.backend.clipboard_get()}
         raise ValueError(f"Unknown clipboard action: {action!r}")
@@ -975,6 +1054,9 @@ class SkyLinEngine:
             step_args = step.get("args") or {}
             try:
                 res = self.dispatch(tool_name, step_args)
+                if isinstance(res, dict) and res.get("yieldedToUser"):
+                    results.append({"step": idx, "tool": tool_name, "ok": False, "result": res})
+                    return {"ok": False, "yieldedToUser": True, "completed": idx, "results": results}
                 results.append({"step": idx, "tool": tool_name, "ok": True, "result": res})
             except Exception as exc:
                 results.append({"step": idx, "tool": tool_name, "ok": False, "error": str(exc)})

@@ -15,6 +15,7 @@
   3. **Screenshots with coordinate grid** (`--grid`, `--labels`, `screenshot-diff`) — instant PipeWire capture on Wayland or `import` on X11, with labeled original-coordinate rulers for vision models.
   4. **Clipboard & `/proc` introspection** (`clipboard copy_focused`, `/proc/<pid>` metadata on every window).
 - **Zero-Root Wayland Support:** Combines `org.freedesktop.portal.RemoteDesktop` v2 and `org.freedesktop.portal.ScreenCast` v5 with `persist_mode = 2` and rotating `restore_token` (`0600`). One approval grants real mouse/keyboard input and zero-popup PipeWire screenshots.
+- **User-Priority Input Guard:** Monitors seat idle time (`org.gnome.Mutter.IdleMonitor` / `xprintidle`) and automatically yields pointer, keyboard, focus, and clipboard-write calls whenever the user is actively interacting (`yieldedToUser: true`), never overriding user input without explicit `force: true`. Paste operations also save and restore the user's previous clipboard text.
 - **X11 Fallback:** Automatic fallback using `xdotool`, `wmctrl`, `xclip`, and `import`.
 - **MCP Server:** Zero-dependency stdio JSON-RPC 2.0 server (`skylin mcp`) serving image blocks for screenshots and `skill://skylin/SKILL.md`.
 

@@ -22,8 +22,10 @@ Always use the lightest, highest-signal layer first:
 - **Launch with accessibility.** Prefer `launch` over raw shell commands so toolkit accessibility variables and Chromium/Electron flags are applied automatically.
 - **Verify outcomes.** Confirm meaningful actions with a fresh `snapshot`, `wait_for`, or `screenshot_diff`.
 
-## Safety & Handoffs
+## User Input Priority & Safety
 
+- **User input/output always comes first.** SkyLin keeps the screen silently readable in the background without launching an audio screen reader, and yields mouse, keyboard, focus, and clipboard-write actions whenever the user is actively interacting.
+- **Respect `yieldedToUser: true`.** Read-only calls (`status`, `windows list`, `snapshot`, `screenshot`) and direct AT-SPI2 widget actions are non-invasive. If an input call returns `yieldedToUser: true`, stop and wait or ask the user — never loop or pass `force: true` without explicit permission.
 - **Never guess credentials or bypass security prompts.** Use `handoff` for `sudo` passwords, logins/2FA without credentials, passkeys, payments, or visual challenges. Wait for it to return, then re-inspect the desktop.
 - **Ask before destructive actions.** Confirm before deleting files, closing unsaved work, sending messages, or changing critical system settings.
 - **Pairing errors.** If `status` reports `needsPairing: true` on Wayland, ask the user to run `skylin pair` (or `skylin install`) and approve the GNOME Remote Desktop prompt once.

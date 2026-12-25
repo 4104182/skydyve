@@ -51,6 +51,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "snapshotDepth": 10,
     "snapshotMaxItems": 100,
     "ocrMinConfidence": 45,
+    "userPriority": True,
+    "userIdleThresholdMs": 2000,
+    "yieldWaitSeconds": 3.0,
 }
 
 
