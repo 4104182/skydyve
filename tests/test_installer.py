@@ -172,10 +172,73 @@ class TestInstaller(unittest.TestCase):
         self.assertEqual(
             calls,
             [
-                ["sudo", "apt-get", "update"],
                 ["sudo", "apt-get", "install", "-y", "gstreamer1.0-pipewire", "tesseract-ocr"],
             ],
         )
+
+    def test_install_missing_deps_apt_update_ppa_error_non_fatal(self) -> None:
+        deps = {
+            "sessionType": "wayland",
+            "required": {
+                "gi": True,
+                "atspi": True,
+                "gdk": True,
+                "pil": True,
+                "gst": True,
+                "pipewiresrc": False,
+                "wlClipboard": True,
+            },
+            "optional": {"tesseractOcr": False},
+        }
+        calls: list[list[str]] = []
+
+        class Res:
+            def __init__(self, rc: int) -> None:
+                self.returncode = rc
+
+        # 1st install fails (stale cache), apt-get update exits 100 (broken PPA), retry install succeeds
+        outcomes = iter([Res(100), Res(100), Res(0)])
+        res = install_missing_dependencies(
+            deps,
+            runner=lambda cmd: (calls.append(cmd), next(outcomes))[1],
+            which=lambda name: f"/usr/bin/{name}" if name == "apt-get" else None,
+            is_root=False,
+        )
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["requiredOk"])
+        self.assertEqual(res["installed"], ["gstreamer1.0-pipewire", "tesseract-ocr"])
+        self.assertIn("third-party repo", res["warning"])
+        self.assertEqual(len(calls), 3)
+
+    def test_optional_ocr_failure_does_not_fail_required_ok(self) -> None:
+        deps = {
+            "sessionType": "wayland",
+            "required": {
+                "gi": True,
+                "atspi": True,
+                "gdk": True,
+                "pil": True,
+                "gst": True,
+                "pipewiresrc": True,
+                "wlClipboard": True,
+            },
+            "optional": {"tesseractOcr": False},
+        }
+
+        class Fail:
+            returncode = 100
+
+        res = install_missing_dependencies(
+            deps,
+            runner=lambda _cmd: Fail(),
+            which=lambda name: f"/usr/bin/{name}" if name == "apt-get" else None,
+            is_root=False,
+        )
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["requiredOk"])
+        self.assertFalse(res["optionalOk"])
+        self.assertIn("warning", res)
+        self.assertIn("tesseract-ocr", res["warning"])
 
     def test_install_missing_deps_x11_dnf_and_no_ocr(self) -> None:
         deps = {

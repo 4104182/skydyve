@@ -288,7 +288,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(json.dumps(res, indent=2))
             dep_res = res.get("dependencyInstall") or {}
-            return 0 if dep_res.get("ok", True) else 1
+            return 0 if dep_res.get("requiredOk", dep_res.get("ok", True)) else 1
         if cmd == "uninstall":
             from skylin.installer import run_uninstall
 

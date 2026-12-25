@@ -151,10 +151,15 @@ def install_missing_dependencies(
     report = deps if deps is not None else check_dependencies()
     pkg_mgr = detect_package_manager(which=which)
     packages = missing_package_list(report, pkg_mgr, include_ocr=include_ocr)
+    required_missing = missing_package_list(report, pkg_mgr, include_ocr=False)
+    optional_missing = [p for p in packages if p not in required_missing]
+
     if not packages:
         return {
             "needed": False,
             "ok": True,
+            "requiredOk": True,
+            "optionalOk": True,
             "packageManager": pkg_mgr,
             "installed": [],
             "commands": [],
@@ -162,50 +167,113 @@ def install_missing_dependencies(
     if pkg_mgr is None:
         return {
             "needed": True,
-            "ok": False,
+            "ok": not required_missing,
+            "requiredOk": not required_missing,
+            "optionalOk": not optional_missing,
             "packageManager": None,
             "missing": packages,
             "error": "No supported package manager (apt-get, dnf, pacman) found.",
         }
 
     root = (os.geteuid() == 0) if is_root is None else is_root
-    commands = build_install_commands(
-        pkg_mgr,
-        packages,
-        is_root=root,
-        non_interactive=non_interactive,
-    )
-    for cmd in commands:
-        proc = runner(cmd)
-        if getattr(proc, "returncode", 1) != 0:
-            manual = [
-                " ".join(c)
-                for c in build_install_commands(
-                    pkg_mgr,
-                    packages,
-                    is_root=False,
-                    non_interactive=False,
+    prefix: list[str] = [] if root else (["sudo", "-n"] if non_interactive else ["sudo"])
+    executed: list[list[str]] = []
+    warnings: list[str] = []
+    failed_cmd: list[str] | None = None
+    last_rc = 0
+
+    if pkg_mgr == "apt-get":
+        # Try direct install first so broken third-party PPAs do not abort apt-get update.
+        install_cmd = [*prefix, "apt-get", "install", "-y", *packages]
+        executed.append(install_cmd)
+        proc = runner(install_cmd)
+        last_rc = int(getattr(proc, "returncode", 1))
+        if last_rc != 0:
+            update_cmd = [*prefix, "apt-get", "update"]
+            executed.append(update_cmd)
+            upd = runner(update_cmd)
+            upd_rc = int(getattr(upd, "returncode", 0))
+            if upd_rc != 0:
+                warnings.append(
+                    f"apt-get update exited with code {upd_rc} (possibly a third-party repo); retrying install anyway."
                 )
-            ]
+            executed.append(install_cmd)
+            proc = runner(install_cmd)
+            last_rc = int(getattr(proc, "returncode", 1))
+            if last_rc != 0:
+                failed_cmd = install_cmd
+    else:
+        for cmd in build_install_commands(
+            pkg_mgr,
+            packages,
+            is_root=root,
+            non_interactive=non_interactive,
+        ):
+            executed.append(cmd)
+            proc = runner(cmd)
+            last_rc = int(getattr(proc, "returncode", 1))
+            if last_rc != 0:
+                failed_cmd = cmd
+                break
+
+    if failed_cmd is not None:
+        manual = [
+            " ".join(c)
+            for c in build_install_commands(
+                pkg_mgr,
+                packages,
+                is_root=False,
+                non_interactive=False,
+            )
+        ]
+        if not required_missing:
+            # Only optional packages (e.g. tesseract-ocr) failed — never block setup/pairing.
+            warn_msg = (
+                f"Optional package(s) ({', '.join(optional_missing)}) failed to install "
+                f"(exit code {last_rc}); continuing without them."
+            )
+            warnings.append(warn_msg)
             return {
                 "needed": True,
-                "ok": False,
+                "ok": True,
+                "requiredOk": True,
+                "optionalOk": False,
                 "packageManager": pkg_mgr,
                 "missing": packages,
-                "failedCommand": cmd,
-                "commands": commands,
+                "installed": [],
+                "failedCommand": failed_cmd,
+                "commands": executed,
                 "manualCommands": manual,
                 "requiresSudo": (not root and non_interactive),
-                "error": f"Command failed with exit code {proc.returncode}: {' '.join(cmd)}",
+                "warning": " ".join(warnings),
             }
+        return {
+            "needed": True,
+            "ok": False,
+            "requiredOk": False,
+            "optionalOk": not optional_missing,
+            "packageManager": pkg_mgr,
+            "missing": packages,
+            "failedCommand": failed_cmd,
+            "commands": executed,
+            "manualCommands": manual,
+            "requiresSudo": (not root and non_interactive),
+            "error": f"Command failed with exit code {last_rc}: {' '.join(failed_cmd)}",
+            **({"warning": " ".join(warnings)} if warnings else {}),
+        }
 
-    return {
+    result: dict[str, Any] = {
         "needed": True,
         "ok": True,
+        "requiredOk": True,
+        "optionalOk": True,
         "packageManager": pkg_mgr,
         "installed": packages,
-        "commands": commands,
+        "commands": executed,
     }
+    if warnings:
+        result["warning"] = " ".join(warnings)
+    return result
 
 
 ENV_D_CONTENT = "\n".join(
@@ -660,20 +728,23 @@ def run_install(
     installed_skills = [] if no_skills else install_skills()
 
     pair_res = None
-    if not no_pair and deps["sessionType"] == "wayland":
-        if dep_install is None or dep_install.get("ok", True):
-            if effective_non_interactive and not load_restore_token():
-                pair_res = {
-                    "connected": False,
-                    "needsPairing": True,
-                    "skippedNonInteractive": True,
-                    "nextStep": (
-                        "Run `skylin pair` once in a desktop session to approve the "
-                        "GNOME Remote Desktop / Screen Sharing prompt."
-                    ),
-                }
-            else:
-                pair_res = send_request("pair", {}, timeout=180.0, auto_start=True)
+    required_deps_ok = not deps.get("missingRequired")
+    if not no_pair and deps["sessionType"] == "wayland" and required_deps_ok:
+        if effective_non_interactive and not load_restore_token():
+            pair_res = {
+                "connected": False,
+                "needsPairing": True,
+                "skippedNonInteractive": True,
+                "nextStep": (
+                    "Run `skylin pair` once in a desktop session to approve the "
+                    "GNOME Remote Desktop / Screen Sharing prompt."
+                ),
+            }
+        else:
+            pair_res = send_request("pair", {}, timeout=180.0, auto_start=True)
+
+    # Refresh dependency/state report so envDInstalled, skills, and restoreToken are accurate.
+    deps = check_dependencies()
 
     return {
         "launcher": str(launcher),

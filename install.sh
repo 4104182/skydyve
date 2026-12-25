@@ -133,7 +133,10 @@ EOF
     echo "skylin installer: installing missing prerequisite '$pkg' via $mgr..."
     case "$mgr" in
       apt-get)
-        "${sudo_cmd[@]}" apt-get update && "${sudo_cmd[@]}" apt-get install -y "$pkg"
+        if ! "${sudo_cmd[@]}" apt-get install -y "$pkg"; then
+          "${sudo_cmd[@]}" apt-get update || true
+          "${sudo_cmd[@]}" apt-get install -y "$pkg"
+        fi
         ;;
       dnf)
         "${sudo_cmd[@]}" dnf install -y "$pkg"
