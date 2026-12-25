@@ -240,7 +240,13 @@ class TestOsAccess(unittest.TestCase):
         self.assertEqual(ns_ln.target, "firefox")
 
     def test_wayland_session_closed_auto_restarts_and_respects_disconnect(self) -> None:
-        backend = WaylandPortalBackend(auto_restart=True, restart_delay=0.0, restart_cooldown=0.0)
+        backend = WaylandPortalBackend(
+            auto_restart=True,
+            on_demand=True,
+            idle_timeout=0.0,
+            restart_delay=0.0,
+            restart_cooldown=0.0,
+        )
         backend._connected = True
         backend._session_handle = "/org/freedesktop/portal/desktop/session/s1"
         backend._bus = MagicMock()
@@ -253,18 +259,104 @@ class TestOsAccess(unittest.TestCase):
             backend._session_handle = "/org/freedesktop/portal/desktop/session/s2"
             return backend.status()
 
+        # When idle in on-demand mode, a closed session tears down cleanly and does NOT restart.
         with patch.object(backend, "connect", side_effect=fake_connect):
-            self.assertTrue(backend._handle_session_closed("/org/freedesktop/portal/desktop/session/s1"))
+            self.assertFalse(backend._handle_session_closed("/org/freedesktop/portal/desktop/session/s1"))
+        self.assertEqual(reconnect_calls, [])
+        self.assertFalse(backend._connected)
+
+        # When actively in use (inside session_lease), auto-restart recovers the session.
+        backend._connected = True
+        backend._session_handle = "/org/freedesktop/portal/desktop/session/s1"
+        backend._bus = MagicMock()
+        with backend.session_lease():
+            with patch.object(backend, "connect", side_effect=fake_connect):
+                self.assertTrue(backend._handle_session_closed("/org/freedesktop/portal/desktop/session/s1"))
         self.assertEqual(reconnect_calls, [True])
         self.assertEqual(backend._restart_count, 1)
 
-        # Explicit disconnect suppresses auto-restart
+        # Explicit disconnect suppresses auto-restart even while in use.
         reconnect_calls.clear()
         backend._session_handle = "/org/freedesktop/portal/desktop/session/s2"
         backend.disconnect()
         with patch.object(backend, "connect", side_effect=fake_connect):
             self.assertFalse(backend._handle_session_closed("/org/freedesktop/portal/desktop/session/s2"))
         self.assertEqual(reconnect_calls, [])
+
+    def test_wayland_on_demand_releases_immediately_and_resumes_on_demand(self) -> None:
+        backend = WaylandPortalBackend(
+            auto_restart=True,
+            on_demand=True,
+            idle_timeout=0.0,
+            restart_delay=0.0,
+            restart_cooldown=0.0,
+        )
+        fake_uinput = MagicMock()
+        backend._uinput = fake_uinput
+        backend._uinput_failed = False
+
+        connect_calls: list[bool] = []
+
+        def fake_connect(interactive: bool = False):
+            connect_calls.append(interactive)
+            backend._connected = True
+            backend._session_handle = "/org/freedesktop/portal/desktop/session/od1"
+            backend._stream_id = 42
+            backend._granted_devices = 7
+            backend._bus = MagicMock()
+            return backend.status()
+
+        with patch("skylin.backends.wayland_portal.load_restore_token", return_value="tok-123"), patch(
+            "skylin.backends.wayland_portal.uinput_available", return_value=False
+        ), patch.object(backend, "connect", side_effect=fake_connect), patch.object(
+            backend, "_get_uinput", return_value=None
+        ):
+            # Nested lease reuses a single session across multiple ops and releases only when outer exits.
+            with backend.session_lease():
+                backend.pointer_move(10, 20)
+                self.assertTrue(backend._connected)
+                backend.pointer_move(30, 40)
+                self.assertEqual(connect_calls, [False])
+                self.assertTrue(backend._connected)
+
+            # Outer lease exited -> released immediately while preserving pairing token and uinput.
+            self.assertFalse(backend._connected)
+            self.assertIsNone(backend._session_handle)
+            fake_uinput.close.assert_not_called()
+
+            st = backend.status()
+            self.assertTrue(st["onDemand"])
+            self.assertTrue(st["standby"])
+            self.assertFalse(st["inUse"])
+            self.assertFalse(st["needsPairing"])
+            self.assertNotIn("nextStep", st)
+
+            # Next operation resumes silently on demand and releases immediately again.
+            backend.pointer_move(50, 60)
+            self.assertEqual(connect_calls, [False, False])
+            self.assertFalse(backend._connected)
+
+    def test_daemon_on_demand_skips_startup_connect_and_releases_after_pair(self) -> None:
+        from skylin.daemon import SkyLinDaemon
+
+        fake_backend = MagicMock()
+        fake_backend.connect.return_value = {"connected": True, "sessionType": "wayland"}
+        fake_backend.release_session.return_value = True
+
+        with patch("skylin.daemon.create_backend", return_value=fake_backend), patch(
+            "skylin.daemon.load_settings", return_value={"remoteAccessOnDemand": True}
+        ), patch("skylin.daemon.SkyLinEngine"):
+            daemon = SkyLinDaemon()
+            self.assertFalse(daemon._start_background_reconnect())
+            fake_backend.connect.assert_not_called()
+
+            pair_res = daemon._handle_rpc("pair", {})
+            fake_backend.connect.assert_called_once_with(interactive=True)
+            fake_backend.release_session.assert_called_once()
+            self.assertTrue(pair_res["paired"])
+            self.assertFalse(pair_res["connected"])
+            self.assertTrue(pair_res["standby"])
+            self.assertTrue(pair_res["onDemand"])
 
     def test_wayland_user_cancel_suppresses_auto_restart_loop(self) -> None:
         backend = WaylandPortalBackend(auto_restart=True, restart_delay=0.0, restart_cooldown=0.0)

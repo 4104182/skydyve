@@ -8,8 +8,9 @@ import subprocess
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from PIL import Image
 
@@ -82,11 +83,18 @@ class WaylandPortalBackend(DesktopBackend):
         self,
         *,
         auto_restart: bool | None = None,
+        on_demand: bool | None = None,
+        idle_timeout: float | None = None,
         restart_delay: float = 1.0,
         restart_cooldown: float = 3.0,
     ) -> None:
+        settings = load_settings()
         self._lock = threading.Lock()
         self._io_lock = threading.Lock()
+        self._lease_lock = threading.Lock()
+        self._in_use_count: int = 0
+        self._idle_timer: threading.Timer | None = None
+        self._releasing: bool = False
         self._bus: Any = None
         self._session_handle: str | None = None
         self._session_closed_sub_id: int | None = None
@@ -104,9 +112,19 @@ class WaylandPortalBackend(DesktopBackend):
         self._uinput: UInputDevice | None = None
         self._uinput_failed = False
         self._auto_restart = (
-            bool(load_settings().get("autoRestartRemoteAccess", True))
+            bool(settings.get("autoRestartRemoteAccess", True))
             if auto_restart is None
             else bool(auto_restart)
+        )
+        self._on_demand = (
+            bool(settings.get("remoteAccessOnDemand", True))
+            if on_demand is None
+            else bool(on_demand)
+        )
+        self._idle_timeout = (
+            max(0.0, float(settings.get("remoteAccessIdleTimeoutSeconds", 0.0)))
+            if idle_timeout is None
+            else max(0.0, float(idle_timeout))
         )
         self._restart_delay = float(restart_delay)
         self._restart_cooldown = float(restart_cooldown)
@@ -114,6 +132,61 @@ class WaylandPortalBackend(DesktopBackend):
         self._user_cancelled = False
         self._last_auto_restart_at = 0.0
         self._restart_count = 0
+
+    @contextmanager
+    def session_lease(self) -> Iterator[None]:
+        """Hold the Wayland portal session only for the active operation or batch."""
+        with self._lease_lock:
+            self._in_use_count += 1
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+        try:
+            yield
+        finally:
+            should_release_now = False
+            with self._lease_lock:
+                self._in_use_count = max(0, self._in_use_count - 1)
+                if (
+                    self._on_demand
+                    and self._in_use_count == 0
+                    and (self._connected or self._session_handle or self._pipeline)
+                ):
+                    if self._idle_timeout <= 0.0:
+                        should_release_now = True
+                    else:
+                        if self._idle_timer is not None:
+                            self._idle_timer.cancel()
+                        t = threading.Timer(self._idle_timeout, self._release_if_idle)
+                        t.daemon = True
+                        self._idle_timer = t
+                        t.start()
+            if should_release_now:
+                self.release_session()
+
+    def _release_if_idle(self) -> None:
+        with self._lease_lock:
+            self._idle_timer = None
+            if self._in_use_count > 0:
+                return
+        self.release_session()
+
+    def release_session(self) -> bool:
+        """Close the active Wayland portal session immediately while preserving pairing token and uinput."""
+        with self._lease_lock:
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+        with self._lock:
+            if not (self._connected or self._session_handle or self._pipeline):
+                return False
+            self._releasing = True
+            try:
+                self._teardown_locked()
+                self._last_error = None
+                return True
+            finally:
+                self._releasing = False
 
     def _get_uinput(self) -> UInputDevice | None:
         if self._uinput_failed:
@@ -274,8 +347,8 @@ class WaylandPortalBackend(DesktopBackend):
                 }
 
     def _handle_session_closed(self, path: str) -> bool:
-        """Tear down a closed Wayland session and auto-restart unless shutting down or cancelled."""
-        if self._shutting_down or path != self._session_handle:
+        """Tear down a closed Wayland session and auto-restart only if actively in use."""
+        if self._shutting_down or self._releasing or path != self._session_handle:
             return False
         self._connected = False
         self._stream_ended = True
@@ -284,6 +357,9 @@ class WaylandPortalBackend(DesktopBackend):
         with self._lock:
             if self._session_handle == path:
                 self._teardown_locked()
+
+        if self._on_demand and self._in_use_count <= 0:
+            return False
 
         if not self._auto_restart or self._shutting_down or self._user_cancelled:
             return False
@@ -540,6 +616,10 @@ class WaylandPortalBackend(DesktopBackend):
         self._connected = False
 
     def disconnect(self) -> None:
+        with self._lease_lock:
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
         with self._lock:
             self._shutting_down = True
             self._teardown_locked()
@@ -556,8 +636,9 @@ class WaylandPortalBackend(DesktopBackend):
     def status(self) -> dict[str, Any]:
         has_token = bool(load_restore_token())
         has_uinput = uinput_available()
+        standby = bool(self._on_demand and not self._connected and has_token and not self._user_cancelled)
         input_backend = "uinput" if has_uinput else "portal"
-        input_enabled = bool(has_uinput or (self._connected and self._granted_devices))
+        input_enabled = bool(has_uinput or (self._connected and self._granted_devices) or standby)
         info: dict[str, Any] = {
             "connected": self._connected,
             "sessionType": self.session_type,
@@ -566,6 +647,10 @@ class WaylandPortalBackend(DesktopBackend):
             "grantedDevices": self._granted_devices,
             "inputEnabled": input_enabled,
             "autoRestart": self._auto_restart,
+            "onDemand": self._on_demand,
+            "standby": standby,
+            "inUse": self._in_use_count > 0,
+            "idleTimeoutSeconds": self._idle_timeout,
             "userCancelled": self._user_cancelled,
             "restartCount": self._restart_count,
             "hasRestoreToken": has_token,
@@ -578,19 +663,22 @@ class WaylandPortalBackend(DesktopBackend):
                 "Re-run `skylin pair` and enable 'Allow remote interaction' in the GNOME prompt."
             )
         elif not self._connected:
-            info["needsPairing"] = not has_uinput and not shutil.which("grim")
-            if self._last_error:
-                info["error"] = self._last_error
-            if has_uinput:
-                info["nextStep"] = (
-                    "Kernel /dev/uinput input is active. Run `skylin pair` only if you need "
-                    "Wayland ScreenCast screenshots or OCR fallback."
-                )
+            if standby:
+                info["needsPairing"] = False
             else:
-                info["nextStep"] = (
-                    "Run `skylin pair` (or `skylin install`) and approve the Ubuntu GNOME "
-                    "Remote Desktop / Screen Sharing prompt once."
-                )
+                info["needsPairing"] = not has_uinput and not shutil.which("grim")
+                if self._last_error:
+                    info["error"] = self._last_error
+                if has_uinput:
+                    info["nextStep"] = (
+                        "Kernel /dev/uinput input is active. Run `skylin pair` only if you need "
+                        "Wayland ScreenCast screenshots or OCR fallback."
+                    )
+                else:
+                    info["nextStep"] = (
+                        "Run `skylin pair` (or `skylin install`) and approve the Ubuntu GNOME "
+                        "Remote Desktop / Screen Sharing prompt once."
+                    )
         return info
 
     def _require_connected(self) -> tuple[Any, str, int]:
@@ -661,19 +749,21 @@ class WaylandPortalBackend(DesktopBackend):
             sw, sh = self._detect_screen_size()
             uinput.move_abs(x, y, sw, sh)
             return
-        with self._io_lock:
-            self._pointer_move_unlocked(x, y)
+        with self.session_lease():
+            with self._io_lock:
+                self._pointer_move_unlocked(x, y)
 
     def pointer_move_relative(self, dx: float, dy: float) -> None:
         uinput = self._get_uinput()
         if uinput is not None:
             uinput.move_rel(dx, dy)
             return
-        with self._io_lock:
-            self._call_remote_desktop(
-                "NotifyPointerMotion",
-                lambda session, _sid: GLib.Variant("(oa{sv}dd)", (session, {}, float(dx), float(dy))),
-            )
+        with self.session_lease():
+            with self._io_lock:
+                self._call_remote_desktop(
+                    "NotifyPointerMotion",
+                    lambda session, _sid: GLib.Variant("(oa{sv}dd)", (session, {}, float(dx), float(dy))),
+                )
 
     def pointer_move_smooth(
         self,
@@ -702,8 +792,9 @@ class WaylandPortalBackend(DesktopBackend):
         if uinput is not None:
             uinput.button(button, pressed)
             return
-        with self._io_lock:
-            self._pointer_button_unlocked(button, pressed)
+        with self.session_lease():
+            with self._io_lock:
+                self._pointer_button_unlocked(button, pressed)
 
     def _pointer_button_unlocked(self, button: str, pressed: bool) -> None:
         code = _EVDEV_BUTTONS.get(button.lower(), 272)
@@ -725,12 +816,13 @@ class WaylandPortalBackend(DesktopBackend):
             sw, sh = self._detect_screen_size()
             uinput.click(x, y, sw, sh, button=button, count=count)
             return
-        with self._io_lock:
-            if x is not None and y is not None:
-                self._pointer_move_unlocked(x, y)
-            for _ in range(max(1, count)):
-                self._pointer_button_unlocked(button, True)
-                self._pointer_button_unlocked(button, False)
+        with self.session_lease():
+            with self._io_lock:
+                if x is not None and y is not None:
+                    self._pointer_move_unlocked(x, y)
+                for _ in range(max(1, count)):
+                    self._pointer_button_unlocked(button, True)
+                    self._pointer_button_unlocked(button, False)
 
     def pointer_scroll(
         self,
@@ -744,32 +836,33 @@ class WaylandPortalBackend(DesktopBackend):
             sw, sh = self._detect_screen_size()
             uinput.scroll(dx=dx, dy=dy, x=x, y=y, screen_w=sw, screen_h=sh)
             return
-        with self._io_lock:
-            if x is not None and y is not None:
-                self._pointer_move_unlocked(x, y)
-            try:
-                if dy:
-                    steps = int(round(dy / 120.0)) if abs(dy) >= 120 else (1 if dy > 0 else -1)
+        with self.session_lease():
+            with self._io_lock:
+                if x is not None and y is not None:
+                    self._pointer_move_unlocked(x, y)
+                try:
+                    if dy:
+                        steps = int(round(dy / 120.0)) if abs(dy) >= 120 else (1 if dy > 0 else -1)
+                        self._call_remote_desktop(
+                            "NotifyPointerAxisDiscrete",
+                            lambda session, _sid: GLib.Variant("(oa{sv}ui)", (session, {}, 0, steps)),
+                        )
+                    if dx:
+                        steps = int(round(dx / 120.0)) if abs(dx) >= 120 else (1 if dx > 0 else -1)
+                        self._call_remote_desktop(
+                            "NotifyPointerAxisDiscrete",
+                            lambda session, _sid: GLib.Variant("(oa{sv}ui)", (session, {}, 1, steps)),
+                        )
+                except BackendError:
+                    raise
+                except Exception:
                     self._call_remote_desktop(
-                        "NotifyPointerAxisDiscrete",
-                        lambda session, _sid: GLib.Variant("(oa{sv}ui)", (session, {}, 0, steps)),
+                        "NotifyPointerAxis",
+                        lambda session, _sid: GLib.Variant(
+                            "(oa{sv}dd)",
+                            (session, {"finish": GLib.Variant("b", True)}, float(dx), float(dy)),
+                        ),
                     )
-                if dx:
-                    steps = int(round(dx / 120.0)) if abs(dx) >= 120 else (1 if dx > 0 else -1)
-                    self._call_remote_desktop(
-                        "NotifyPointerAxisDiscrete",
-                        lambda session, _sid: GLib.Variant("(oa{sv}ui)", (session, {}, 1, steps)),
-                    )
-            except BackendError:
-                raise
-            except Exception:
-                self._call_remote_desktop(
-                    "NotifyPointerAxis",
-                    lambda session, _sid: GLib.Variant(
-                        "(oa{sv}dd)",
-                        (session, {"finish": GLib.Variant("b", True)}, float(dx), float(dy)),
-                    ),
-                )
 
     def pointer_drag(
         self,
@@ -785,17 +878,18 @@ class WaylandPortalBackend(DesktopBackend):
             sw, sh = self._detect_screen_size()
             uinput.drag(x1, y1, x2, y2, sw, sh, button=button, steps=steps)
             return
-        with self._io_lock:
-            self._pointer_move_unlocked(x1, y1)
-            self._pointer_button_unlocked(button, True)
-            n = max(2, steps)
-            try:
-                for i in range(1, n + 1):
-                    t = i / n
-                    self._pointer_move_unlocked(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t)
-                    time.sleep(0.015)
-            finally:
-                self._pointer_button_unlocked(button, False)
+        with self.session_lease():
+            with self._io_lock:
+                self._pointer_move_unlocked(x1, y1)
+                self._pointer_button_unlocked(button, True)
+                n = max(2, steps)
+                try:
+                    for i in range(1, n + 1):
+                        t = i / n
+                        self._pointer_move_unlocked(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t)
+                        time.sleep(0.015)
+                finally:
+                    self._pointer_button_unlocked(button, False)
 
     def _notify_keysym(self, keysym: int, pressed: bool) -> None:
         self._call_remote_desktop(
@@ -816,27 +910,29 @@ class WaylandPortalBackend(DesktopBackend):
         modifiers, main_key = parse_key_combo(combo)
         mod_syms = [resolve_keysym(m) for m in modifiers]
         key_sym = resolve_keysym(main_key)
-        with self._io_lock:
-            for sym in mod_syms:
-                self._notify_keysym(sym, True)
-            try:
-                self._notify_keysym(key_sym, True)
-                self._notify_keysym(key_sym, False)
-            finally:
-                for sym in reversed(mod_syms):
-                    self._notify_keysym(sym, False)
+        with self.session_lease():
+            with self._io_lock:
+                for sym in mod_syms:
+                    self._notify_keysym(sym, True)
+                try:
+                    self._notify_keysym(key_sym, True)
+                    self._notify_keysym(key_sym, False)
+                finally:
+                    for sym in reversed(mod_syms):
+                        self._notify_keysym(sym, False)
 
     def type_text(self, text: str) -> None:
         uinput = self._get_uinput()
         if uinput is not None and can_type_ascii(text):
             uinput.type_text(text)
             return
-        with self._io_lock:
-            for ch in text:
-                sym = char_to_keysym(ch)
-                self._notify_keysym(sym, True)
-                self._notify_keysym(sym, False)
-                time.sleep(0.001)
+        with self.session_lease():
+            with self._io_lock:
+                for ch in text:
+                    sym = char_to_keysym(ch)
+                    self._notify_keysym(sym, True)
+                    self._notify_keysym(sym, False)
+                    time.sleep(0.001)
 
     def _screenshot_grim(
         self,
@@ -895,43 +991,44 @@ class WaylandPortalBackend(DesktopBackend):
                 except OSError:
                     pass
 
-        with self._io_lock:
-            self._require_connected()
-            if not self._check_stream_alive_locked():
-                with self._lock:
-                    self._teardown_locked()
-                self.connect(interactive=False)
-                if not self._connected or not self._check_stream_alive_locked():
-                    raise BackendError(
-                        "Wayland ScreenCast stream ended or session was closed. "
-                        "Run `skylin pair` once to reconnect."
-                    )
-            if self._appsink is None:
-                raise BackendError("PipeWire capture pipeline is not running.")
+        with self.session_lease():
+            with self._io_lock:
+                self._require_connected()
+                if not self._check_stream_alive_locked():
+                    with self._lock:
+                        self._teardown_locked()
+                    self.connect(interactive=False)
+                    if not self._connected or not self._check_stream_alive_locked():
+                        raise BackendError(
+                            "Wayland ScreenCast stream ended or session was closed. "
+                            "Run `skylin pair` once to reconnect."
+                        )
+                if self._appsink is None:
+                    raise BackendError("PipeWire capture pipeline is not running.")
 
-            sample = self._appsink.emit("try-pull-sample", 0)
-            if sample is None:
-                sample = self._appsink.get_property("last-sample")
-            if sample is None:
-                sample = self._appsink.emit("try-pull-sample", 2 * Gst.SECOND)
-            if sample is None:
-                raise BackendError("No video frame received from PipeWire ScreenCast stream.")
+                sample = self._appsink.emit("try-pull-sample", 0)
+                if sample is None:
+                    sample = self._appsink.get_property("last-sample")
+                if sample is None:
+                    sample = self._appsink.emit("try-pull-sample", 3 * Gst.SECOND)
+                if sample is None:
+                    raise BackendError("No video frame received from PipeWire ScreenCast stream.")
 
-        caps = sample.get_caps()
-        struct = caps.get_structure(0)
-        raw_w = int(struct.get_value("width"))
-        raw_h = int(struct.get_value("height"))
-        self._screen_size = (raw_w, raw_h)
+            caps = sample.get_caps()
+            struct = caps.get_structure(0)
+            raw_w = int(struct.get_value("width"))
+            raw_h = int(struct.get_value("height"))
+            self._screen_size = (raw_w, raw_h)
 
-        buf = sample.get_buffer()
-        ok, map_info = buf.map(Gst.MapFlags.READ)
-        if not ok:
-            raise BackendError("Failed to map PipeWire frame buffer.")
-        try:
-            img = Image.frombytes("RGB", (raw_w, raw_h), bytes(map_info.data))
-        finally:
-            buf.unmap(map_info)
-        return img, raw_w, raw_h
+            buf = sample.get_buffer()
+            ok, map_info = buf.map(Gst.MapFlags.READ)
+            if not ok:
+                raise BackendError("Failed to map PipeWire frame buffer.")
+            try:
+                img = Image.frombytes("RGB", (raw_w, raw_h), bytes(map_info.data))
+            finally:
+                buf.unmap(map_info)
+            return img, raw_w, raw_h
 
     def screenshot(
         self,

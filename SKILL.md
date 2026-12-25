@@ -107,7 +107,7 @@ Before automating anything with SkyLin, check whether `skylin` MCP tools are alr
 SkyLin automatically recovers if its built-in display or remote access session is closed:
 
 - **Built-in background display (`workspace` / `Xvfb`):** Automatically restarts if closed or killed unexpectedly while active (`workspace.autoRestart`, `workspace.restartCount`). Only an explicit `workspace { action: "stop" }` or daemon shutdown stops it permanently.
-- **Wayland Remote Access (`RemoteDesktop` / `ScreenCast`):** Automatically reconnects when closed by the desktop or user (`backend.autoRestart`, `backend.restartCount`) — silently if the saved `restore-token` is still valid, or prompts once if revoked. If the user explicitly clicks **Cancel**, SkyLin sets `backend.userCancelled: true` and stops auto-prompting to avoid popup loops.
+- **On-Demand Wayland Remote Access (`remoteAccessOnDemand: true`):** SkyLin closes the Wayland `RemoteDesktop` / `ScreenCast` session **immediately** when no longer in use (entering `backend.standby: true` with your saved `restore-token` and no persistent sharing indicator) and resumes silently on demand when an operation needs it. If the session drops *mid-operation*, SkyLin auto-reconnects unless you explicitly cancelled (`backend.userCancelled: true`, `backend.restartCount`).
 - **One-step install:** `install.sh` / `skylin install` automatically checks and installs missing desktop dependencies (including optional `xvfb`/`openbox` workspace packages and `tesseract-ocr`), sets up the `/dev/uinput` `uaccess` udev rule, installs global `SKILL.md` files, and registers `skylin mcp` in detected agents.
 
 ## User Input Priority & Safety

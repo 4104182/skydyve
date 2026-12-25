@@ -79,6 +79,8 @@ DEFAULT_A11Y_ENV: dict[str, str] = {
 DEFAULT_SETTINGS: dict[str, Any] = {
     "autoEnableA11y": True,
     "autoRestartRemoteAccess": True,
+    "remoteAccessOnDemand": True,
+    "remoteAccessIdleTimeoutSeconds": 0.0,
     "autoRestartWorkspace": True,
     "defaultOcrMode": "auto",
     "snapshotDepth": 10,

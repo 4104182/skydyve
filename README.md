@@ -221,6 +221,10 @@ Settings live in `~/.config/skylin/settings.json` (defaults applied automaticall
 ```json
 {
   "autoEnableA11y": true,
+  "autoRestartRemoteAccess": true,
+  "remoteAccessOnDemand": true,
+  "remoteAccessIdleTimeoutSeconds": 0.0,
+  "autoRestartWorkspace": true,
   "defaultOcrMode": "auto",
   "snapshotDepth": 10,
   "snapshotMaxItems": 100,

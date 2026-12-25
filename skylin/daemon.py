@@ -46,7 +46,15 @@ class SkyLinDaemon:
             args = params.get("args") or {}
             return self.engine.dispatch(name, args)
         if method == "pair":
-            return self.backend.connect(interactive=True)
+            res = self.backend.connect(interactive=True)
+            if (
+                isinstance(res, dict)
+                and res.get("connected")
+                and load_settings().get("remoteAccessOnDemand", True)
+            ):
+                self.backend.release_session()
+                return {**res, "paired": True, "connected": False, "standby": True, "onDemand": True}
+            return res
         if method == "resume":
             return self.engine.resume_handoff(params.get("id"))
         if method == "shutdown":
@@ -64,7 +72,9 @@ class SkyLinDaemon:
             GLib.idle_add(self._loop.quit)
 
     def _start_background_reconnect(self) -> bool:
-        """Schedule silent portal reconnect after GLib.MainLoop is active."""
+        """Schedule silent portal reconnect only when on-demand mode is disabled."""
+        if load_settings().get("remoteAccessOnDemand", True):
+            return False
         threading.Thread(
             target=lambda: self.backend.connect(interactive=False),
             daemon=True,

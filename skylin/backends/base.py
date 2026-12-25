@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 
 class BackendError(RuntimeError):
@@ -27,6 +28,15 @@ class DesktopBackend(ABC):
     @abstractmethod
     def status(self) -> dict[str, Any]:
         """Return current connection status and display metadata."""
+
+    @contextmanager
+    def session_lease(self) -> Iterator[None]:
+        """Hold an active remote session for the duration of an operation or batch."""
+        yield
+
+    def release_session(self) -> bool:
+        """Release any active remote session immediately if supported (keeps pairing token)."""
+        return False
 
     @abstractmethod
     def pointer_move(self, x: float, y: float) -> None:

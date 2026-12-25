@@ -1691,42 +1691,49 @@ class SkyLinEngine:
         use_ocr = bool(args.get("ocr", False))
 
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            wins = list_windows()
-            win_ok = True
-            if want_win:
-                win_ok = any(want_win in w.title.lower() or want_win == w.id.lower() for w in wins)
-            app_ok = True
-            if want_app:
-                app_ok = any(want_app in w.app.lower() for w in wins)
-            ref_ok = True
-            if want_ref:
-                ref_ok = self.snapshots.lookup_ref(want_ref) is not None
+        lease = self.backend.session_lease() if use_ocr else None
+        if lease is not None:
+            lease.__enter__()
+        try:
+            while time.monotonic() < deadline:
+                wins = list_windows()
+                win_ok = True
+                if want_win:
+                    win_ok = any(want_win in w.title.lower() or want_win == w.id.lower() for w in wins)
+                app_ok = True
+                if want_app:
+                    app_ok = any(want_app in w.app.lower() for w in wins)
+                ref_ok = True
+                if want_ref:
+                    ref_ok = self.snapshots.lookup_ref(want_ref) is not None
 
-            text_ok = True
-            gone_ok = True
-            if want_text or gone_text or (want_ref and not ref_ok):
-                target = resolve_window(args.get("window"), wins)
-                if target is None:
-                    text_ok = False
-                else:
-                    snap = self.snapshots.snapshot_window(
-                        target,
-                        ocr="always" if use_ocr else "auto",
-                        ocr_runner=self._run_ocr_capture,
-                        stateless=True,
-                    )
-                    hay = snap["text"].lower()
-                    if want_text:
-                        text_ok = want_text in hay
-                    if gone_text:
-                        gone_ok = gone_text not in hay
-                    if want_ref and not ref_ok:
-                        ref_ok = want_ref in snap.get("refs", [])
+                text_ok = True
+                gone_ok = True
+                if want_text or gone_text or (want_ref and not ref_ok):
+                    target = resolve_window(args.get("window"), wins)
+                    if target is None:
+                        text_ok = False
+                    else:
+                        snap = self.snapshots.snapshot_window(
+                            target,
+                            ocr="always" if use_ocr else "auto",
+                            ocr_runner=self._run_ocr_capture,
+                            stateless=True,
+                        )
+                        hay = snap["text"].lower()
+                        if want_text:
+                            text_ok = want_text in hay
+                        if gone_text:
+                            gone_ok = gone_text not in hay
+                        if want_ref and not ref_ok:
+                            ref_ok = want_ref in snap.get("refs", [])
 
-            if win_ok and app_ok and ref_ok and text_ok and gone_ok:
-                return {"ok": True, "matched": True}
-            time.sleep(0.12)
+                if win_ok and app_ok and ref_ok and text_ok and gone_ok:
+                    return {"ok": True, "matched": True}
+                time.sleep(0.12)
+        finally:
+            if lease is not None:
+                lease.__exit__(None, None, None)
 
         return {"ok": False, "matched": False, "error": f"Timed out after {timeout}s"}
 
@@ -1957,20 +1964,21 @@ class SkyLinEngine:
         if not isinstance(steps, list):
             raise ValueError("`steps` must be a list of {tool, args} objects.")
         results: list[dict[str, Any]] = []
-        for idx, step in enumerate(steps):
-            if not isinstance(step, dict) or "tool" not in step:
-                raise ValueError(f"Step {idx} must be an object with a 'tool' field.")
-            tool_name = str(step["tool"])
-            if tool_name == "run_steps":
-                raise ValueError("Nested run_steps calls are not allowed.")
-            step_args = step.get("args") or {}
-            try:
-                res = self.dispatch(tool_name, step_args)
-                if isinstance(res, dict) and res.get("yieldedToUser"):
-                    results.append({"step": idx, "tool": tool_name, "ok": False, "result": res})
-                    return {"ok": False, "yieldedToUser": True, "completed": idx, "results": results}
-                results.append({"step": idx, "tool": tool_name, "ok": True, "result": res})
-            except Exception as exc:
-                results.append({"step": idx, "tool": tool_name, "ok": False, "error": str(exc)})
-                return {"ok": False, "completed": idx, "results": results}
+        with self.backend.session_lease():
+            for idx, step in enumerate(steps):
+                if not isinstance(step, dict) or "tool" not in step:
+                    raise ValueError(f"Step {idx} must be an object with a 'tool' field.")
+                tool_name = str(step["tool"])
+                if tool_name == "run_steps":
+                    raise ValueError("Nested run_steps calls are not allowed.")
+                step_args = step.get("args") or {}
+                try:
+                    res = self.dispatch(tool_name, step_args)
+                    if isinstance(res, dict) and res.get("yieldedToUser"):
+                        results.append({"step": idx, "tool": tool_name, "ok": False, "result": res})
+                        return {"ok": False, "yieldedToUser": True, "completed": idx, "results": results}
+                    results.append({"step": idx, "tool": tool_name, "ok": True, "result": res})
+                except Exception as exc:
+                    results.append({"step": idx, "tool": tool_name, "ok": False, "error": str(exc)})
+                    return {"ok": False, "completed": idx, "results": results}
         return {"ok": True, "completed": len(results), "results": results}
