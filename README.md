@@ -22,6 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/MO3-Labs/skylin/main/install.sh | b
 | `--non-interactive`    | Never prompt for `sudo` password (uses `sudo -n`) or GUI pairing; fails fast with manual commands if `sudo` is needed. |
 | `--no-deps`            | Check dependencies only; do not invoke the system package manager.                                                     |
 | `--no-ocr-deps`        | Skip auto-installing optional `tesseract-ocr` / `tesseract`.                                                           |
+| `--no-workspace-deps`  | Skip auto-installing optional `xvfb` / `openbox` (and Wayland workspace X11 helpers).                                  |
 | `--no-a11y`            | Skip session-wide accessibility setup (`gsettings`, `environment.d`, D-Bus).                                           |
 | `--no-pair`            | Skip interactive Wayland portal pairing during install (run `skylin pair` later).                                      |
 | `--no-skills`          | Skip installing global `SKILL.md` files.                                                                               |

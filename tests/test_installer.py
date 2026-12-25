@@ -293,13 +293,90 @@ class TestInstaller(unittest.TestCase):
         self.assertFalse(res_fail["ok"])
         self.assertIn("exit code 100", res_fail["error"])
 
+    def test_install_missing_deps_workspace_optional_and_opt_out(self) -> None:
+        deps = {
+            "sessionType": "wayland",
+            "required": {
+                "gi": True,
+                "atspi": True,
+                "gdk": True,
+                "pil": True,
+                "gst": True,
+                "pipewiresrc": True,
+                "wlClipboard": True,
+                "xdotool": False,
+                "wmctrl": True,
+                "xclip": False,
+                "import": True,
+            },
+            "optional": {
+                "tesseractOcr": True,
+                "xvfb": False,
+                "openbox": False,
+            },
+        }
+        calls: list[list[str]] = []
+
+        class OK:
+            returncode = 0
+
+        res = install_missing_dependencies(
+            deps,
+            runner=lambda cmd: (calls.append(cmd), OK())[1],
+            which=lambda name: f"/usr/bin/{name}" if name == "apt-get" else None,
+            is_root=False,
+        )
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["requiredOk"])
+        self.assertEqual(res["installed"], ["openbox", "xclip", "xdotool", "xvfb"])
+
+        # Opt-out skips workspace packages completely
+        calls.clear()
+        skipped = install_missing_dependencies(
+            deps,
+            include_workspace=False,
+            runner=lambda cmd: (calls.append(cmd), OK())[1],
+            which=lambda name: f"/usr/bin/{name}" if name == "apt-get" else None,
+            is_root=False,
+        )
+        self.assertFalse(skipped["needed"])
+        self.assertEqual(calls, [])
+
+        # Failure of optional workspace packages never fails requiredOk
+        class Fail:
+            returncode = 100
+
+        failed = install_missing_dependencies(
+            deps,
+            runner=lambda _cmd: Fail(),
+            which=lambda name: f"/usr/bin/{name}" if name == "apt-get" else None,
+            is_root=False,
+        )
+        self.assertTrue(failed["ok"])
+        self.assertTrue(failed["requiredOk"])
+        self.assertFalse(failed["optionalOk"])
+        self.assertIn("warning", failed)
+
     def test_cli_install_parses_no_deps_and_no_ocr_deps(self) -> None:
         parser = _build_parser()
-        ns = parser.parse_args(["install", "-y", "--non-interactive", "--no-deps", "--no-ocr-deps", "--no-skills"])
+        ns = parser.parse_args(
+            [
+                "install",
+                "-y",
+                "--non-interactive",
+                "--no-deps",
+                "--no-ocr-deps",
+                "--no-workspace-deps",
+                "--no-uinput",
+                "--no-skills",
+            ]
+        )
         self.assertTrue(ns.yes)
         self.assertTrue(ns.non_interactive)
         self.assertTrue(ns.no_deps)
         self.assertTrue(ns.no_ocr_deps)
+        self.assertTrue(ns.no_workspace_deps)
+        self.assertTrue(ns.no_uinput)
         self.assertTrue(ns.no_skills)
 
     def test_build_install_commands_non_interactive_uses_sudo_n(self) -> None:
@@ -324,6 +401,8 @@ class TestInstaller(unittest.TestCase):
         help_res = subprocess.run([str(script), "--help"], capture_output=True, text=True, timeout=10)
         self.assertEqual(help_res.returncode, 0, help_res.stderr)
         self.assertIn("--non-interactive", help_res.stdout)
+        self.assertIn("--no-uinput", help_res.stdout)
+        self.assertIn("--no-workspace-deps", help_res.stdout)
 
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)

@@ -33,9 +33,11 @@ Options:
   --ref <branch|tag>  Git branch or tag (default: main)
   --no-deps           Check dependencies only; do not auto-install missing packages
   --no-ocr-deps       Do not auto-install optional tesseract-ocr when missing
+  --no-workspace-deps Do not auto-install optional Xvfb/Openbox background workspace packages
   --no-a11y           Skip session-wide accessibility setup
   --no-pair           Skip interactive Wayland portal pairing
   --no-skills         Skip installing global SKILL.md files
+  --no-uinput         Skip installing the /dev/uinput udev rule
   -a, --agent <name>  Configure specific agent(s) only (repeatable)
   --no-modify-path    Do not append ~/.local/bin to shell profile files
   -h, --help          Show this help text
@@ -73,7 +75,7 @@ EOF
         PASS_ARGS+=("$1")
         shift
         ;;
-      --no-ocr-deps|--no-a11y|--no-pair|--no-skills)
+      --no-ocr-deps|--no-workspace-deps|--no-a11y|--no-pair|--no-skills|--no-uinput)
         PASS_ARGS+=("$1")
         shift
         ;;
@@ -156,8 +158,8 @@ EOF
     fi
     cat >&2 <<'EOF'
 SkyLin setup will:
-  1. Check and install only missing Linux desktop dependencies (+ optional OCR)
-  2. Install ~/.local/bin/skylin and global SKILL.md files
+  1. Check and install only missing Linux desktop dependencies (+ optional OCR & Xvfb/Openbox workspace)
+  2. Install ~/.local/bin/skylin, global SKILL.md files, and /dev/uinput uaccess rule
   3. Register `skylin mcp` in detected local AI agents
   4. Enable silent session accessibility (never launches an audio screen reader)
 EOF

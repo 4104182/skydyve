@@ -97,6 +97,7 @@ def missing_package_list(
     pkg_mgr: str | None = None,
     *,
     include_ocr: bool = True,
+    include_workspace: bool = True,
 ) -> list[str]:
     """Return deduplicated sorted system packages missing for this session type."""
     mgr = pkg_mgr if pkg_mgr in PACKAGE_MANAGERS else "apt-get"
@@ -123,6 +124,14 @@ def missing_package_list(
             missing_keys.append("import")
     if include_ocr and not opt.get("tesseractOcr"):
         missing_keys.append("tesseractOcr")
+    if include_workspace:
+        for key in ("xvfb", "openbox"):
+            if opt.get(key) is False:
+                missing_keys.append(key)
+        if session == "wayland" and ("xvfb" in opt or "openbox" in opt):
+            for key in ("xdotool", "wmctrl", "xclip", "import"):
+                if req.get(key) is False:
+                    missing_keys.append(key)
 
     return sorted({pkg_map[k] for k in missing_keys if k in pkg_map})
 
@@ -152,6 +161,7 @@ def install_missing_dependencies(
     deps: dict[str, Any] | None = None,
     *,
     include_ocr: bool = True,
+    include_workspace: bool = True,
     runner: Any = subprocess.run,
     which: Any = shutil.which,
     is_root: bool | None = None,
@@ -160,8 +170,18 @@ def install_missing_dependencies(
     """Automatically detect and install only the system packages missing on this machine."""
     report = deps if deps is not None else check_dependencies()
     pkg_mgr = detect_package_manager(which=which)
-    packages = missing_package_list(report, pkg_mgr, include_ocr=include_ocr)
-    required_missing = missing_package_list(report, pkg_mgr, include_ocr=False)
+    packages = missing_package_list(
+        report,
+        pkg_mgr,
+        include_ocr=include_ocr,
+        include_workspace=include_workspace,
+    )
+    required_missing = missing_package_list(
+        report,
+        pkg_mgr,
+        include_ocr=False,
+        include_workspace=False,
+    )
     optional_missing = [p for p in packages if p not in required_missing]
 
     if not packages:
@@ -783,6 +803,7 @@ def run_install(
     *,
     auto_install_deps: bool = True,
     include_ocr: bool = True,
+    include_workspace: bool = True,
     no_a11y: bool = False,
     no_pair: bool = False,
     no_skills: bool = False,
@@ -799,6 +820,7 @@ def run_install(
         dep_install = install_missing_dependencies(
             deps,
             include_ocr=include_ocr,
+            include_workspace=include_workspace,
             non_interactive=effective_non_interactive,
         )
         if dep_install.get("needed") and dep_install.get("ok"):
