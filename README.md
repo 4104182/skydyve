@@ -5,7 +5,7 @@
 ## Features
 
 - **Upfront Accessibility Enforcement:**
-  - Enables `org.a11y.Status.IsEnabled` and `ScreenReaderEnabled` via D-Bus without launching Orca.
+  - Enables `org.a11y.Status.IsEnabled` via D-Bus (never toggles `ScreenReaderEnabled` or launches a screen reader).
   - Configures `gsettings org.gnome.desktop.interface toolkit-accessibility true` and `~/.config/environment.d/90-skylin-a11y.conf` (plus live `systemctl --user` / D-Bus activation env) so apps launched normally from the Dock or launcher expose full trees.
   - Automatically injects `QT_ACCESSIBILITY=1`, `ACCESSIBILITY_ENABLED=1`, `GTK_MODULES=gail:atk-bridge`, and `--force-renderer-accessibility` for Chromium/Electron apps in `skylin launch`.
   - Runs a live AT-SPI2 wake-up probe for already-running Chromium/Electron windows that appear shallow.

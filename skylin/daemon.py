@@ -67,7 +67,7 @@ class SkyLinDaemon:
         ensure_dirs()
         settings = load_settings()
         if settings.get("autoEnableA11y", True):
-            enable_dbus_a11y_status(enable=True, screen_reader=True)
+            enable_dbus_a11y_status(enable=True)
 
         # Silent reconnect only (never pop up a prompt on background start)
         self.backend.connect(interactive=False)

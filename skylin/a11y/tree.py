@@ -106,24 +106,23 @@ def get_dbus_a11y_status() -> dict[str, Any]:
         return {"available": False, "error": str(exc)}
 
 
-def enable_dbus_a11y_status(enable: bool = True, screen_reader: bool = True) -> dict[str, Any]:
-    """Set org.a11y.Status properties on org.a11y.Bus without launching Orca."""
+def enable_dbus_a11y_status(enable: bool = True) -> dict[str, Any]:
+    """Set org.a11y.Status.IsEnabled on org.a11y.Bus without toggling ScreenReaderEnabled."""
     if Gio is None or GLib is None:
         return {"ok": False, "error": str(_ATSPI_IMPORT_ERROR)}
     try:
         bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-        for prop, val in (("IsEnabled", bool(enable)), ("ScreenReaderEnabled", bool(screen_reader))):
-            bus.call_sync(
-                "org.a11y.Bus",
-                "/org/a11y/bus",
-                "org.freedesktop.DBus.Properties",
-                "Set",
-                GLib.Variant("(ssv)", ("org.a11y.Status", prop, GLib.Variant("b", val))),
-                None,
-                Gio.DBusCallFlags.NONE,
-                3000,
-                None,
-            )
+        bus.call_sync(
+            "org.a11y.Bus",
+            "/org/a11y/bus",
+            "org.freedesktop.DBus.Properties",
+            "Set",
+            GLib.Variant("(ssv)", ("org.a11y.Status", "IsEnabled", GLib.Variant("b", bool(enable)))),
+            None,
+            Gio.DBusCallFlags.NONE,
+            3000,
+            None,
+        )
         status = get_dbus_a11y_status()
         status["ok"] = True
         return status

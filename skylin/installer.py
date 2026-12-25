@@ -196,7 +196,7 @@ def install_a11y_session(
         )
         result["gsettingsSet"] = proc.returncode == 0
 
-    result["dbusStatus"] = enable_dbus_a11y_status(enable=True, screen_reader=True)
+    result["dbusStatus"] = enable_dbus_a11y_status(enable=True)
 
     env_assignments = [f"{k}={v}" for k, v in DEFAULT_A11Y_ENV.items()]
     if shutil.which("systemctl"):
@@ -239,7 +239,7 @@ def uninstall_a11y_session(
             capture_output=True,
             timeout=5,
         )
-    enable_dbus_a11y_status(enable=False, screen_reader=False)
+    enable_dbus_a11y_status(enable=False)
     return result
 
 
