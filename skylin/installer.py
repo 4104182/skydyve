@@ -28,6 +28,167 @@ from skylin.config import (
 from skylin.protocol import send_request, stop_daemon
 
 
+PACKAGE_MANAGERS: dict[str, dict[str, str]] = {
+    "apt-get": {
+        "gi": "python3-gi",
+        "atspi": "gir1.2-atspi-2.0",
+        "gdk": "gir1.2-gtk-3.0",
+        "pil": "python3-pil",
+        "gst": "gir1.2-gstreamer-1.0",
+        "pipewiresrc": "gstreamer1.0-pipewire",
+        "wlClipboard": "wl-clipboard",
+        "xdotool": "xdotool",
+        "wmctrl": "wmctrl",
+        "xclip": "xclip",
+        "import": "imagemagick",
+        "tesseractOcr": "tesseract-ocr",
+    },
+    "dnf": {
+        "gi": "python3-gobject",
+        "atspi": "at-spi2-core",
+        "gdk": "gtk3",
+        "pil": "python3-pillow",
+        "gst": "gstreamer1",
+        "pipewiresrc": "pipewire-gstreamer",
+        "wlClipboard": "wl-clipboard",
+        "xdotool": "xdotool",
+        "wmctrl": "wmctrl",
+        "xclip": "xclip",
+        "import": "ImageMagick",
+        "tesseractOcr": "tesseract",
+    },
+    "pacman": {
+        "gi": "python-gobject",
+        "atspi": "at-spi2-core",
+        "gdk": "gtk3",
+        "pil": "python-pillow",
+        "gst": "gstreamer",
+        "pipewiresrc": "gst-plugin-pipewire",
+        "wlClipboard": "wl-clipboard",
+        "xdotool": "xdotool",
+        "wmctrl": "wmctrl",
+        "xclip": "xclip",
+        "import": "imagemagick",
+        "tesseractOcr": "tesseract",
+    },
+}
+
+
+def detect_package_manager(which: Any = shutil.which) -> str | None:
+    """Detect the system package manager available on this Linux machine."""
+    for mgr in ("apt-get", "dnf", "pacman"):
+        if which(mgr):
+            return mgr
+    return None
+
+
+def missing_package_list(
+    deps: dict[str, Any],
+    pkg_mgr: str | None = None,
+    *,
+    include_ocr: bool = True,
+) -> list[str]:
+    """Return deduplicated sorted system packages missing for this session type."""
+    mgr = pkg_mgr if pkg_mgr in PACKAGE_MANAGERS else "apt-get"
+    pkg_map = PACKAGE_MANAGERS[mgr]
+    req = deps.get("required") or {}
+    opt = deps.get("optional") or {}
+    session = str(deps.get("sessionType") or "unknown").lower()
+
+    missing_keys: list[str] = []
+    for key in ("gi", "atspi", "gdk", "pil"):
+        if not req.get(key):
+            missing_keys.append(key)
+    if session == "wayland":
+        for key in ("gst", "pipewiresrc", "wlClipboard"):
+            if not req.get(key):
+                missing_keys.append(key)
+    elif session == "x11":
+        for key in ("xdotool", "xclip"):
+            if not req.get(key):
+                missing_keys.append(key)
+        if not req.get("wmctrl"):
+            missing_keys.append("wmctrl")
+        if not req.get("import"):
+            missing_keys.append("import")
+    if include_ocr and not opt.get("tesseractOcr"):
+        missing_keys.append("tesseractOcr")
+
+    return sorted({pkg_map[k] for k in missing_keys if k in pkg_map})
+
+
+def build_install_commands(
+    pkg_mgr: str,
+    packages: list[str],
+    is_root: bool | None = None,
+) -> list[list[str]]:
+    """Build package-manager argv commands, prepending sudo when non-root."""
+    root = (os.geteuid() == 0) if is_root is None else is_root
+    prefix = [] if root else ["sudo"]
+    if pkg_mgr == "apt-get":
+        return [
+            [*prefix, "apt-get", "update"],
+            [*prefix, "apt-get", "install", "-y", *packages],
+        ]
+    if pkg_mgr == "dnf":
+        return [[*prefix, "dnf", "install", "-y", *packages]]
+    if pkg_mgr == "pacman":
+        return [[*prefix, "pacman", "-S", "--noconfirm", "--needed", *packages]]
+    raise ValueError(f"Unsupported package manager: {pkg_mgr!r}")
+
+
+def install_missing_dependencies(
+    deps: dict[str, Any] | None = None,
+    *,
+    include_ocr: bool = True,
+    runner: Any = subprocess.run,
+    which: Any = shutil.which,
+    is_root: bool | None = None,
+) -> dict[str, Any]:
+    """Automatically detect and install only the system packages missing on this machine."""
+    report = deps if deps is not None else check_dependencies()
+    pkg_mgr = detect_package_manager(which=which)
+    packages = missing_package_list(report, pkg_mgr, include_ocr=include_ocr)
+    if not packages:
+        return {
+            "needed": False,
+            "ok": True,
+            "packageManager": pkg_mgr,
+            "installed": [],
+            "commands": [],
+        }
+    if pkg_mgr is None:
+        return {
+            "needed": True,
+            "ok": False,
+            "packageManager": None,
+            "missing": packages,
+            "error": "No supported package manager (apt-get, dnf, pacman) found.",
+        }
+
+    commands = build_install_commands(pkg_mgr, packages, is_root=is_root)
+    for cmd in commands:
+        proc = runner(cmd)
+        if getattr(proc, "returncode", 1) != 0:
+            return {
+                "needed": True,
+                "ok": False,
+                "packageManager": pkg_mgr,
+                "missing": packages,
+                "failedCommand": cmd,
+                "commands": commands,
+                "error": f"Command failed with exit code {proc.returncode}: {' '.join(cmd)}",
+            }
+
+    return {
+        "needed": True,
+        "ok": True,
+        "packageManager": pkg_mgr,
+        "installed": packages,
+        "commands": commands,
+    }
+
+
 ENV_D_CONTENT = "\n".join(
     [
         "# Managed by SkyLin — enables toolkit accessibility trees session-wide.",
@@ -114,32 +275,33 @@ def check_dependencies() -> dict[str, Any]:
 
     missing_required: list[str] = []
     apt_hints: list[str] = []
+    apt_map = PACKAGE_MANAGERS["apt-get"]
     if not has_gi:
         missing_required.append("PyGObject (GLib/Gio)")
-        apt_hints.append("python3-gi")
+        apt_hints.append(apt_map["gi"])
     if not has_atspi:
         missing_required.append("AT-SPI2 introspection")
-        apt_hints.append("gir1.2-atspi-2.0")
+        apt_hints.append(apt_map["atspi"])
     if not has_gdk:
         missing_required.append("GDK3 introspection")
-        apt_hints.append("gir1.2-gtk-3.0")
+        apt_hints.append(apt_map["gdk"])
     if not has_pil:
         missing_required.append("Pillow (PIL)")
-        apt_hints.append("python3-pil")
+        apt_hints.append(apt_map["pil"])
     if session == "wayland":
         if not has_gst or not has_pw:
             missing_required.append("GStreamer PipeWire plugin")
-            apt_hints.extend(["gir1.2-gstreamer-1.0", "gstreamer1.0-pipewire"])
+            apt_hints.extend([apt_map["gst"], apt_map["pipewiresrc"]])
         if not has_wl_clip:
             missing_required.append("wl-clipboard")
-            apt_hints.append("wl-clipboard")
+            apt_hints.append(apt_map["wlClipboard"])
     elif session == "x11":
         if not has_xdo:
             missing_required.append("xdotool")
-            apt_hints.append("xdotool")
+            apt_hints.append(apt_map["xdotool"])
         if not has_xclip:
             missing_required.append("xclip")
-            apt_hints.append("xclip")
+            apt_hints.append(apt_map["xclip"])
 
     return {
         "sessionType": session,
@@ -449,13 +611,21 @@ def uninstall_skills(home_dir: Path | None = None) -> list[str]:
 
 def run_install(
     *,
+    auto_install_deps: bool = True,
+    include_ocr: bool = True,
     no_a11y: bool = False,
     no_pair: bool = False,
     no_skills: bool = False,
     agents: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Install launcher, global skills, session a11y, MCP agent configs, and optional Wayland pairing."""
+    """Check/install missing deps, launcher, global skills, session a11y, MCP configs, and pairing."""
     deps = check_dependencies()
+    dep_install: dict[str, Any] | None = None
+    if auto_install_deps:
+        dep_install = install_missing_dependencies(deps, include_ocr=include_ocr)
+        if dep_install.get("needed") and dep_install.get("ok"):
+            deps = check_dependencies()
+
     launcher = install_launcher()
     a11y_res = None
     if not no_a11y:
@@ -465,10 +635,12 @@ def run_install(
 
     pair_res = None
     if not no_pair and deps["sessionType"] == "wayland":
-        pair_res = send_request("pair", {}, timeout=180.0, auto_start=True)
+        if dep_install is None or dep_install.get("ok", True):
+            pair_res = send_request("pair", {}, timeout=180.0, auto_start=True)
 
     return {
         "launcher": str(launcher),
+        "dependencyInstall": dep_install,
         "dependencies": deps,
         "accessibility": a11y_res,
         "configuredAgents": configured,

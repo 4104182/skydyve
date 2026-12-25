@@ -8,10 +8,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from skylin.__main__ import _build_parser
 from skylin.installer import (
     configure_agents,
     install_a11y_session,
     install_launcher,
+    install_missing_dependencies,
     install_skills,
     unconfigure_agents,
     uninstall_a11y_session,
@@ -110,6 +112,128 @@ class TestInstaller(unittest.TestCase):
             self.assertEqual(set(removed), set(installed))
             for p in installed:
                 self.assertFalse(Path(p).exists())
+
+    def test_install_missing_deps_skips_when_all_present(self) -> None:
+        deps = {
+            "sessionType": "wayland",
+            "required": {
+                "gi": True,
+                "atspi": True,
+                "gdk": True,
+                "pil": True,
+                "gst": True,
+                "pipewiresrc": True,
+                "wlClipboard": True,
+            },
+            "optional": {"tesseractOcr": True},
+        }
+        calls: list[list[str]] = []
+        res = install_missing_dependencies(
+            deps,
+            runner=lambda cmd: calls.append(cmd),
+            which=lambda name: f"/usr/bin/{name}" if name == "apt-get" else None,
+        )
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["needed"])
+        self.assertEqual(calls, [])
+
+    def test_install_missing_deps_wayland_installs_only_missing_apt(self) -> None:
+        deps = {
+            "sessionType": "wayland",
+            "required": {
+                "gi": True,
+                "atspi": True,
+                "gdk": True,
+                "pil": True,
+                "gst": True,
+                "pipewiresrc": False,
+                "wlClipboard": True,
+                "xdotool": False,
+                "xclip": False,
+            },
+            "optional": {"tesseractOcr": False},
+        }
+        calls: list[list[str]] = []
+
+        class OK:
+            returncode = 0
+
+        res = install_missing_dependencies(
+            deps,
+            runner=lambda cmd: (calls.append(cmd), OK())[1],
+            which=lambda name: f"/usr/bin/{name}" if name == "apt-get" else None,
+            is_root=False,
+        )
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["needed"])
+        self.assertEqual(res["installed"], ["gstreamer1.0-pipewire", "tesseract-ocr"])
+        self.assertEqual(
+            calls,
+            [
+                ["sudo", "apt-get", "update"],
+                ["sudo", "apt-get", "install", "-y", "gstreamer1.0-pipewire", "tesseract-ocr"],
+            ],
+        )
+
+    def test_install_missing_deps_x11_dnf_and_no_ocr(self) -> None:
+        deps = {
+            "sessionType": "x11",
+            "required": {
+                "gi": True,
+                "atspi": True,
+                "gdk": True,
+                "pil": True,
+                "xdotool": False,
+                "xclip": False,
+                "wmctrl": True,
+                "import": True,
+            },
+            "optional": {"tesseractOcr": False},
+        }
+        calls: list[list[str]] = []
+
+        class OK:
+            returncode = 0
+
+        res = install_missing_dependencies(
+            deps,
+            include_ocr=False,
+            runner=lambda cmd: (calls.append(cmd), OK())[1],
+            which=lambda name: f"/usr/bin/{name}" if name == "dnf" else None,
+            is_root=True,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["installed"], ["xclip", "xdotool"])
+        self.assertEqual(calls, [["dnf", "install", "-y", "xclip", "xdotool"]])
+
+    def test_install_missing_deps_handles_unsupported_pkg_mgr_and_failure(self) -> None:
+        deps = {
+            "sessionType": "wayland",
+            "required": {"gi": False, "atspi": True, "gdk": True, "pil": True, "gst": True, "pipewiresrc": True, "wlClipboard": True},
+            "optional": {"tesseractOcr": True},
+        }
+        res_none = install_missing_dependencies(deps, which=lambda _n: None)
+        self.assertFalse(res_none["ok"])
+        self.assertTrue(res_none["needed"])
+        self.assertIsNone(res_none["packageManager"])
+
+        class Fail:
+            returncode = 100
+
+        res_fail = install_missing_dependencies(
+            deps,
+            runner=lambda _cmd: Fail(),
+            which=lambda name: f"/usr/bin/{name}" if name == "apt-get" else None,
+        )
+        self.assertFalse(res_fail["ok"])
+        self.assertIn("exit code 100", res_fail["error"])
+
+    def test_cli_install_parses_no_deps_and_no_ocr_deps(self) -> None:
+        parser = _build_parser()
+        ns = parser.parse_args(["install", "--no-deps", "--no-ocr-deps", "--no-skills"])
+        self.assertTrue(ns.no_deps)
+        self.assertTrue(ns.no_ocr_deps)
+        self.assertTrue(ns.no_skills)
 
     def test_install_launcher_executable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

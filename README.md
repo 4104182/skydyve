@@ -19,20 +19,11 @@
 - **X11 Fallback:** Automatic fallback using `xdotool`, `wmctrl`, `xclip`, and `import`.
 - **MCP Server:** Zero-dependency stdio JSON-RPC 2.0 server (`skylin mcp`) serving image blocks for screenshots and `skill://skylin/SKILL.md`.
 
-## Requirements (Ubuntu)
+## Requirements (Linux)
 
-System Python 3 already ships with most dependencies on Ubuntu Desktop:
+`python3 -m skylin install` **automatically detects what this machine lacks** and installs only the missing packages via `apt-get`, `dnf`, or `pacman` (skip with `--no-deps`, or skip optional `tesseract-ocr` with `--no-ocr-deps`).
 
-```bash
-# Required (usually pre-installed on Ubuntu Desktop)
-sudo apt install -y python3-gi gir1.2-atspi-2.0 gir1.2-gtk-3.0 python3-pil gir1.2-gstreamer-1.0 gstreamer1.0-pipewire wl-clipboard
-
-# X11 sessions
-sudo apt install -y xdotool wmctrl xclip imagemagick
-
-# Optional (enables Tier 2 OCR fallback with clickable o* refs)
-sudo apt install -y tesseract-ocr
-```
+If everything is already installed, no package manager command is run.
 
 Check your machine anytime with:
 

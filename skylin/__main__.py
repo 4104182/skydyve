@@ -8,11 +8,7 @@ import sys
 from typing import Any
 
 from skylin import __version__
-from skylin.daemon import run_daemon
-from skylin.installer import run_doctor, run_install, run_uninstall
-from skylin.mcp_server import run_stdio_server
 from skylin.protocol import compute_tool_timeout, send_request, start_daemon_background, stop_daemon
-from skylin.tools import TOOL_SCHEMAS
 
 
 def _print_result(data: Any, json_out: bool = False, raw_text_key: str | None = None) -> None:
@@ -67,7 +63,9 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("pair", help="Pair the Wayland RemoteDesktop/ScreenCast portal once.")
     sub.add_parser("uninstall", help="Uninstall SkyLin from agents and clean up files.")
 
-    p_inst = sub.add_parser("install", help="Install launcher, global skills, enable a11y, configure MCP, and pair.")
+    p_inst = sub.add_parser("install", help="Install missing deps, launcher, global skills, a11y, MCP, and pair.")
+    p_inst.add_argument("--no-deps", action="store_true", help="Check dependencies only; do not auto-install missing system packages.")
+    p_inst.add_argument("--no-ocr-deps", action="store_true", help="Do not auto-install optional tesseract-ocr when missing.")
     p_inst.add_argument("--no-a11y", action="store_true", help="Skip session-wide accessibility setup.")
     p_inst.add_argument("--no-pair", action="store_true", help="Skip interactive Wayland portal pairing.")
     p_inst.add_argument("--no-skills", action="store_true", help="Skip installing global SKILL.md files.")
@@ -241,6 +239,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"skylin {__version__}")
             return 0
         if cmd == "tools":
+            from skylin.tools import TOOL_SCHEMAS
+
             if ns.json_out:
                 print(json.dumps(TOOL_SCHEMAS, indent=2))
             else:
@@ -248,9 +248,13 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  {t['name']:<18} {t['description']}")
             return 0
         if cmd == "doctor":
+            from skylin.installer import run_doctor
+
             _print_result(run_doctor(), json_out=True)
             return 0
         if cmd == "serve":
+            from skylin.daemon import run_daemon
+
             run_daemon()
             return 0
         if cmd == "stop":
@@ -263,18 +267,27 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"restarted": started}))
             return 0 if started else 1
         if cmd == "mcp":
+            from skylin.mcp_server import run_stdio_server
+
             run_stdio_server()
             return 0
         if cmd == "install":
+            from skylin.installer import run_install
+
             res = run_install(
+                auto_install_deps=not ns.no_deps,
+                include_ocr=not ns.no_ocr_deps,
                 no_a11y=ns.no_a11y,
                 no_pair=ns.no_pair,
                 no_skills=ns.no_skills,
                 agents=ns.agent,
             )
             print(json.dumps(res, indent=2))
-            return 0
+            dep_res = res.get("dependencyInstall") or {}
+            return 0 if dep_res.get("ok", True) else 1
         if cmd == "uninstall":
+            from skylin.installer import run_uninstall
+
             res = run_uninstall()
             print(json.dumps(res, indent=2))
             return 0
