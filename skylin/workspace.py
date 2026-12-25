@@ -12,7 +12,7 @@ from typing import Any
 
 from skylin.backends.base import BackendError
 from skylin.backends.x11 import X11Backend
-from skylin.config import DEFAULT_A11Y_ENV
+from skylin.config import DEFAULT_A11Y_ENV, load_settings
 
 
 def _is_display_free(num: int) -> bool:
@@ -53,7 +53,12 @@ def _proc_has_display(pid: int, display: str) -> bool:
 class WorkspaceManager:
     """Manages an isolated Xvfb virtual desktop with independent pointer, keyboard, and clipboard."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        auto_restart: bool | None = None,
+        restart_delay: float = 0.5,
+    ) -> None:
         self._lock = threading.RLock()
         self._xvfb_proc: subprocess.Popen[Any] | None = None
         self._wm_proc: subprocess.Popen[Any] | None = None
@@ -62,6 +67,63 @@ class WorkspaceManager:
         self.size: tuple[int, int] | None = None
         self.backend: X11Backend | None = None
         self._tracked_pids: set[int] = set()
+        self._auto_restart = (
+            bool(load_settings().get("autoRestartWorkspace", True))
+            if auto_restart is None
+            else bool(auto_restart)
+        )
+        self._restart_delay = float(restart_delay)
+        self._want_running = False
+        self._desired_size: tuple[int, int] = (1920, 1080)
+        self._restart_count = 0
+        self._restart_timestamps: list[float] = []
+
+    def _on_xvfb_exit(self, xvfb_proc: Any) -> bool:
+        with self._lock:
+            if not self._want_running or not self._auto_restart or self._xvfb_proc is not xvfb_proc:
+                return False
+            now = time.monotonic()
+            self._restart_timestamps = [t for t in self._restart_timestamps if (now - t) < 60.0]
+            if len(self._restart_timestamps) >= 5:
+                return False
+            self._restart_timestamps.append(now)
+
+            if self._wm_proc is not None and self._wm_proc.poll() is None:
+                try:
+                    self._wm_proc.terminate()
+                    self._wm_proc.wait(timeout=1.5)
+                except Exception:
+                    try:
+                        self._wm_proc.kill()
+                    except Exception:
+                        pass
+            self._wm_proc = None
+            self._xvfb_proc = None
+            self._wm_name = None
+            self.display = None
+            self.size = None
+            self.backend = None
+            target_size = self._desired_size
+
+        if self._restart_delay > 0:
+            time.sleep(self._restart_delay)
+
+        with self._lock:
+            if not self._want_running:
+                return False
+            try:
+                self.start(*target_size)
+                self._restart_count += 1
+                return True
+            except Exception:
+                return False
+
+    def _watch_xvfb(self, xvfb_proc: subprocess.Popen[Any]) -> None:
+        try:
+            xvfb_proc.wait()
+        except Exception:
+            return
+        self._on_xvfb_exit(xvfb_proc)
 
     @staticmethod
     def is_available() -> dict[str, bool]:
@@ -151,11 +213,16 @@ class WorkspaceManager:
             self._wm_name = wm_name
             self.display = disp
             self.size = (w, h)
+            self._desired_size = (w, h)
+            self._want_running = True
             self.backend = X11Backend(display=disp)
+            if self._auto_restart:
+                threading.Thread(target=self._watch_xvfb, args=(xvfb_proc,), daemon=True).start()
             return self.status()
 
     def stop(self) -> dict[str, Any]:
         with self._lock:
+            self._want_running = False
             for proc in (self._wm_proc, self._xvfb_proc):
                 if proc is not None and proc.poll() is None:
                     try:
@@ -230,6 +297,8 @@ class WorkspaceManager:
                 "display": self.display if running else None,
                 "size": list(self.size) if running and self.size else None,
                 "wm": self._wm_name if running else None,
+                "autoRestart": self._auto_restart,
+                "restartCount": self._restart_count,
                 "pids": sorted(self._tracked_pids),
                 "available": self.is_available(),
             }

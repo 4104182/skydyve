@@ -20,6 +20,7 @@ from skylin.config import (
     SCREENSHOTS_DIR,
     ensure_dirs,
     load_restore_token,
+    load_settings,
     save_restore_token,
 )
 
@@ -68,12 +69,22 @@ def _is_session_invalid_error(exc: Exception) -> bool:
     return any(marker in msg for marker in _SESSION_INVALID_MARKERS)
 
 
+class PortalCancelledError(BackendError):
+    """Raised when the user explicitly cancels a Wayland portal authorization prompt."""
+
+
 class WaylandPortalBackend(DesktopBackend):
     """Hybrid Wayland backend: kernel /dev/uinput (when accessible) + hardened RemoteDesktop/ScreenCast portal."""
 
     session_type = "wayland"
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        auto_restart: bool | None = None,
+        restart_delay: float = 1.0,
+        restart_cooldown: float = 3.0,
+    ) -> None:
         self._lock = threading.Lock()
         self._io_lock = threading.Lock()
         self._bus: Any = None
@@ -92,6 +103,17 @@ class WaylandPortalBackend(DesktopBackend):
         self._notif_sub_id: int | None = None
         self._uinput: UInputDevice | None = None
         self._uinput_failed = False
+        self._auto_restart = (
+            bool(load_settings().get("autoRestartRemoteAccess", True))
+            if auto_restart is None
+            else bool(auto_restart)
+        )
+        self._restart_delay = float(restart_delay)
+        self._restart_cooldown = float(restart_cooldown)
+        self._shutting_down = False
+        self._user_cancelled = False
+        self._last_auto_restart_at = 0.0
+        self._restart_count = 0
 
     def _get_uinput(self) -> UInputDevice | None:
         if self._uinput_failed:
@@ -197,6 +219,9 @@ class WaylandPortalBackend(DesktopBackend):
 
     def connect(self, interactive: bool = False) -> dict[str, Any]:
         with self._lock:
+            self._shutting_down = False
+            if interactive:
+                self._user_cancelled = False
             if self._connected:
                 return self.status()
 
@@ -216,7 +241,24 @@ class WaylandPortalBackend(DesktopBackend):
 
             try:
                 self._connect_locked(token=token)
+                self._user_cancelled = False
                 return self.status()
+            except PortalCancelledError as exc:
+                self._user_cancelled = True
+                self._last_error = str(exc)
+                self._teardown_locked()
+                return {
+                    "connected": False,
+                    "cancelled": True,
+                    "userCancelled": True,
+                    "sessionType": self.session_type,
+                    "needsPairing": True,
+                    "hasRestoreToken": bool(load_restore_token()),
+                    "error": str(exc),
+                    "nextStep": (
+                        "Run `skylin pair` when ready to re-authorize Wayland Remote Desktop."
+                    ),
+                }
             except Exception as exc:
                 self._last_error = str(exc)
                 self._teardown_locked()
@@ -230,6 +272,36 @@ class WaylandPortalBackend(DesktopBackend):
                         "Run `skylin pair` to re-authorize the Wayland Remote Desktop portal."
                     ),
                 }
+
+    def _handle_session_closed(self, path: str) -> bool:
+        """Tear down a closed Wayland session and auto-restart unless shutting down or cancelled."""
+        if self._shutting_down or path != self._session_handle:
+            return False
+        self._connected = False
+        self._stream_ended = True
+        self._last_error = "Wayland RemoteDesktop session closed by desktop or user."
+
+        with self._lock:
+            if self._session_handle == path:
+                self._teardown_locked()
+
+        if not self._auto_restart or self._shutting_down or self._user_cancelled:
+            return False
+
+        now = time.monotonic()
+        if self._last_auto_restart_at > 0 and (now - self._last_auto_restart_at) < self._restart_cooldown:
+            return False
+        self._last_auto_restart_at = now
+
+        if self._restart_delay > 0:
+            time.sleep(self._restart_delay)
+
+        if self._shutting_down or self._connected or self._user_cancelled:
+            return False
+
+        self._restart_count += 1
+        self.connect(interactive=True)
+        return True
 
     def _connect_locked(self, token: str | None) -> None:
         bus = self._ensure_bus()
@@ -265,18 +337,13 @@ class WaylandPortalBackend(DesktopBackend):
             _signal: str,
             _params: Any,
         ) -> None:
-            if path != self._session_handle:
+            if self._shutting_down or path != self._session_handle:
                 return
-            self._connected = False
-            self._stream_ended = True
-            self._last_error = "Wayland RemoteDesktop session closed by desktop or user."
-
-            def _cleanup() -> None:
-                with self._lock:
-                    if self._session_handle == path:
-                        self._teardown_locked()
-
-            threading.Thread(target=_cleanup, daemon=True).start()
+            threading.Thread(
+                target=self._handle_session_closed,
+                args=(path,),
+                daemon=True,
+            ).start()
 
         self._session_closed_sub_id = bus.signal_subscribe(
             PORTAL_BUS,
@@ -337,8 +404,10 @@ class WaylandPortalBackend(DesktopBackend):
             handle_tok,
             timeout=180.0,
         )
+        if code == 1:
+            raise PortalCancelledError("RemoteDesktop.Start cancelled by user (code=1)")
         if code != 0:
-            raise BackendError(f"RemoteDesktop.Start cancelled or failed (code={code})")
+            raise BackendError(f"RemoteDesktop.Start failed (code={code})")
 
         new_token = res.get("restore_token")
         if isinstance(new_token, str) and new_token.strip():
@@ -472,6 +541,7 @@ class WaylandPortalBackend(DesktopBackend):
 
     def disconnect(self) -> None:
         with self._lock:
+            self._shutting_down = True
             self._teardown_locked()
             if self._uinput is not None:
                 self._uinput.close()
@@ -495,6 +565,9 @@ class WaylandPortalBackend(DesktopBackend):
             "uinputAvailable": has_uinput,
             "grantedDevices": self._granted_devices,
             "inputEnabled": input_enabled,
+            "autoRestart": self._auto_restart,
+            "userCancelled": self._user_cancelled,
+            "restartCount": self._restart_count,
             "hasRestoreToken": has_token,
             "screenSize": list(self._screen_size) if self._screen_size != (0, 0) else None,
             "streamId": self._stream_id,

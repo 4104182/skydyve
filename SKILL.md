@@ -68,6 +68,14 @@ description: "See, understand, and navigate a real Linux desktop (Wayland, X11, 
 | `handoff` | `message`, `timeout` | `skylin handoff "<message>"` | Notify user (`Continue` / `skylin resume`) and wait |
 | `run_steps` | `steps: [{tool, args}, ...]` | `skylin run-steps '<json>'` | Run ordered steps sequentially |
 
+## Self-Healing & Auto-Restart
+
+SkyLin automatically recovers if its built-in display or remote access session is closed:
+
+- **Built-in background display (`workspace` / `Xvfb`):** Automatically restarts if closed or killed unexpectedly while active (`workspace.autoRestart`, `workspace.restartCount`). Only an explicit `workspace { action: "stop" }` or daemon shutdown stops it permanently.
+- **Wayland Remote Access (`RemoteDesktop` / `ScreenCast`):** Automatically reconnects when closed by the desktop or user (`backend.autoRestart`, `backend.restartCount`) — silently if the saved `restore-token` is still valid, or prompts once if revoked. If the user explicitly clicks **Cancel**, SkyLin sets `backend.userCancelled: true` and stops auto-prompting to avoid popup loops.
+- **One-step install:** `install.sh` / `skylin install` automatically checks and installs missing desktop dependencies (including optional `xvfb`/`openbox` workspace packages and `tesseract-ocr`), sets up the `/dev/uinput` `uaccess` udev rule, installs global `SKILL.md` files, and registers `skylin mcp` in detected agents.
+
 ## User Input Priority & Safety
 
 - **User input/output always comes first.** SkyLin keeps the screen silently readable without launching an audio screen reader (`ScreenReaderEnabled` is never toggled).
@@ -77,6 +85,8 @@ description: "See, understand, and navigate a real Linux desktop (Wayland, X11, 
 
 ## Troubleshooting
 
+- **`backend.userCancelled: true`:** The user explicitly cancelled the Wayland Remote Desktop prompt. Do **not** retry in a loop; inform the user and wait until they run `skylin pair` (or rely on `backgroundSafe: true` `actions`/AT-SPI2 tools).
 - **`needsPairing: true` on Wayland:** Ask the user to run `skylin pair` once (or enable `/dev/uinput` via `skylin install`) for foreground input/screenshots. Do not loop.
+- **Check live health fields:** `skylin status` reports `backend.inputBackend` (`uinput`/`portal`/`x11`), `backend.uinputAvailable`, `backend.connected`, `backend.userCancelled`, `backend.restartCount`, `workspace.running`, and `workspace.restartCount`.
 - **Occluded window click error:** Either run `windows focus <id>`, use `actions` for background D-Bus control, or launch with `launch --background`.
 - **Stale ref error:** Re-run `snapshot` on the target window to refresh `e*`/`o*` refs.

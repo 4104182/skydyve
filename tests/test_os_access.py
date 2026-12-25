@@ -22,7 +22,11 @@ from skylin.backends.uinput import (
     encode_uinput_setup,
     resolve_evdev_key,
 )
-from skylin.backends.wayland_portal import WaylandPortalBackend, _is_session_invalid_error
+from skylin.backends.wayland_portal import (
+    PortalCancelledError,
+    WaylandPortalBackend,
+    _is_session_invalid_error,
+)
 from skylin.backends.x11 import X11Backend
 from skylin.tools import SkyLinEngine
 from skylin.user_guard import UserPriorityGuard
@@ -227,6 +231,76 @@ class TestOsAccess(unittest.TestCase):
         ns_ln = parser.parse_args(["launch", "--background", "firefox"])
         self.assertTrue(ns_ln.background)
         self.assertEqual(ns_ln.target, "firefox")
+
+    def test_wayland_session_closed_auto_restarts_and_respects_disconnect(self) -> None:
+        backend = WaylandPortalBackend(auto_restart=True, restart_delay=0.0, restart_cooldown=0.0)
+        backend._connected = True
+        backend._session_handle = "/org/freedesktop/portal/desktop/session/s1"
+        backend._bus = MagicMock()
+
+        reconnect_calls: list[bool] = []
+
+        def fake_connect(interactive: bool = False):
+            reconnect_calls.append(interactive)
+            backend._connected = True
+            backend._session_handle = "/org/freedesktop/portal/desktop/session/s2"
+            return backend.status()
+
+        with patch.object(backend, "connect", side_effect=fake_connect):
+            self.assertTrue(backend._handle_session_closed("/org/freedesktop/portal/desktop/session/s1"))
+        self.assertEqual(reconnect_calls, [True])
+        self.assertEqual(backend._restart_count, 1)
+
+        # Explicit disconnect suppresses auto-restart
+        reconnect_calls.clear()
+        backend._session_handle = "/org/freedesktop/portal/desktop/session/s2"
+        backend.disconnect()
+        with patch.object(backend, "connect", side_effect=fake_connect):
+            self.assertFalse(backend._handle_session_closed("/org/freedesktop/portal/desktop/session/s2"))
+        self.assertEqual(reconnect_calls, [])
+
+    def test_wayland_user_cancel_suppresses_auto_restart_loop(self) -> None:
+        backend = WaylandPortalBackend(auto_restart=True, restart_delay=0.0, restart_cooldown=0.0)
+        with patch.object(backend, "_connect_locked", side_effect=PortalCancelledError("cancelled")):
+            res = backend.connect(interactive=True)
+        self.assertFalse(res["connected"])
+        self.assertTrue(res["userCancelled"])
+        self.assertTrue(backend.status()["userCancelled"])
+
+        backend._session_handle = "/org/freedesktop/portal/desktop/session/s9"
+        backend._bus = MagicMock()
+        with patch.object(backend, "connect") as mock_conn:
+            self.assertFalse(backend._handle_session_closed("/org/freedesktop/portal/desktop/session/s9"))
+            mock_conn.assert_not_called()
+
+    def test_workspace_auto_restarts_on_crash_and_stops_on_stop(self) -> None:
+        ws = WorkspaceManager(auto_restart=True, restart_delay=0.0)
+        fake_proc = MagicMock()
+        ws._xvfb_proc = fake_proc
+        ws._want_running = True
+        ws.display = ":101"
+
+        restarted: list[tuple[int, int]] = []
+
+        def fake_start(width: int = 1920, height: int = 1080):
+            restarted.append((width, height))
+            ws._xvfb_proc = MagicMock()
+            ws._xvfb_proc.poll.return_value = None
+            ws.display = ":102"
+            return ws.status()
+
+        with patch.object(ws, "start", side_effect=fake_start):
+            self.assertTrue(ws._on_xvfb_exit(fake_proc))
+        self.assertEqual(restarted, [(1920, 1080)])
+        self.assertEqual(ws._restart_count, 1)
+
+        # Intentional stop prevents auto-restart
+        restarted.clear()
+        old_proc = ws._xvfb_proc
+        ws.stop()
+        with patch.object(ws, "start", side_effect=fake_start):
+            self.assertFalse(ws._on_xvfb_exit(old_proc))
+        self.assertEqual(restarted, [])
 
 
 if __name__ == "__main__":
