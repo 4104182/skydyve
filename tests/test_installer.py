@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -234,6 +235,50 @@ class TestInstaller(unittest.TestCase):
         self.assertTrue(ns.no_deps)
         self.assertTrue(ns.no_ocr_deps)
         self.assertTrue(ns.no_skills)
+
+    def test_install_sh_syntax_and_isolated_run(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        script = repo_root / "install.sh"
+        self.assertTrue(script.is_file())
+        self.assertTrue(os.access(script, os.X_OK))
+
+        syntax = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+        help_res = subprocess.run([str(script), "--help"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+        self.assertIn("--no-deps", help_res.stdout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            env = {
+                "HOME": str(home),
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "XDG_CONFIG_HOME": str(home / ".config"),
+                "XDG_DATA_HOME": str(home / ".local" / "share"),
+                "XDG_RUNTIME_DIR": str(home / "run"),
+            }
+            res = subprocess.run(
+                [str(script), "--no-deps", "--no-a11y", "--no-pair"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+
+            launcher = home / ".local" / "bin" / "skylin"
+            self.assertTrue(launcher.is_file())
+            self.assertTrue(os.access(launcher, os.X_OK))
+
+            ver = subprocess.run([str(launcher), "version"], env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(ver.returncode, 0, ver.stderr)
+            self.assertIn("skylin 0.1.0", ver.stdout)
+
+            self.assertTrue((home / ".agents" / "skills" / "skylin" / "SKILL.md").is_file())
+            profile = home / ".profile"
+            self.assertTrue(profile.is_file())
+            self.assertIn(".local/bin", profile.read_text(encoding="utf-8"))
 
     def test_install_launcher_executable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

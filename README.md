@@ -33,11 +33,28 @@ python3 -m skylin doctor
 
 ## Quickstart
 
-```bash
-# Install ~/.local/bin/skylin, enable session accessibility, register detected MCP agents, and pair Wayland portal once
-python3 -m skylin install
+Run the single-flow installer (checks and installs missing prerequisites and OS packages automatically, installs `~/.local/bin/skylin`, adds global `SKILL.md` files, configures detected MCP agents, enables silent session accessibility, and pairs the Wayland portal once):
 
-# Or pair the Wayland portal separately
+```bash
+git clone https://github.com/MO3-Labs/skylin.git
+cd skylin
+./install.sh
+```
+
+Useful installer flags:
+
+```bash
+./install.sh --no-deps         # Check dependencies without running the package manager
+./install.sh --no-ocr-deps     # Skip optional tesseract-ocr auto-install
+./install.sh --no-pair         # Skip interactive Wayland portal pairing for now
+./install.sh --no-skills       # Skip installing global SKILL.md files
+./install.sh --no-modify-path  # Do not append ~/.local/bin to shell profiles
+```
+
+Or run the CLI directly after installing:
+
+```bash
+# Pair the Wayland portal separately (if skipped above)
 skylin pair
 
 # Inspect status, windows, and semantic UI tree
