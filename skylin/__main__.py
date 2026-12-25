@@ -64,6 +64,8 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("uninstall", help="Uninstall SkyLin from agents and clean up files.")
 
     p_inst = sub.add_parser("install", help="Install missing deps, launcher, global skills, a11y, MCP, and pair.")
+    p_inst.add_argument("-y", "--yes", action="store_true", help="Run without interactive confirmation prompts (agent-friendly).")
+    p_inst.add_argument("--non-interactive", action="store_true", help="Never prompt for sudo password or GUI pairing.")
     p_inst.add_argument("--no-deps", action="store_true", help="Check dependencies only; do not auto-install missing system packages.")
     p_inst.add_argument("--no-ocr-deps", action="store_true", help="Do not auto-install optional tesseract-ocr when missing.")
     p_inst.add_argument("--no-a11y", action="store_true", help="Skip session-wide accessibility setup.")
@@ -280,6 +282,8 @@ def main(argv: list[str] | None = None) -> int:
                 no_a11y=ns.no_a11y,
                 no_pair=ns.no_pair,
                 no_skills=ns.no_skills,
+                yes=ns.yes,
+                non_interactive=ns.non_interactive,
                 agents=ns.agent,
             )
             print(json.dumps(res, indent=2))

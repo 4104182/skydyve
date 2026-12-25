@@ -11,6 +11,7 @@ from pathlib import Path
 
 from skylin.__main__ import _build_parser
 from skylin.installer import (
+    build_install_commands,
     configure_agents,
     install_a11y_session,
     install_launcher,
@@ -231,10 +232,22 @@ class TestInstaller(unittest.TestCase):
 
     def test_cli_install_parses_no_deps_and_no_ocr_deps(self) -> None:
         parser = _build_parser()
-        ns = parser.parse_args(["install", "--no-deps", "--no-ocr-deps", "--no-skills"])
+        ns = parser.parse_args(["install", "-y", "--non-interactive", "--no-deps", "--no-ocr-deps", "--no-skills"])
+        self.assertTrue(ns.yes)
+        self.assertTrue(ns.non_interactive)
         self.assertTrue(ns.no_deps)
         self.assertTrue(ns.no_ocr_deps)
         self.assertTrue(ns.no_skills)
+
+    def test_build_install_commands_non_interactive_uses_sudo_n(self) -> None:
+        cmds = build_install_commands("apt-get", ["python3-gi"], is_root=False, non_interactive=True)
+        self.assertEqual(
+            cmds,
+            [
+                ["sudo", "-n", "apt-get", "update"],
+                ["sudo", "-n", "apt-get", "install", "-y", "python3-gi"],
+            ],
+        )
 
     def test_install_sh_syntax_and_isolated_run(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
@@ -247,7 +260,7 @@ class TestInstaller(unittest.TestCase):
 
         help_res = subprocess.run([str(script), "--help"], capture_output=True, text=True, timeout=10)
         self.assertEqual(help_res.returncode, 0, help_res.stderr)
-        self.assertIn("--no-deps", help_res.stdout)
+        self.assertIn("--non-interactive", help_res.stdout)
 
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
@@ -259,7 +272,7 @@ class TestInstaller(unittest.TestCase):
                 "XDG_RUNTIME_DIR": str(home / "run"),
             }
             res = subprocess.run(
-                [str(script), "--no-deps", "--no-a11y", "--no-pair"],
+                [str(script), "-y", "--non-interactive", "--no-deps", "--no-a11y", "--no-pair"],
                 env=env,
                 capture_output=True,
                 text=True,
@@ -279,6 +292,43 @@ class TestInstaller(unittest.TestCase):
             profile = home / ".profile"
             self.assertTrue(profile.is_file())
             self.assertIn(".local/bin", profile.read_text(encoding="utf-8"))
+
+            # Simulate `curl | bash -s -- -y` remote install from a local git URL
+            piped_home = home / "piped"
+            piped_app = piped_home / "app"
+            piped_env = {
+                "HOME": str(piped_home),
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "XDG_CONFIG_HOME": str(piped_home / ".config"),
+                "XDG_DATA_HOME": str(piped_home / ".local" / "share"),
+                "XDG_RUNTIME_DIR": str(piped_home / "run"),
+            }
+            script_text = script.read_text(encoding="utf-8")
+            piped = subprocess.run(
+                [
+                    "bash",
+                    "-s",
+                    "--",
+                    "-y",
+                    "--non-interactive",
+                    "--no-deps",
+                    "--no-a11y",
+                    "--no-pair",
+                    "--dir",
+                    str(piped_app),
+                    "--repo",
+                    f"file://{repo_root}",
+                ],
+                input=script_text,
+                env=piped_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(piped.returncode, 0, f"stdout={piped.stdout}\nstderr={piped.stderr}")
+            self.assertTrue((piped_app / "skylin" / "__main__.py").is_file())
+            self.assertTrue((piped_home / ".local" / "bin" / "skylin").is_file())
+            self.assertTrue((piped_home / ".agents" / "skills" / "skylin" / "SKILL.md").is_file())
 
     def test_install_launcher_executable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

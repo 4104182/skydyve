@@ -33,22 +33,34 @@ python3 -m skylin doctor
 
 ## Quickstart
 
-Run the single-flow installer (checks and installs missing prerequisites and OS packages automatically, installs `~/.local/bin/skylin`, adds global `SKILL.md` files, configures detected MCP agents, enables silent session accessibility, and pairs the Wayland portal once):
+One-line remote install (checks and installs missing prerequisites and OS packages automatically, installs `~/.local/bin/skylin`, adds global `SKILL.md` files, configures detected MCP agents, enables silent session accessibility, and pairs the Wayland portal once):
 
 ```bash
-git clone https://github.com/MO3-Labs/skylin.git
-cd skylin
-./install.sh
+# Interactive install (humans)
+curl -fsSL https://raw.githubusercontent.com/MO3-Labs/skylin/main/install.sh | bash
+
+# Non-interactive / agent-friendly install
+curl -fsSL https://raw.githubusercontent.com/MO3-Labs/skylin/main/install.sh | bash -s -- -y
+```
+
+While the repository is private, run via GitHub CLI or clone first:
+
+```bash
+gh api repos/MO3-Labs/skylin/contents/install.sh -H "Accept: application/vnd.github.raw" | bash -s -- -y
+# or:
+git clone https://github.com/MO3-Labs/skylin.git && cd skylin && ./install.sh -y
 ```
 
 Useful installer flags:
 
 ```bash
-./install.sh --no-deps         # Check dependencies without running the package manager
-./install.sh --no-ocr-deps     # Skip optional tesseract-ocr auto-install
-./install.sh --no-pair         # Skip interactive Wayland portal pairing for now
-./install.sh --no-skills       # Skip installing global SKILL.md files
-./install.sh --no-modify-path  # Do not append ~/.local/bin to shell profiles
+-y, --yes         # Skip confirmation prompts (agent-friendly)
+--non-interactive # Never prompt for sudo password (uses sudo -n) or GUI pairing
+--no-deps         # Check dependencies without running the package manager
+--no-ocr-deps     # Skip optional tesseract-ocr auto-install
+--no-pair         # Skip interactive Wayland portal pairing for now
+--no-skills       # Skip installing global SKILL.md files
+--no-modify-path  # Do not append ~/.local/bin to shell profiles
 ```
 
 Or run the CLI directly after installing:

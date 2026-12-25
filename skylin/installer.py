@@ -121,10 +121,11 @@ def build_install_commands(
     pkg_mgr: str,
     packages: list[str],
     is_root: bool | None = None,
+    non_interactive: bool = False,
 ) -> list[list[str]]:
-    """Build package-manager argv commands, prepending sudo when non-root."""
+    """Build package-manager argv commands, prepending sudo (or sudo -n) when non-root."""
     root = (os.geteuid() == 0) if is_root is None else is_root
-    prefix = [] if root else ["sudo"]
+    prefix: list[str] = [] if root else (["sudo", "-n"] if non_interactive else ["sudo"])
     if pkg_mgr == "apt-get":
         return [
             [*prefix, "apt-get", "update"],
@@ -144,6 +145,7 @@ def install_missing_dependencies(
     runner: Any = subprocess.run,
     which: Any = shutil.which,
     is_root: bool | None = None,
+    non_interactive: bool = False,
 ) -> dict[str, Any]:
     """Automatically detect and install only the system packages missing on this machine."""
     report = deps if deps is not None else check_dependencies()
@@ -166,10 +168,25 @@ def install_missing_dependencies(
             "error": "No supported package manager (apt-get, dnf, pacman) found.",
         }
 
-    commands = build_install_commands(pkg_mgr, packages, is_root=is_root)
+    root = (os.geteuid() == 0) if is_root is None else is_root
+    commands = build_install_commands(
+        pkg_mgr,
+        packages,
+        is_root=root,
+        non_interactive=non_interactive,
+    )
     for cmd in commands:
         proc = runner(cmd)
         if getattr(proc, "returncode", 1) != 0:
+            manual = [
+                " ".join(c)
+                for c in build_install_commands(
+                    pkg_mgr,
+                    packages,
+                    is_root=False,
+                    non_interactive=False,
+                )
+            ]
             return {
                 "needed": True,
                 "ok": False,
@@ -177,6 +194,8 @@ def install_missing_dependencies(
                 "missing": packages,
                 "failedCommand": cmd,
                 "commands": commands,
+                "manualCommands": manual,
+                "requiresSudo": (not root and non_interactive),
                 "error": f"Command failed with exit code {proc.returncode}: {' '.join(cmd)}",
             }
 
@@ -616,13 +635,20 @@ def run_install(
     no_a11y: bool = False,
     no_pair: bool = False,
     no_skills: bool = False,
+    yes: bool = False,
+    non_interactive: bool = False,
     agents: list[str] | None = None,
 ) -> dict[str, Any]:
     """Check/install missing deps, launcher, global skills, session a11y, MCP configs, and pairing."""
+    effective_non_interactive = non_interactive or (yes and not sys.stdin.isatty())
     deps = check_dependencies()
     dep_install: dict[str, Any] | None = None
     if auto_install_deps:
-        dep_install = install_missing_dependencies(deps, include_ocr=include_ocr)
+        dep_install = install_missing_dependencies(
+            deps,
+            include_ocr=include_ocr,
+            non_interactive=effective_non_interactive,
+        )
         if dep_install.get("needed") and dep_install.get("ok"):
             deps = check_dependencies()
 
@@ -636,10 +662,22 @@ def run_install(
     pair_res = None
     if not no_pair and deps["sessionType"] == "wayland":
         if dep_install is None or dep_install.get("ok", True):
-            pair_res = send_request("pair", {}, timeout=180.0, auto_start=True)
+            if effective_non_interactive and not load_restore_token():
+                pair_res = {
+                    "connected": False,
+                    "needsPairing": True,
+                    "skippedNonInteractive": True,
+                    "nextStep": (
+                        "Run `skylin pair` once in a desktop session to approve the "
+                        "GNOME Remote Desktop / Screen Sharing prompt."
+                    ),
+                }
+            else:
+                pair_res = send_request("pair", {}, timeout=180.0, auto_start=True)
 
     return {
         "launcher": str(launcher),
+        "nonInteractive": effective_non_interactive,
         "dependencyInstall": dep_install,
         "dependencies": deps,
         "accessibility": a11y_res,
