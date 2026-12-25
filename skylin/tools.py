@@ -672,24 +672,49 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "voice",
         "description": (
-            "Opt-in hands-free voice input and command routing (PipeWire/ALSA/ffmpeg + RMS VAD "
-            "+ pluggable local STT or audio-only WAV fallback). Always backgroundSafe=true so "
-            "the user can speak instructions while continuing to use their mouse and keyboard."
+            "Opt-in agent-powered hands-free voice input and optimization (default mode='agent'). "
+            "SkyLin captures 16 kHz mono audio with RMS VAD and acoustic telemetry; the AI agent "
+            "transcribes via MCP audio/wav blocks or audioPath, interprets intent with memory and "
+            "desktop context, logs via 'resolve', and tunes VAD via 'calibrate'/'configure'. "
+            "Always backgroundSafe=true so the user can keep using their mouse and keyboard."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["status", "listen", "start", "stop", "poll", "command"],
+                    "enum": [
+                        "status",
+                        "listen",
+                        "start",
+                        "stop",
+                        "poll",
+                        "command",
+                        "calibrate",
+                        "configure",
+                        "resolve",
+                    ],
                     "default": "status",
                 },
                 "text": {"type": "string", "description": "Spoken phrase for action='command'."},
+                "mode": {"type": "string", "enum": ["agent", "hybrid", "local"]},
+                "duration": {"type": "number", "default": 2.0},
+                "apply": {"type": "boolean", "default": True},
+                "persist": {"type": "boolean", "default": False},
+                "sttCommand": {"type": ["string", "null"]},
+                "sttUrl": {"type": ["string", "null"]},
+                "includeAudio": {"type": "string", "enum": ["auto", "always", "never"]},
+                "reminderEnabled": {"type": "boolean"},
+                "id": {"type": "string", "description": "Utterance id for action='resolve'."},
+                "transcript": {"type": "string", "description": "Agent transcript for action='resolve'."},
+                "intent": {"type": "string", "description": "Agent-inferred intent for action='resolve'."},
+                "tool": {"type": "string", "description": "Optional SkyLin tool to execute in action='resolve'."},
+                "args": {"type": "object", "description": "Optional tool arguments for action='resolve'."},
                 "timeout": {"type": "number", "default": 8.0},
                 "maxDuration": {"type": "number"},
                 "silenceSeconds": {"type": "number"},
                 "energyThreshold": {"type": "number"},
-                "wakeWord": {"type": "string"},
+                "wakeWord": {"type": ["string", "null"]},
                 "autoDispatch": {"type": "boolean"},
                 "execute": {"type": "boolean", "default": True},
                 "keepAudio": {"type": "boolean", "default": True},
@@ -1868,6 +1893,7 @@ class SkyLinEngine:
                 auto_dispatch=args.get("autoDispatch"),
                 wake_word=args.get("wakeWord"),
                 keep_audio=bool(args.get("keepAudio", True)),
+                include_audio=args.get("includeAudio"),
             )
         if action == "start":
             return self.voice.start(
@@ -1879,12 +1905,50 @@ class SkyLinEngine:
         if action == "stop":
             return self.voice.stop()
         if action == "poll":
-            return self.voice.poll(limit=int(args.get("limit", 20)), clear=bool(args.get("clear", True)))
+            return self.voice.poll(
+                limit=int(args.get("limit", 20)),
+                clear=bool(args.get("clear", True)),
+                include_audio=args.get("includeAudio"),
+            )
         if action == "command":
             return self.voice.command(
                 str(args.get("text") or ""),
                 execute=bool(args.get("execute", True)),
                 wake_word=args.get("wakeWord"),
+            )
+        if action == "calibrate":
+            return self.voice.calibrate(
+                duration=float(args.get("duration", 2.0)),
+                apply=bool(args.get("apply", True)),
+                persist=bool(args.get("persist", False)),
+            )
+        if action == "configure":
+            cfg_kwargs: dict[str, Any] = {
+                "mode": args.get("mode"),
+                "energy_threshold": float(args["energyThreshold"]) if args.get("energyThreshold") is not None else None,
+                "silence_seconds": float(args["silenceSeconds"]) if args.get("silenceSeconds") is not None else None,
+                "max_duration": float(args["maxDuration"]) if args.get("maxDuration") is not None else None,
+                "auto_dispatch": args.get("autoDispatch"),
+                "include_audio": args.get("includeAudio"),
+                "reminder_enabled": args.get("reminderEnabled"),
+                "persist": bool(args.get("persist", False)),
+            }
+            if "wakeWord" in args:
+                cfg_kwargs["wake_word"] = args["wakeWord"]
+            if "sttCommand" in args:
+                cfg_kwargs["stt_command"] = args["sttCommand"]
+            if "sttUrl" in args:
+                cfg_kwargs["stt_url"] = args["sttUrl"]
+            return self.voice.configure(**cfg_kwargs)
+        if action == "resolve":
+            return self.voice.resolve(
+                utterance_id=args.get("id"),
+                transcript=args.get("transcript"),
+                intent=args.get("intent"),
+                tool=args.get("tool"),
+                args=args.get("args"),
+                execute=bool(args.get("execute", False)),
+                keep_audio=bool(args.get("keepAudio", True)),
             )
         raise ValueError(f"Unknown voice action: {action!r}")
 

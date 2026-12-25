@@ -14,6 +14,7 @@ from skylin.a11y.snapshot import RefEntry, SnapshotManager
 from skylin.a11y.tree import WindowInfo, grab_node_focus
 from skylin.backends.x11 import X11Backend
 from skylin.installer import _patch_codex_toml
+from skylin.memory import SessionMemory
 from skylin.protocol import compute_tool_timeout
 from skylin.tools import SkyLinEngine
 from skylin.user_guard import UserPriorityGuard
@@ -22,6 +23,15 @@ from test_user_guard import FakeBackend, FakeClock
 
 
 class TestAuditFixes(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._mem = SessionMemory(Path(self._tmp.name) / "h.jsonl", Path(self._tmp.name) / "s.json")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _engine(self, backend: FakeBackend, user_guard: UserPriorityGuard) -> SkyLinEngine:
+        return SkyLinEngine(backend, user_guard=user_guard, memory=self._mem)
     def test_compute_tool_timeout(self) -> None:
         self.assertEqual(compute_tool_timeout("status", {}), 60.0)
         self.assertGreaterEqual(compute_tool_timeout("handoff", {}), 315.0)
@@ -46,7 +56,7 @@ class TestAuditFixes(unittest.TestCase):
         backend = FakeBackend()
         backend.session_type = "wayland"
         guard = UserPriorityGuard(idle_provider=lambda: 9000, clock=FakeClock())
-        engine = SkyLinEngine(backend, user_guard=guard)
+        engine = self._engine(backend, user_guard=guard)
 
         floating_entry = RefEntry(
             ref="e1",
@@ -76,7 +86,7 @@ class TestAuditFixes(unittest.TestCase):
 
         x11_backend = FakeBackend()
         x11_backend.session_type = "x11"
-        x11_engine = SkyLinEngine(x11_backend, user_guard=guard)
+        x11_engine = self._engine(x11_backend, user_guard=guard)
         self.assertTrue(x11_engine._entry_has_valid_global_coords(floating_entry))
 
         # Hover on window-relative Wayland ref raises a clear error
@@ -103,7 +113,7 @@ class TestAuditFixes(unittest.TestCase):
     def test_run_steps_stops_on_error_and_propagates_yield(self) -> None:
         backend = FakeBackend()
         idle_guard = UserPriorityGuard(idle_provider=lambda: 9000, clock=FakeClock())
-        engine = SkyLinEngine(backend, user_guard=idle_guard)
+        engine = self._engine(backend, user_guard=idle_guard)
 
         ok_res = engine.dispatch(
             "run_steps",
@@ -131,7 +141,7 @@ class TestAuditFixes(unittest.TestCase):
         self.assertEqual(err_res["completed"], 1)
 
         busy_guard = UserPriorityGuard(idle_provider=lambda: 100, clock=FakeClock(), yield_wait_seconds=0.0)
-        busy_engine = SkyLinEngine(backend, user_guard=busy_guard)
+        busy_engine = self._engine(backend, user_guard=busy_guard)
         yield_res = busy_engine.dispatch(
             "run_steps",
             {"steps": [{"tool": "click", "args": {"x": 10, "y": 20}}]},
@@ -141,7 +151,7 @@ class TestAuditFixes(unittest.TestCase):
 
     def test_handoff_and_resume(self) -> None:
         backend = FakeBackend()
-        engine = SkyLinEngine(backend, user_guard=UserPriorityGuard(idle_provider=lambda: 9000, clock=FakeClock()))
+        engine = self._engine(backend, user_guard=UserPriorityGuard(idle_provider=lambda: 9000, clock=FakeClock()))
         out: dict = {}
 
         def _waiter() -> None:
@@ -192,7 +202,7 @@ class TestAuditFixes(unittest.TestCase):
         backend = FakeBackend()
         backend.session_type = "x11"
         guard = UserPriorityGuard(idle_provider=lambda: 9000, clock=FakeClock())
-        engine = SkyLinEngine(backend, user_guard=guard)
+        engine = self._engine(backend, user_guard=guard)
 
         occluded_entry = RefEntry(
             ref="e1",

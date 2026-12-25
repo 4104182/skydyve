@@ -357,20 +357,33 @@ def _build_parser() -> argparse.ArgumentParser:
     p_br.add_argument("--double", action="store_true")
     add_json_flag(p_br)
 
-    p_voice = sub.add_parser("voice", help="Opt-in hands-free voice input and safe background command routing.")
+    p_voice = sub.add_parser("voice", help="Opt-in agent-powered voice input and optimization.")
     p_voice.add_argument(
         "action",
         nargs="?",
         default="status",
-        choices=["status", "listen", "start", "stop", "poll", "command"],
+        choices=["status", "listen", "start", "stop", "poll", "command", "calibrate", "configure", "resolve"],
     )
     p_voice.add_argument("text", nargs="?", help="Spoken phrase for `voice command`.")
+    p_voice.add_argument("--mode", choices=["agent", "hybrid", "local"])
+    p_voice.add_argument("--duration", type=float)
+    p_voice.add_argument("--no-apply", action="store_true")
+    p_voice.add_argument("--persist", action="store_true")
+    p_voice.add_argument("--stt-cmd", dest="stt_cmd")
+    p_voice.add_argument("--stt-url", dest="stt_url")
+    p_voice.add_argument("--include-audio", dest="include_audio", choices=["auto", "always", "never"])
+    p_voice.add_argument("--id", dest="utterance_id")
+    p_voice.add_argument("--transcript")
+    p_voice.add_argument("--intent")
+    p_voice.add_argument("--tool")
+    p_voice.add_argument("--tool-args", dest="tool_args", help="JSON object of tool args for `voice resolve`.")
     p_voice.add_argument("--timeout", type=float, default=8.0)
     p_voice.add_argument("--max-duration", type=float)
     p_voice.add_argument("--silence", type=float)
     p_voice.add_argument("--threshold", type=float)
     p_voice.add_argument("--wake-word")
     p_voice.add_argument("--auto-dispatch", action="store_true")
+    p_voice.add_argument("--execute", action="store_true", help="Execute resolved command/tool in `voice resolve`.")
     p_voice.add_argument("--no-execute", action="store_true")
     p_voice.add_argument("--no-keep", action="store_true")
     p_voice.add_argument("--limit", type=int, default=20)
@@ -812,11 +825,41 @@ def main(argv: list[str] | None = None) -> int:
                 "action": ns.action,
                 "timeout": ns.timeout,
                 "limit": ns.limit,
-                "execute": not ns.no_execute,
                 "keepAudio": not ns.no_keep,
             }
+            if ns.action == "resolve":
+                args["execute"] = bool(ns.execute) and not ns.no_execute
+            else:
+                args["execute"] = not ns.no_execute
             if ns.text is not None:
                 args["text"] = ns.text
+            if ns.mode is not None:
+                args["mode"] = ns.mode
+            if ns.duration is not None:
+                args["duration"] = ns.duration
+            if ns.no_apply:
+                args["apply"] = False
+            if ns.persist:
+                args["persist"] = True
+            if ns.stt_cmd is not None:
+                args["sttCommand"] = ns.stt_cmd
+            if ns.stt_url is not None:
+                args["sttUrl"] = ns.stt_url
+            if ns.include_audio is not None:
+                args["includeAudio"] = ns.include_audio
+            if ns.utterance_id is not None:
+                args["id"] = ns.utterance_id
+            if ns.transcript is not None:
+                args["transcript"] = ns.transcript
+            if ns.intent is not None:
+                args["intent"] = ns.intent
+            if ns.tool is not None:
+                args["tool"] = ns.tool
+            if ns.tool_args is not None:
+                parsed_args = json.loads(ns.tool_args)
+                if not isinstance(parsed_args, dict):
+                    raise ValueError("--tool-args must be a JSON object.")
+                args["args"] = parsed_args
             if ns.max_duration is not None:
                 args["maxDuration"] = ns.max_duration
             if ns.silence is not None:

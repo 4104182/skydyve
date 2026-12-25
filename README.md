@@ -108,10 +108,10 @@ SkyLin automatically records a rolling 500-event redacted journal (`~/.local/sha
 Control Chromium-based browsers (Chrome, Brave, Chromium) directly over Chrome DevTools Protocol using a pure-stdlib RFC 6455 WebSocket client with pooled tab connections. Defaults to `--headless=new` on port `9225` with a persistent profile (`~/.local/share/skylin/browser-profile`). Always `backgroundSafe: true` — never moves your mouse, steals focus, or yields when you use the machine.
 
 ### Simultaneous Voice Input & Control (`voice`)
-Speak instructions hands-free while keeping your hands on the mouse and keyboard. SkyLin captures 16 kHz mono audio via native PipeWire (`pw-record`), ALSA (`arecord`), or `ffmpeg` with pure-stdlib RMS Voice Activity Detection.
+Speak instructions hands-free while keeping your hands on the mouse and keyboard. SkyLin captures 16 kHz mono audio via native PipeWire (`pw-record`), ALSA (`arecord`), or `ffmpeg` with pure-stdlib RMS Voice Activity Detection and live acoustic telemetry — and **the AI agent using SkyLin powers and optimizes Voice Mode** (default `mode: "agent"`).
 
+- **Agent-powered by default:** Zero mandatory local STT downloads. On MCP `2025-03-26+`, SkyLin attaches inline `audio/wav` content blocks directly to `voice` tool responses (or returns the `0600` `audioPath` alongside `acoustic` telemetry and `agentHandoff` hints). The agent transcribes/understands speech with full `memory` and desktop/browser context, logs it with `voice resolve`, and tunes VAD thresholds dynamically via `voice calibrate` / `voice configure`. Optional local or HTTP STT (`SKYLIN_STT_CMD`, `whisper-cli`/`whisper-cpp`/`whisper`, Python `faster_whisper`/`vosk`, `pocketsphinx`, `SKYLIN_STT_URL`) works seamlessly in `hybrid` or `local` modes.
 - **Privacy first (opt-in only):** SkyLin never opens your microphone automatically and never launches an audio screen reader (`ScreenReaderEnabled` is never toggled). Use push-to-talk (`skylin voice listen`) or explicitly start continuous listening (`skylin voice start --wake-word skylin`).
-- **Pluggable STT with zero forced downloads:** Auto-detects `SKYLIN_STT_CMD`, `whisper-cli`/`whisper-cpp`/`whisper`, Python `faster_whisper`/`vosk`, `pocketsphinx`, or opt-in HTTP (`SKYLIN_STT_URL`). If no local STT engine is installed, SkyLin returns the recorded `0600` WAV clip path (`engine: "audio-only"`) for multimodal agents to handle directly.
 - **Agents always remind you:** `SKILL.md` and MCP `SERVER_INSTRUCTIONS` direct agents to remind you that Voice Mode is available for simultaneous hands-free operation.
 
 ## Performance Highlights
@@ -147,10 +147,13 @@ skylin browser click b1
 skylin browser text
 skylin browser stop
 
-# Opt-in hands-free voice mode (simultaneous operation)
+# Opt-in agent-powered hands-free voice mode (simultaneous operation)
 skylin voice status
+skylin voice calibrate --duration 2.0 --persist
+skylin voice configure --mode agent --include-audio auto --persist
 skylin voice listen
 skylin voice start --wake-word skylin --auto-dispatch
+skylin voice resolve --transcript "check skylin status" --intent "verify daemon" --tool status --execute
 skylin voice command "what did you do"
 skylin voice stop
 
@@ -183,7 +186,7 @@ Every tool subcommand also accepts `--json '<object>'` and `--json-out`.
 | `status`          | Session, `mcp` setup, `memory`, `browser`, `voice`, `inputBackend`, workspace, AT-SPI2, OCR, user idle      |
 | `memory`          | Persistent session memory & redacted 500-event action journal (`summary`/`list`/`set_task`/`clear`)         |
 | `browser`         | Background Chromium CDP control (tabs, navigate, snapshot, click, fill, press, scroll, text, eval, PNG)     |
-| `voice`           | Opt-in hands-free voice input & safe background command routing (`status`/`listen`/`start`/`stop`/`poll`)   |
+| `voice`           | Agent-powered opt-in voice input, acoustic telemetry, `calibrate`, `configure`, `resolve` & safe routing  |
 | `windows`         | List windows (`w1`, `w2`, ...) with `/proc/<pid>` & `inWorkspace`, or `focus`/`close`/`minimize`/`maximize` |
 | `launch`          | Launch `.desktop` app, command, file, or URL (supports `--background` isolated workspace)                   |
 | `actions`         | List/invoke background-safe D-Bus `org.gtk.Actions` and `org.mpris.MediaPlayer2` controls                   |
@@ -226,6 +229,8 @@ Settings live in `~/.config/skylin/settings.json` (defaults applied automaticall
   "userIdleThresholdMs": 2000,
   "yieldWaitSeconds": 0.8,
   "voiceReminderEnabled": true,
+  "voiceMode": "agent",
+  "voiceIncludeAudio": "auto",
   "voiceWakeWord": null,
   "voiceEnergyThreshold": 450,
   "voiceSilenceSeconds": 1.2,

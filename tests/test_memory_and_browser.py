@@ -21,7 +21,7 @@ from skylin.backends.base import DesktopBackend
 from skylin.backends.x11 import X11Backend
 from skylin.browser_cdp import BrowserManager, decode_ws_frame, encode_ws_frame
 from skylin.config import set_process_name
-from skylin.mcp_server import SERVER_INSTRUCTIONS
+from skylin.mcp_server import SERVER_INSTRUCTIONS, handle_message
 from skylin.memory import SessionMemory
 from skylin.protocol import DaemonClient
 from skylin.tools import SkyLinEngine
@@ -29,6 +29,7 @@ from skylin.user_guard import UserPriorityGuard
 from skylin.voice import (
     CHUNK_BYTES,
     VoiceManager,
+    calibrate_microphone,
     compute_rms_s16le,
     parse_voice_command,
     record_utterance,
@@ -341,6 +342,128 @@ class TestVoice(unittest.TestCase):
             self.assertTrue(res["speechDetected"])
             self.assertTrue(out.is_file())
             self.assertGreater(res["durationMs"], 0)
+            self.assertIn("noiseFloorRms", res)
+            self.assertIn("avgSpeechRms", res)
+            self.assertIn("clipped", res)
+            self.assertFalse(res["clipped"])
+            self.assertIn("suggestedThreshold", res)
+
+    def test_calibrate_configure_and_resolve_agent_voice(self) -> None:
+        noise = struct.pack("<" + "h" * (CHUNK_BYTES // 2), *([120] * (CHUNK_BYTES // 2)))
+        stream = io.BytesIO(noise * 5)
+        cal_raw = calibrate_microphone(duration=0.5, pcm_stream=stream)
+        self.assertTrue(cal_raw["ok"])
+        self.assertEqual(cal_raw["ambientRms"], 120.0)
+        self.assertEqual(cal_raw["peakNoiseRms"], 120.0)
+        self.assertGreaterEqual(cal_raw["recommendedThreshold"], 200.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            mem = SessionMemory(Path(tmp) / "h.jsonl", Path(tmp) / "s.json")
+            wav_path = Path(tmp) / "utt.wav"
+            wav_path.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+            dispatched: list[tuple[str, dict]] = []
+
+            vm = VoiceManager(
+                dispatcher=lambda t, a: (dispatched.append((t, a)), {"ok": True, "tool": t})[1],
+                memory=mem,
+                recorder_fn=lambda **_: {
+                    "ok": True,
+                    "speechDetected": True,
+                    "audioPath": str(wav_path),
+                    "durationMs": 700,
+                    "peakRms": 1800.0,
+                    "noiseFloorRms": 100.0,
+                    "avgSpeechRms": 1200.0,
+                    "clipped": False,
+                    "suggestedThreshold": 250.0,
+                },
+                transcribe_fn=lambda p, **_: {"engine": "audio-only", "transcript": None, "audioPath": p},
+                calibrate_fn=lambda **_: {
+                    "ok": True,
+                    "backgroundSafe": True,
+                    "recorder": "stream",
+                    "durationMs": 500,
+                    "ambientRms": 120.0,
+                    "peakNoiseRms": 150.0,
+                    "recommendedThreshold": 300.0,
+                },
+                settings_path=settings_path,
+                which=lambda b: "/usr/bin/pw-record" if b == "pw-record" else None,
+            )
+
+            st = vm.status()
+            self.assertEqual(st["mode"], "agent")
+            self.assertTrue(st["agentPowered"])
+
+            cal = vm.calibrate(duration=0.5, apply=True, persist=True)
+            self.assertTrue(cal["applied"])
+            self.assertTrue(cal["persisted"])
+            self.assertEqual(cal["energyThreshold"], 300.0)
+
+            cfg = vm.configure(mode="hybrid", energy_threshold=320.0, include_audio="always", persist=True)
+            self.assertTrue(cfg["persisted"])
+            self.assertEqual(cfg["mode"], "hybrid")
+            self.assertEqual(cfg["includeAudio"], "always")
+            self.assertEqual(cfg["energyThreshold"], 320.0)
+
+            # Reload from persisted settings.json to verify durability
+            reloaded = VoiceManager(settings_path=settings_path, which=lambda _b: "/usr/bin/pw-record")
+            self.assertEqual(reloaded.status()["mode"], "hybrid")
+            self.assertEqual(reloaded.status()["includeAudio"], "always")
+            self.assertEqual(reloaded.status()["energyThreshold"], 320.0)
+
+            heard = vm.listen(timeout=1.0)
+            self.assertTrue(heard["agentHandoff"]["needsTranscription"])
+            self.assertIn("acoustic", heard)
+
+            resolved = vm.resolve(
+                utterance_id=heard["id"],
+                transcript="check status",
+                intent="check daemon health",
+                tool="status",
+                args={},
+                execute=True,
+                keep_audio=False,
+            )
+            self.assertTrue(resolved["ok"])
+            self.assertEqual(resolved["resolvedBy"], "agent")
+            self.assertTrue(resolved["executed"])
+            self.assertTrue(resolved["audioDeleted"])
+            self.assertFalse(wav_path.exists())
+            self.assertEqual(dispatched[-1], ("status", {}))
+            events = mem.list_events(limit=5)
+            self.assertEqual(events[0]["tool"], "voice.resolve")
+
+    def test_mcp_voice_audio_content_block_negotiation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wav_path = Path(tmp) / "clip.wav"
+            wav_path.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+            payload_auto = {
+                "ok": True,
+                "engine": "audio-only",
+                "audioPath": str(wav_path),
+                "includeAudio": "auto",
+            }
+            call_msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "voice", "arguments": {"action": "listen"}}}
+
+            # 2025-03-26+ attaches inline audio/wav in auto mode
+            r_new = handle_message(call_msg, dispatcher=lambda _t, _a: payload_auto, protocol_version="2025-03-26")
+            assert r_new is not None
+            types_new = [c["type"] for c in r_new["result"]["content"]]
+            self.assertIn("audio", types_new)
+            self.assertEqual(r_new["result"]["content"][0]["mimeType"], "audio/wav")
+
+            # 2024-11-05 omits audio in auto mode
+            r_old = handle_message(call_msg, dispatcher=lambda _t, _a: payload_auto, protocol_version="2024-11-05")
+            assert r_old is not None
+            self.assertEqual([c["type"] for c in r_old["result"]["content"]], ["text"])
+
+            # includeAudio="always" attaches audio even on 2024-11-05
+            payload_always = {**payload_auto, "includeAudio": "always"}
+            r_always = handle_message(call_msg, dispatcher=lambda _t, _a: payload_always, protocol_version="2024-11-05")
+            assert r_always is not None
+            self.assertIn("audio", [c["type"] for c in r_always["result"]["content"]])
 
     def test_wake_word_and_command_parser(self) -> None:
         self.assertEqual(strip_wake_word("Hey SkyLin, pause music", wake_word="skylin"), (True, "pause music"))
@@ -395,6 +518,27 @@ class TestVoice(unittest.TestCase):
         self.assertEqual(vo.action, "start")
         self.assertEqual(vo.wake_word, "skylin")
         self.assertTrue(vo.auto_dispatch)
+
+        vcal = parser.parse_args(["voice", "calibrate", "--duration", "1.5", "--no-apply", "--persist"])
+        self.assertEqual(vcal.action, "calibrate")
+        self.assertEqual(vcal.duration, 1.5)
+        self.assertTrue(vcal.no_apply)
+        self.assertTrue(vcal.persist)
+
+        vcfg = parser.parse_args(["voice", "configure", "--mode", "hybrid", "--include-audio", "always"])
+        self.assertEqual(vcfg.action, "configure")
+        self.assertEqual(vcfg.mode, "hybrid")
+        self.assertEqual(vcfg.include_audio, "always")
+
+        vres = parser.parse_args(
+            ["voice", "resolve", "--id", "v-123", "--transcript", "hi", "--intent", "greet", "--tool", "status", "--execute"]
+        )
+        self.assertEqual(vres.action, "resolve")
+        self.assertEqual(vres.utterance_id, "v-123")
+        self.assertEqual(vres.transcript, "hi")
+        self.assertEqual(vres.intent, "greet")
+        self.assertEqual(vres.tool, "status")
+        self.assertTrue(vres.execute)
 
 
 class TestPerformanceOptimizations(unittest.TestCase):

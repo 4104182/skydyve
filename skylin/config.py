@@ -88,6 +88,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "userIdleThresholdMs": 2000,
     "yieldWaitSeconds": 0.8,
     "voiceReminderEnabled": True,
+    "voiceMode": "agent",
+    "voiceIncludeAudio": "auto",
     "voiceWakeWord": None,
     "voiceEnergyThreshold": 450,
     "voiceSilenceSeconds": 1.2,

@@ -126,6 +126,15 @@ def compute_tool_timeout(
         return max(default, float(params.get("timeout", 300.0)) + 15.0)
     if name == "wait_for":
         return max(default, float(params.get("timeout", 10.0)) + 15.0)
+    if name == "voice":
+        action = str(params.get("action") or "status").lower().replace("-", "_")
+        if action == "listen":
+            return max(
+                default,
+                float(params.get("timeout", 8.0)) + float(params.get("maxDuration", 15.0)) + 20.0,
+            )
+        if action == "calibrate":
+            return max(default, float(params.get("duration", 2.0)) + 15.0)
     if name == "run_steps":
         steps = params.get("steps") or []
         total = 120.0

@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from skylin.config import VOICE_DIR, ensure_dirs, load_settings
+from skylin.config import VOICE_DIR, ensure_dirs, load_settings, save_settings
 
 SAMPLE_RATE = 16000
 CHANNELS = 1
@@ -30,6 +30,51 @@ CHUNK_MS = 100
 CHUNK_BYTES = int(SAMPLE_RATE * SAMPLE_WIDTH * CHANNELS * (CHUNK_MS / 1000.0))  # 3200 bytes
 MAX_SAVED_CLIPS = 20
 MAX_INBOX_ITEMS = 50
+VALID_VOICE_MODES = ("agent", "hybrid", "local")
+VALID_INCLUDE_AUDIO = ("auto", "always", "never")
+_UNSET = object()
+
+
+def _normalize_include_audio(value: Any) -> str:
+    if value is None:
+        return "auto"
+    if isinstance(value, bool):
+        return "always" if value else "never"
+    norm = str(value).strip().lower()
+    if norm in VALID_INCLUDE_AUDIO:
+        return norm
+    raise ValueError(f"Invalid includeAudio value {value!r}; expected one of {VALID_INCLUDE_AUDIO}.")
+
+
+def _compute_suggested_threshold(noise_floor: float, peak_noise: float = 0.0, default: float = 450.0) -> float:
+    if noise_floor <= 0 and peak_noise <= 0:
+        return float(default)
+    candidate = max(peak_noise * 1.6, noise_floor * 2.5, noise_floor + 150.0)
+    return round(max(200.0, min(2500.0, candidate)), 1)
+
+
+def _build_optimization_hints(
+    *,
+    noise_floor: float,
+    avg_speech: float,
+    peak_rms: float,
+    clipped: bool,
+    threshold: float,
+    suggested_threshold: float,
+) -> list[str]:
+    hints: list[str] = []
+    if clipped or peak_rms >= 31000.0:
+        hints.append("Audio clipped (peakRms >= 31000); ask user to lower mic input gain.")
+    if noise_floor > 0 and noise_floor >= threshold * 0.8:
+        hints.append(
+            f"Ambient noise ({noise_floor} RMS) is close to energyThreshold ({threshold}); "
+            f"call voice configure with energyThreshold={suggested_threshold}."
+        )
+    if avg_speech > 0 and avg_speech < threshold * 1.3:
+        hints.append(
+            "Speech level is close to threshold; consider lowering energyThreshold or running voice calibrate."
+        )
+    return hints
 
 
 def _utc_now() -> str:
@@ -170,6 +215,8 @@ def record_utterance(
     waited_chunks = 0
     speech_chunks = 0
     peak_rms = 0.0
+    noise_rms_samples: list[float] = []
+    speech_rms_samples: list[float] = []
 
     try:
         while True:
@@ -190,7 +237,9 @@ def record_utterance(
                     pre_roll.clear()
                     speech_chunks = 1
                     silence_chunks = 0
+                    speech_rms_samples.append(rms)
                 else:
+                    noise_rms_samples.append(rms)
                     waited_chunks += 1
                     if waited_chunks >= max_wait_chunks:
                         break
@@ -203,6 +252,7 @@ def record_utterance(
                         break
                 else:
                     silence_chunks = 0
+                    speech_rms_samples.append(rms)
                 if speech_chunks >= max_speech_chunks:
                     break
     finally:
@@ -217,14 +267,30 @@ def record_utterance(
                 except OSError:
                     pass
 
+    noise_floor = round(sum(noise_rms_samples) / len(noise_rms_samples), 1) if noise_rms_samples else 0.0
+    avg_speech = round(sum(speech_rms_samples) / len(speech_rms_samples), 1) if speech_rms_samples else 0.0
+    clipped = bool(peak_rms >= 31000.0)
+    suggested_threshold = (
+        _compute_suggested_threshold(noise_floor, default=float(energy_threshold))
+        if noise_floor > 0
+        else float(energy_threshold)
+    )
+    telemetry = {
+        "peakRms": round(peak_rms, 1),
+        "noiseFloorRms": noise_floor,
+        "avgSpeechRms": avg_speech,
+        "clipped": clipped,
+        "suggestedThreshold": suggested_threshold,
+    }
+
     if not speech_started or not frames:
         return {
             "ok": True,
             "speechDetected": False,
             "audioPath": None,
             "durationMs": 0,
-            "peakRms": round(peak_rms, 1),
             "recorder": rec_name,
+            **telemetry,
         }
 
     pcm_data = b"".join(frames)
@@ -245,8 +311,73 @@ def record_utterance(
         "speechDetected": True,
         "audioPath": str(target),
         "durationMs": duration_ms,
-        "peakRms": round(peak_rms, 1),
         "recorder": rec_name,
+        **telemetry,
+    }
+
+
+def calibrate_microphone(
+    *,
+    duration: float = 2.0,
+    recorder: str | None = None,
+    pcm_stream: Any = None,
+) -> dict[str, Any]:
+    """Sample ambient microphone noise and recommend a VAD energyThreshold."""
+    if pcm_stream is None:
+        rec_name = recorder or detect_audio_recorder()
+        if not rec_name:
+            return {
+                "ok": False,
+                "backgroundSafe": True,
+                "error": "No microphone recorder found (tried pw-record, arecord, ffmpeg).",
+            }
+    else:
+        rec_name = recorder or "stream"
+
+    clamped = max(0.3, min(10.0, float(duration)))
+    target_chunks = max(3, int(round(clamped * 1000.0 / CHUNK_MS)))
+
+    proc: subprocess.Popen[bytes] | None = None
+    stream = pcm_stream
+    if stream is None:
+        proc = subprocess.Popen(
+            _recorder_argv(rec_name),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        stream = proc.stdout
+
+    samples: list[float] = []
+    try:
+        for _ in range(target_chunks):
+            chunk = stream.read(CHUNK_BYTES)
+            if not chunk:
+                break
+            samples.append(compute_rms_s16le(chunk))
+    finally:
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except (subprocess.TimeoutExpired, OSError):
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except OSError:
+                    pass
+
+    ambient = round(sum(samples) / len(samples), 1) if samples else 0.0
+    peak_noise = round(max(samples), 1) if samples else 0.0
+    recommended = _compute_suggested_threshold(ambient, peak_noise=peak_noise, default=450.0)
+    return {
+        "ok": True,
+        "backgroundSafe": True,
+        "recorder": rec_name,
+        "durationMs": len(samples) * CHUNK_MS,
+        "ambientRms": ambient,
+        "peakNoiseRms": peak_noise,
+        "recommendedThreshold": recommended,
     }
 
 
@@ -578,32 +709,47 @@ class VoiceManager:
         memory: Any = None,
         recorder_fn: Callable[..., dict[str, Any]] | None = None,
         transcribe_fn: Callable[..., dict[str, Any]] | None = None,
+        calibrate_fn: Callable[..., dict[str, Any]] | None = None,
+        settings_path: Path | None = None,
         which: Callable[[str], str | None] = shutil.which,
     ) -> None:
-        settings = load_settings()
+        self._settings_path = settings_path
+        settings = load_settings(settings_path)
         self._dispatcher = dispatcher
         self._memory = memory
         self._recorder_fn = recorder_fn or record_utterance
         self._transcribe_fn = transcribe_fn or transcribe_wav
+        self._calibrate_fn = calibrate_fn or calibrate_microphone
         self._which = which
         self._lock = threading.RLock()
         self._inbox: deque[dict[str, Any]] = deque(maxlen=MAX_INBOX_ITEMS)
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._listening = False
+        raw_mode = str(settings.get("voiceMode") or "agent").strip().lower()
+        self._mode: str = raw_mode if raw_mode in VALID_VOICE_MODES else "agent"
+        try:
+            self._include_audio: str = _normalize_include_audio(settings.get("voiceIncludeAudio", "auto"))
+        except ValueError:
+            self._include_audio = "auto"
         self._wake_word: str | None = settings.get("voiceWakeWord")
         self._auto_dispatch: bool = bool(settings.get("voiceAutoDispatch", False))
         self._energy_threshold: float = float(settings.get("voiceEnergyThreshold", 450))
         self._silence_seconds: float = float(settings.get("voiceSilenceSeconds", 1.2))
         self._max_duration: float = float(settings.get("voiceMaxDurationSeconds", 15.0))
         self._stt_command: str | None = settings.get("voiceSttCommand")
+        self._stt_url: str | None = None
         self._reminder_enabled: bool = bool(settings.get("voiceReminderEnabled", True))
         self._last_error: str | None = None
         self._last_heard: dict[str, Any] | None = None
 
     def status(self) -> dict[str, Any]:
         rec = detect_audio_recorder(which=self._which)
-        stt = detect_stt_backends(which=self._which, stt_command=self._stt_command)
+        stt = detect_stt_backends(
+            which=self._which,
+            stt_command=self._stt_command,
+            stt_url=self._stt_url,
+        )
         with self._lock:
             return {
                 "ok": True,
@@ -611,6 +757,13 @@ class VoiceManager:
                 "available": rec is not None,
                 "recorder": rec,
                 "stt": stt,
+                "mode": self._mode,
+                "agentPowered": self._mode in ("agent", "hybrid") or not stt["hasLocalTextStt"],
+                "includeAudio": self._include_audio,
+                "energyThreshold": self._energy_threshold,
+                "silenceSeconds": self._silence_seconds,
+                "maxDuration": self._max_duration,
+                "sttCommand": self._stt_command,
                 "listening": self._listening,
                 "wakeWord": self._wake_word,
                 "autoDispatch": self._auto_dispatch,
@@ -629,9 +782,16 @@ class VoiceManager:
         duration_ms: int = 0,
         auto_dispatch: bool | None = None,
         wake_word: str | None = None,
+        acoustic: dict[str, Any] | None = None,
+        include_audio: str | None = None,
     ) -> dict[str, Any]:
         use_wake = self._wake_word if wake_word is None else wake_word
-        do_exec = self._auto_dispatch if auto_dispatch is None else bool(auto_dispatch)
+        use_include = _normalize_include_audio(include_audio) if include_audio is not None else self._include_audio
+        if self._mode == "agent":
+            do_exec = bool(auto_dispatch) if auto_dispatch is not None else False
+        else:
+            do_exec = self._auto_dispatch if auto_dispatch is None else bool(auto_dispatch)
+
         entry: dict[str, Any] = {
             "id": f"v-{uuid.uuid4().hex[:8]}",
             "ts": _utc_now(),
@@ -639,7 +799,21 @@ class VoiceManager:
             "transcript": transcript,
             "audioPath": audio_path,
             "durationMs": duration_ms,
+            "includeAudio": use_include,
         }
+        if acoustic is not None:
+            entry["acoustic"] = acoustic
+            hints = _build_optimization_hints(
+                noise_floor=float(acoustic.get("noiseFloorRms", 0.0)),
+                avg_speech=float(acoustic.get("avgSpeechRms", 0.0)),
+                peak_rms=float(acoustic.get("peakRms", 0.0)),
+                clipped=bool(acoustic.get("clipped", False)),
+                threshold=self._energy_threshold,
+                suggested_threshold=float(acoustic.get("suggestedThreshold", self._energy_threshold)),
+            )
+        else:
+            hints = []
+
         if transcript:
             parsed = parse_voice_command(transcript, wake_word=use_wake)
             entry["parsed"] = parsed
@@ -651,7 +825,25 @@ class VoiceManager:
                     entry["executed"] = False
                     entry["error"] = str(exc)
         else:
-            entry["parsed"] = {"kind": "audio_only", "audioPath": audio_path}
+            parsed = {"kind": "audio_only", "audioPath": audio_path}
+            entry["parsed"] = parsed
+
+        entry["agentHandoff"] = {
+            "mode": self._mode,
+            "needsTranscription": transcript is None,
+            "needsInterpretation": (transcript is None)
+            or (self._mode == "agent")
+            or (parsed.get("kind") == "agent_prompt"),
+            "optimizationHints": hints,
+            "recommendedFlow": (
+                "Listen to the attached MCP audio block or read audioPath, interpret the user's "
+                "intent with memory + desktop/browser context, execute background-first SkyLin tools, "
+                "and call voice { action: 'resolve', id, transcript, intent } to log the utterance."
+                if transcript is None
+                else "Interpret the transcript with memory + desktop/browser context, execute "
+                "background-first SkyLin tools, and optionally tune VAD via voice configure."
+            ),
+        }
 
         with self._lock:
             self._last_heard = entry
@@ -668,27 +860,40 @@ class VoiceManager:
         auto_dispatch: bool | None = None,
         wake_word: str | None = None,
         keep_audio: bool = True,
+        include_audio: str | None = None,
     ) -> dict[str, Any]:
-        """Record one spoken utterance on demand, transcribe (or return audioPath), and optionally execute."""
+        """Record one spoken utterance on demand, transcribe (or return audioPath), and hand off to agent."""
+        use_include = _normalize_include_audio(include_audio) if include_audio is not None else self._include_audio
+        use_threshold = float(energy_threshold if energy_threshold is not None else self._energy_threshold)
         rec = self._recorder_fn(
             timeout=float(timeout),
             max_duration=float(max_duration if max_duration is not None else self._max_duration),
             silence_seconds=float(silence_seconds if silence_seconds is not None else self._silence_seconds),
-            energy_threshold=float(energy_threshold if energy_threshold is not None else self._energy_threshold),
+            energy_threshold=use_threshold,
             stop_event=self._stop_event,
         )
         if not rec.get("ok"):
             return {"ok": False, "backgroundSafe": True, "error": rec.get("error", "Recording failed")}
+
+        acoustic = {
+            "peakRms": rec.get("peakRms", 0.0),
+            "noiseFloorRms": rec.get("noiseFloorRms", 0.0),
+            "avgSpeechRms": rec.get("avgSpeechRms", 0.0),
+            "clipped": bool(rec.get("clipped", False)),
+            "suggestedThreshold": rec.get("suggestedThreshold", use_threshold),
+        }
         if not rec.get("speechDetected"):
             return {
                 "ok": True,
                 "backgroundSafe": True,
                 "speechDetected": False,
+                "includeAudio": use_include,
+                "acoustic": acoustic,
                 "message": "No speech detected before timeout.",
             }
 
         audio_path = rec.get("audioPath")
-        stt = self._transcribe_fn(audio_path, stt_command=self._stt_command)
+        stt = self._transcribe_fn(audio_path, stt_command=self._stt_command, stt_url=self._stt_url)
         transcript = stt.get("transcript")
         engine = str(stt.get("engine") or "audio-only")
         if transcript and not keep_audio and audio_path:
@@ -705,6 +910,8 @@ class VoiceManager:
             duration_ms=int(rec.get("durationMs", 0)),
             auto_dispatch=auto_dispatch,
             wake_word=wake_word,
+            acoustic=acoustic,
+            include_audio=use_include,
         )
         out: dict[str, Any] = {
             "ok": True,
@@ -717,6 +924,200 @@ class VoiceManager:
         if stt.get("warning"):
             out["warning"] = stt["warning"]
         return out
+
+    def calibrate(
+        self,
+        *,
+        duration: float = 2.0,
+        apply: bool = True,
+        persist: bool = False,
+        recorder_fn: Callable[..., dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Measure ambient room noise and optionally apply/persist the recommended VAD threshold."""
+        fn = recorder_fn or self._calibrate_fn
+        res = fn(duration=float(duration))
+        if not res.get("ok"):
+            return {"ok": False, "backgroundSafe": True, "error": res.get("error", "Calibration failed")}
+
+        with self._lock:
+            prev = self._energy_threshold
+            if apply and res.get("recommendedThreshold") is not None:
+                self._energy_threshold = float(res["recommendedThreshold"])
+            current = self._energy_threshold
+
+        persisted = False
+        if persist and apply:
+            settings = load_settings(self._settings_path)
+            settings["voiceEnergyThreshold"] = current
+            save_settings(settings, path=self._settings_path)
+            persisted = True
+
+        return {
+            **res,
+            "previousThreshold": prev,
+            "energyThreshold": current,
+            "applied": bool(apply),
+            "persisted": persisted,
+        }
+
+    def configure(
+        self,
+        *,
+        mode: str | None = None,
+        energy_threshold: float | None = None,
+        silence_seconds: float | None = None,
+        max_duration: float | None = None,
+        wake_word: Any = _UNSET,
+        auto_dispatch: bool | None = None,
+        stt_command: Any = _UNSET,
+        stt_url: Any = _UNSET,
+        include_audio: Any = None,
+        reminder_enabled: bool | None = None,
+        persist: bool = False,
+    ) -> dict[str, Any]:
+        """Dynamically tune Voice Mode settings at runtime and optionally persist to settings.json."""
+        updates: dict[str, Any] = {}
+        with self._lock:
+            if mode is not None:
+                norm_mode = str(mode).strip().lower()
+                if norm_mode not in VALID_VOICE_MODES:
+                    raise ValueError(f"Invalid voice mode {mode!r}; expected one of {VALID_VOICE_MODES}.")
+                self._mode = norm_mode
+                updates["voiceMode"] = norm_mode
+            if energy_threshold is not None:
+                val = float(energy_threshold)
+                if val <= 0:
+                    raise ValueError("energyThreshold must be > 0.")
+                self._energy_threshold = val
+                updates["voiceEnergyThreshold"] = val
+            if silence_seconds is not None:
+                val = float(silence_seconds)
+                if val < 0.2:
+                    raise ValueError("silenceSeconds must be >= 0.2.")
+                self._silence_seconds = val
+                updates["voiceSilenceSeconds"] = val
+            if max_duration is not None:
+                val = float(max_duration)
+                if val < 1.0:
+                    raise ValueError("maxDuration must be >= 1.0.")
+                self._max_duration = val
+                updates["voiceMaxDurationSeconds"] = val
+            if wake_word is not _UNSET:
+                cleaned_ww = str(wake_word).strip() if wake_word is not None else ""
+                self._wake_word = cleaned_ww or None
+                updates["voiceWakeWord"] = self._wake_word
+            if auto_dispatch is not None:
+                self._auto_dispatch = bool(auto_dispatch)
+                updates["voiceAutoDispatch"] = self._auto_dispatch
+            if stt_command is not _UNSET:
+                cleaned_cmd = str(stt_command).strip() if stt_command is not None else ""
+                self._stt_command = cleaned_cmd or None
+                updates["voiceSttCommand"] = self._stt_command
+            if stt_url is not _UNSET:
+                cleaned_url = str(stt_url).strip() if stt_url is not None else ""
+                self._stt_url = cleaned_url or None
+            if include_audio is not None:
+                norm_inc = _normalize_include_audio(include_audio)
+                self._include_audio = norm_inc
+                updates["voiceIncludeAudio"] = norm_inc
+            if reminder_enabled is not None:
+                self._reminder_enabled = bool(reminder_enabled)
+                updates["voiceReminderEnabled"] = self._reminder_enabled
+
+        persisted = False
+        if persist and updates:
+            settings = load_settings(self._settings_path)
+            settings.update(updates)
+            save_settings(settings, path=self._settings_path)
+            persisted = True
+
+        return {**self.status(), "persisted": persisted}
+
+    def resolve(
+        self,
+        *,
+        utterance_id: str | None = None,
+        transcript: str | None = None,
+        intent: str | None = None,
+        tool: str | None = None,
+        args: dict[str, Any] | None = None,
+        execute: bool = False,
+        keep_audio: bool = True,
+    ) -> dict[str, Any]:
+        """Record the agent's transcription/intent for a captured utterance and optionally execute."""
+        with self._lock:
+            entry: dict[str, Any] | None = None
+            if utterance_id:
+                for item in self._inbox:
+                    if item.get("id") == utterance_id:
+                        entry = item
+                        break
+                if entry is None and isinstance(self._last_heard, dict) and self._last_heard.get("id") == utterance_id:
+                    entry = self._last_heard
+            if entry is None:
+                entry = {
+                    "id": utterance_id or f"v-{uuid.uuid4().hex[:8]}",
+                    "ts": _utc_now(),
+                    "engine": "agent",
+                    "transcript": None,
+                    "audioPath": None,
+                    "durationMs": 0,
+                }
+            if transcript is not None:
+                entry["transcript"] = str(transcript).strip()
+            if intent is not None:
+                entry["intent"] = str(intent).strip()
+            entry["resolvedBy"] = "agent"
+            entry["resolvedAt"] = _utc_now()
+
+            if not keep_audio and entry.get("audioPath"):
+                p = Path(str(entry["audioPath"]))
+                try:
+                    if p.exists():
+                        p.unlink()
+                    entry["audioDeleted"] = True
+                    entry["audioPath"] = None
+                except OSError:
+                    entry["audioDeleted"] = False
+
+            self._last_heard = entry
+
+        if self._memory is not None:
+            try:
+                self._memory.record(
+                    "voice.resolve",
+                    {
+                        "id": entry.get("id"),
+                        "transcript": entry.get("transcript"),
+                        "intent": intent,
+                        "tool": tool,
+                    },
+                    {"ok": True, "resolvedBy": "agent"},
+                    duration_ms=0.0,
+                )
+            except Exception:
+                pass
+
+        if execute and self._dispatcher is not None:
+            if tool:
+                try:
+                    entry["execution"] = self._dispatcher(str(tool), dict(args or {}))
+                    entry["executed"] = True
+                except Exception as exc:
+                    entry["executed"] = False
+                    entry["error"] = str(exc)
+            elif entry.get("transcript"):
+                parsed = parse_voice_command(str(entry["transcript"]), wake_word=None)
+                entry["parsed"] = parsed
+                if parsed.get("kind") == "tool":
+                    try:
+                        entry["execution"] = self._dispatcher(parsed["tool"], parsed.get("args") or {})
+                        entry["executed"] = True
+                    except Exception as exc:
+                        entry["executed"] = False
+                        entry["error"] = str(exc)
+
+        return {"ok": True, "backgroundSafe": True, **entry}
 
     def _listen_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -784,8 +1185,9 @@ class VoiceManager:
             "listening": False,
         }
 
-    def poll(self, *, limit: int = 20, clear: bool = True) -> dict[str, Any]:
+    def poll(self, *, limit: int = 20, clear: bool = True, include_audio: str | None = None) -> dict[str, Any]:
         """Read queued voice utterances/commands for the AI agent."""
+        use_include = _normalize_include_audio(include_audio) if include_audio is not None else self._include_audio
         n = max(1, min(MAX_INBOX_ITEMS, int(limit)))
         with self._lock:
             items = list(self._inbox)[-n:]
@@ -799,6 +1201,7 @@ class VoiceManager:
         return {
             "ok": True,
             "backgroundSafe": True,
+            "includeAudio": use_include,
             "items": items,
             "count": len(items),
             "remaining": remaining,

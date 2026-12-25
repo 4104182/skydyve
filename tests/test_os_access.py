@@ -5,10 +5,13 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from skylin.__main__ import _build_parser
+from skylin.memory import SessionMemory
 from skylin.a11y.snapshot import RefEntry
 from skylin.backends.base import BackendError
 from skylin.backends.uinput import (
@@ -172,42 +175,44 @@ class TestOsAccess(unittest.TestCase):
 
         # User is actively moving mouse (idle=50ms)
         busy_guard = UserPriorityGuard(idle_provider=lambda: 50, clock=FakeClock(), yield_wait_seconds=0.0)
-        engine = SkyLinEngine(fg_backend, user_guard=busy_guard, workspace=ws)
+        with tempfile.TemporaryDirectory() as tmp:
+            mem = SessionMemory(Path(tmp) / "h.jsonl", Path(tmp) / "s.json")
+            engine = SkyLinEngine(fg_backend, user_guard=busy_guard, workspace=ws, memory=mem)
 
-        node = _BgMockNode()
-        engine.snapshots.refs["w1"] = {
-            "e1": RefEntry(
-                ref="e1",
-                kind="atspi",
-                window_id="w1",
-                role="list item",
-                name="Row",
-                accessible=node,
-            )
-        }
-        engine.snapshots.last_window_id = "w1"
+            node = _BgMockNode()
+            engine.snapshots.refs["w1"] = {
+                "e1": RefEntry(
+                    ref="e1",
+                    kind="atspi",
+                    window_id="w1",
+                    role="list item",
+                    name="Row",
+                    accessible=node,
+                )
+            }
+            engine.snapshots.last_window_id = "w1"
 
-        sel = engine.dispatch("select", {"ref": "e1", "index": 2})
-        self.assertTrue(sel["ok"])
-        self.assertTrue(sel["backgroundSafe"])
-        self.assertEqual(node.selected, 2)
+            sel = engine.dispatch("select", {"ref": "e1", "index": 2})
+            self.assertTrue(sel["ok"])
+            self.assertTrue(sel["backgroundSafe"])
+            self.assertEqual(node.selected, 2)
 
-        val = engine.dispatch("set_value", {"ref": "e1", "value": 42.5})
-        self.assertTrue(val["ok"])
-        self.assertTrue(val["backgroundSafe"])
-        self.assertEqual(node.value, 42.5)
+            val = engine.dispatch("set_value", {"ref": "e1", "value": 42.5})
+            self.assertTrue(val["ok"])
+            self.assertTrue(val["backgroundSafe"])
+            self.assertEqual(node.value, 42.5)
 
-        scr = engine.dispatch("scroll", {"ref": "e1"})
-        self.assertTrue(scr["ok"])
-        self.assertTrue(scr["backgroundSafe"])
-        self.assertTrue(node.scrolled)
+            scr = engine.dispatch("scroll", {"ref": "e1"})
+            self.assertTrue(scr["ok"])
+            self.assertTrue(scr["backgroundSafe"])
+            self.assertTrue(node.scrolled)
 
-        # Workspace pointer click also bypasses user_guard and leaves fg_backend untouched
-        ws_click = engine.dispatch("click", {"x": 250, "y": 300, "workspace": True})
-        self.assertTrue(ws_click["ok"])
-        self.assertTrue(ws_click["workspace"])
-        self.assertTrue(ws_click["backgroundSafe"])
-        self.assertEqual(len(fg_backend.calls), 0)
+            # Workspace pointer click also bypasses user_guard and leaves fg_backend untouched
+            ws_click = engine.dispatch("click", {"x": 250, "y": 300, "workspace": True})
+            self.assertTrue(ws_click["ok"])
+            self.assertTrue(ws_click["workspace"])
+            self.assertTrue(ws_click["backgroundSafe"])
+            self.assertEqual(len(fg_backend.calls), 0)
         self.assertGreaterEqual(len(ws_backend.calls), 1)
 
     def test_cli_parses_new_commands_and_flags(self) -> None:

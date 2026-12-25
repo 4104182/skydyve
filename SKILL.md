@@ -31,7 +31,12 @@ Before automating anything with SkyLin, check whether `skylin` MCP tools are alr
 
 - **Opt-in microphone only:** Never call `voice { action: "start" }` or open the microphone unless the user asks for voice input. SkyLin never launches an audio screen reader (`ScreenReaderEnabled` is never toggled).
 - **Zero interference:** All `voice` calls return `backgroundSafe: true` and never yield on mouse/keyboard activity.
-- **Audio-only fallback:** When no local STT engine (`whisper-cli`, `faster-whisper`, `pocketsphinx`, `SKYLIN_STT_CMD`, `SKYLIN_STT_URL`) is installed, `voice listen` returns `{ engine: "audio-only", audioPath, transcript: null }` — read/inspect the WAV directly if your model supports audio, or tell the user how to configure a local STT command.
+- **Agent-Powered & Agent-Optimized Voice Loop (default `mode: "agent"`):**
+  SkyLin is the thin, zero-dependency, background-safe capture layer (`pw-record`/`arecord`/`ffmpeg` + RMS VAD + acoustic telemetry). **You (the AI agent) power and optimize Voice Mode:**
+  1. When the user opts in, run `voice { action: "calibrate", apply: true }` if needed to match their microphone and room noise, or tune parameters with `voice { action: "configure", mode, energyThreshold, silenceSeconds, wakeWord, sttCommand, includeAudio, persist }`.
+  2. Capture speech with `voice { action: "listen" }` (push-to-talk) or `voice { action: "start" }` + `voice { action: "poll" }`.
+  3. Transcribe and understand the audio directly via the inline MCP `audio` block (`audio/wav` on MCP `2025-03-26+`) or by reading `audioPath` (or configuring a local/API STT via `voice configure`). Interpret natural language with `memory` + current desktop/browser state, execute background-first SkyLin tools, and log the resolution with `voice { action: "resolve", id, transcript, intent }` (add `tool`, `args`, `execute: true` when dispatching through SkyLin).
+  4. Watch `acoustic` and `agentHandoff.optimizationHints` (clipping, noise floor vs threshold) and proactively adjust VAD settings via `voice configure`.
 
 ## Background-First & Screenshot-Last Hierarchy
 
@@ -73,7 +78,7 @@ Before automating anything with SkyLin, check whether `skylin` MCP tools are alr
 | `status` | — | `skylin status` | Session, `mcp` setup, `memory`, `browser`, `voice`, `inputBackend`, workspace, AT-SPI2, OCR |
 | `memory` | `action` (`summary`\|`list`\|`set_task`\|`clear`), `limit`, `tool`, `window`, `task`, `note` | `skylin memory [action]` (`history` alias) | Persistent session memory & redacted 500-event action journal |
 | `browser` | `action`, `url`, `ref`, `selector`, `text`, `key`, `tabId`, `headed`, `port` | `skylin browser <action>` | Headless/background Chromium CDP control (`backgroundSafe: true`) |
-| `voice` | `action` (`status`\|`listen`\|`start`\|`stop`\|`poll`\|`command`), `text`, `wakeWord`, `autoDispatch` | `skylin voice [action]` | Opt-in hands-free voice input & safe background command routing |
+| `voice` | `action` (`status`\|`listen`\|`start`\|`stop`\|`poll`\|`command`\|`calibrate`\|`configure`\|`resolve`), `mode`, `id`, `transcript`, `intent`, `tool`, `args`, `includeAudio`, `energyThreshold`, `persist` | `skylin voice [action]` | Agent-powered opt-in voice input, telemetry, calibration & routing |
 | `windows` | `action`, `window`, `workspace` | `skylin windows [action] [window]` | List windows (`/proc` + `inWorkspace`), or focus/close/minimize/maximize |
 | `launch` | `target`, `args`, `background` | `skylin launch [--background] <target>` | Launch app with a11y flags (optionally in isolated Xvfb workspace) |
 | `actions` | `action` (`list`\|`invoke`\|`mpris`), `window`, `name`, `scope`, `param` | `skylin actions [list\|invoke\|mpris]` | Background-safe D-Bus `org.gtk.Actions` & `MPRIS` control |

@@ -14,6 +14,7 @@ from skylin.protocol import DaemonClient, compute_tool_timeout, send_request
 from skylin.tools import TOOL_SCHEMAS
 
 SKILL_URI = "skill://skylin/SKILL.md"
+MAX_INLINE_AUDIO_BYTES = 5 * 1024 * 1024
 SERVER_INSTRUCTIONS = (
     "SkyLin controls the user's real Linux desktop and headless background browsers. "
     "Read skill://skylin/SKILL.md first. Always prefer SkyLin MCP tools first (use the "
@@ -28,6 +29,10 @@ SERVER_INSTRUCTIONS = (
     "switch to background tools), (4) `screenshot` strictly as a last resort. "
     "Always remind the user that they can use SkyLin Voice Mode (`voice` tool or "
     "`skylin voice`) for hands-free simultaneous operation while using their mouse and keyboard. "
+    "You (the AI agent) power and optimize Voice Mode: `voice` captures audio plus acoustic "
+    "telemetry, and you transcribe via the attached MCP audio block or `audioPath`, interpret "
+    "intent with `memory` and desktop context, log via `voice { action: 'resolve' }`, and tune "
+    "VAD via `voice { action: 'calibrate' }` / `voice { action: 'configure' }`. "
     "Call `handoff` for sudo, passwords, 2FA, or human-only steps."
 )
 
@@ -43,7 +48,45 @@ def load_skill_markdown() -> str:
     return "# SkyLin\n\nLinux desktop automation MCP server.\n"
 
 
-def _format_tool_result(tool_name: str, result: Any) -> dict[str, Any]:
+def _resolve_include_audio_pref(value: Any) -> str:
+    if isinstance(value, bool):
+        return "always" if value else "never"
+    norm = str(value or "auto").strip().lower()
+    if norm in ("auto", "always", "never"):
+        return norm
+    return "auto"
+
+
+def _pick_voice_audio_path(result: dict[str, Any], pref: str) -> Path | None:
+    candidate: Any = None
+    if result.get("audioPath") and (pref == "always" or result.get("engine") == "audio-only"):
+        candidate = result.get("audioPath")
+    elif isinstance(result.get("items"), list):
+        for item in reversed(result["items"]):
+            if not isinstance(item, dict) or not item.get("audioPath"):
+                continue
+            if pref == "always" or (item.get("engine") == "audio-only" and not item.get("resolvedBy")):
+                candidate = item.get("audioPath")
+                break
+    if not candidate:
+        return None
+    wav_path = Path(str(candidate))
+    if not wav_path.is_file() or wav_path.suffix.lower() != ".wav":
+        return None
+    try:
+        if wav_path.stat().st_size > MAX_INLINE_AUDIO_BYTES:
+            return None
+    except OSError:
+        return None
+    return wav_path
+
+
+def _format_tool_result(
+    tool_name: str,
+    result: Any,
+    *,
+    protocol_version: str = "2024-11-05",
+) -> dict[str, Any]:
     content: list[dict[str, Any]] = []
     if tool_name in ("screenshot", "browser") and isinstance(result, dict) and result.get("path"):
         img_path = Path(result["path"])
@@ -56,6 +99,20 @@ def _format_tool_result(tool_name: str, result: Any) -> dict[str, Any]:
                     "mimeType": "image/png",
                 }
             )
+    if tool_name == "voice" and isinstance(result, dict):
+        pref = _resolve_include_audio_pref(result.get("includeAudio", "auto"))
+        wants_audio = pref == "always" or (pref == "auto" and str(protocol_version) >= "2025-03-26")
+        if wants_audio:
+            wav_path = _pick_voice_audio_path(result, pref)
+            if wav_path is not None:
+                encoded = base64.b64encode(wav_path.read_bytes()).decode("ascii")
+                content.append(
+                    {
+                        "type": "audio",
+                        "data": encoded,
+                        "mimeType": "audio/wav",
+                    }
+                )
     if tool_name == "snapshot" and isinstance(result, dict) and "text" in result:
         content.append({"type": "text", "text": result["text"]})
     else:
@@ -66,6 +123,8 @@ def _format_tool_result(tool_name: str, result: Any) -> dict[str, Any]:
 def handle_message(
     msg: dict[str, Any],
     dispatcher: Callable[[str, dict[str, Any]], Any] | None = None,
+    *,
+    protocol_version: str = "2024-11-05",
 ) -> dict[str, Any] | None:
     """Handle one MCP JSON-RPC 2.0 message and return a response dict (or None for notifications)."""
     method = msg.get("method", "")
@@ -156,7 +215,7 @@ def handle_message(
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,
-                "result": _format_tool_result(tool_name, res),
+                "result": _format_tool_result(tool_name, res, protocol_version=protocol_version),
             }
         except Exception as exc:
             return {
@@ -199,6 +258,7 @@ def run_stdio_server(
 
         active_dispatcher = _dispatch
 
+    negotiated_protocol = "2024-11-05"
     try:
         for line in reader:
             raw = line.strip()
@@ -215,7 +275,18 @@ def run_stdio_server(
                 writer.write(json.dumps(err_resp) + "\n")
                 writer.flush()
                 continue
-            resp = handle_message(msg, dispatcher=active_dispatcher)
+            resp = handle_message(
+                msg,
+                dispatcher=active_dispatcher,
+                protocol_version=negotiated_protocol,
+            )
+            if (
+                msg.get("method") == "initialize"
+                and isinstance(resp, dict)
+                and isinstance(resp.get("result"), dict)
+                and resp["result"].get("protocolVersion")
+            ):
+                negotiated_protocol = str(resp["result"]["protocolVersion"])
             if resp is not None:
                 writer.write(json.dumps(resp) + "\n")
                 writer.flush()
