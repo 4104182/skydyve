@@ -1,6 +1,6 @@
 # SkyLin
 
-**SkyLin** (pronounced *skyline*) is a lightweight Linux desktop automation CLI, background daemon, and MCP server that lets AI agents **see, understand, and navigate** a real Linux/Ubuntu desktop on **Wayland** and **X11** — with zero external pip dependencies.
+**SkyLin** (pronounced _skyline_) is a lightweight Linux desktop automation CLI, background daemon, and MCP server that lets AI agents **see, understand, and navigate** a real Linux/Ubuntu desktop on **Wayland** and **X11** — with zero external pip dependencies.
 
 ## Install
 
@@ -14,33 +14,22 @@ curl -fsSL https://raw.githubusercontent.com/MO3-Labs/skylin/main/install.sh | b
 curl -fsSL https://raw.githubusercontent.com/MO3-Labs/skylin/main/install.sh | bash -s -- -y
 ```
 
-While this repository is private, install with GitHub CLI or clone first:
-
-```bash
-gh api repos/MO3-Labs/skylin/contents/install.sh -H "Accept: application/vnd.github.raw" | bash -s -- -y
-
-# or:
-git clone https://github.com/MO3-Labs/skylin.git
-cd skylin
-./install.sh -y
-```
-
 ### Installer Flags
 
-| Flag | Description |
-| --- | --- |
-| `-y`, `--yes` | Skip confirmation prompts (agent-friendly). |
-| `--non-interactive` | Never prompt for `sudo` password (uses `sudo -n`) or GUI pairing; fails fast with manual commands if `sudo` is needed. |
-| `--no-deps` | Check dependencies only; do not invoke the system package manager. |
-| `--no-ocr-deps` | Skip auto-installing optional `tesseract-ocr` / `tesseract`. |
-| `--no-a11y` | Skip session-wide accessibility setup (`gsettings`, `environment.d`, D-Bus). |
-| `--no-pair` | Skip interactive Wayland portal pairing during install (run `skylin pair` later). |
-| `--no-skills` | Skip installing global `SKILL.md` files. |
-| `--no-modify-path` | Do not append `~/.local/bin` to shell profiles (`~/.bashrc`, `~/.zshrc`, `~/.profile`). |
-| `-a`, `--agent <name>` | Configure only the named agent(s) (repeatable: `gemini`, `claude`, `cursor`, `opencode`, `codex`). |
-| `--dir <path>` | Custom checkout directory for remote installs (default: `${XDG_DATA_HOME:-~/.local/share}/skylin/app`). |
-| `--repo <url>` | Custom git repository URL for remote installs. |
-| `--ref <branch\|tag>` | Git branch or tag to install (default: `main`). |
+| Flag                   | Description                                                                                                            |
+| ---------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `-y`, `--yes`          | Skip confirmation prompts (agent-friendly).                                                                            |
+| `--non-interactive`    | Never prompt for `sudo` password (uses `sudo -n`) or GUI pairing; fails fast with manual commands if `sudo` is needed. |
+| `--no-deps`            | Check dependencies only; do not invoke the system package manager.                                                     |
+| `--no-ocr-deps`        | Skip auto-installing optional `tesseract-ocr` / `tesseract`.                                                           |
+| `--no-a11y`            | Skip session-wide accessibility setup (`gsettings`, `environment.d`, D-Bus).                                           |
+| `--no-pair`            | Skip interactive Wayland portal pairing during install (run `skylin pair` later).                                      |
+| `--no-skills`          | Skip installing global `SKILL.md` files.                                                                               |
+| `--no-modify-path`     | Do not append `~/.local/bin` to shell profiles (`~/.bashrc`, `~/.zshrc`, `~/.profile`).                                |
+| `-a`, `--agent <name>` | Configure only the named agent(s) (repeatable: `gemini`, `claude`, `cursor`, `opencode`, `codex`).                     |
+| `--dir <path>`         | Custom checkout directory for remote installs (default: `${XDG_DATA_HOME:-~/.local/share}/skylin/app`).                |
+| `--repo <url>`         | Custom git repository URL for remote installs.                                                                         |
+| `--ref <branch\|tag>`  | Git branch or tag to install (default: `main`).                                                                        |
 
 > When `git` is missing and cannot be bootstrapped, `install.sh` falls back to downloading the archive tarball via `curl` + `tar`.
 
@@ -90,6 +79,7 @@ Your input and output always come first:
    - Codex (`~/.codex/config.toml`)
 
    MCP gives agents typed tool schemas, native PNG image blocks from `screenshot`, and the `skill://skylin/SKILL.md` resource.
+
 2. **Global skill files (CLI fallback & skill discovery):** Installs [SKILL.md](SKILL.md) to `~/.agents/skills/skylin/SKILL.md` and every detected agent's global skills directory (`~/.gemini/skills/`, `~/.claude/skills/`, `~/.codex/skills/`, `~/.cursor/skills/`, `~/.config/opencode/skills/`).
 
 Manual MCP entry:
@@ -141,25 +131,25 @@ Every tool subcommand also accepts `--json '<object>'` and `--json-out`.
 
 ### Tool Reference
 
-| Tool | Purpose |
-| --- | --- |
-| `status` | Session type, daemon, AT-SPI2, D-Bus status, OCR, user idle, portal pairing, active window |
-| `windows` | List windows (`w1`, `w2`, ...) with `/proc/<pid>` info, or `focus`/`close`/`minimize`/`maximize` |
-| `launch` | Launch `.desktop` app, command, file, or URL with accessibility flags enabled |
-| `snapshot` | Compact semantic UI outline (`e*`) with auto Chromium wake-up and auto/forced OCR (`o*`) |
-| `click` | Click `e*` ref (AT-SPI2 → pointer → focus+Enter), `o*` OCR ref, or `(x, y)` |
-| `fill` | Fill an input ref (`EditableText` → focus + `Ctrl+A` + type or clipboard-safe paste) |
-| `type` | Type literal text (or paste with previous clipboard preserved) |
-| `press` | Press a key or shortcut (`Return`, `Escape`, `Control+S`, `Alt+Tab`, `Super`) |
-| `hover` | Move pointer to a coordinate-valid ref or `(x, y)` |
-| `drag` | Drag and drop between refs or coordinates |
-| `scroll` | Scroll horizontally/vertically at optional ref or `(x, y)` |
-| `screenshot` | Capture PNG with optional `--region`, `--max-width`, `--grid`, `--labels` |
-| `screenshot_diff` | Compare fresh capture against a baseline PNG |
-| `wait_for` | Stateless polling for `text`, `textGone`, `window`, `app`, or `ref` |
-| `clipboard` | `get`, `set`, or `copy_focused` (`Ctrl+C` + read) |
-| `handoff` | Notify user (`Continue` button / `skylin resume`) and wait |
-| `run_steps` | Execute ordered `{tool, args}` steps sequentially, stopping on error or user yield |
+| Tool              | Purpose                                                                                          |
+| ----------------- | ------------------------------------------------------------------------------------------------ |
+| `status`          | Session type, daemon, AT-SPI2, D-Bus status, OCR, user idle, portal pairing, active window       |
+| `windows`         | List windows (`w1`, `w2`, ...) with `/proc/<pid>` info, or `focus`/`close`/`minimize`/`maximize` |
+| `launch`          | Launch `.desktop` app, command, file, or URL with accessibility flags enabled                    |
+| `snapshot`        | Compact semantic UI outline (`e*`) with auto Chromium wake-up and auto/forced OCR (`o*`)         |
+| `click`           | Click `e*` ref (AT-SPI2 → pointer → focus+Enter), `o*` OCR ref, or `(x, y)`                      |
+| `fill`            | Fill an input ref (`EditableText` → focus + `Ctrl+A` + type or clipboard-safe paste)             |
+| `type`            | Type literal text (or paste with previous clipboard preserved)                                   |
+| `press`           | Press a key or shortcut (`Return`, `Escape`, `Control+S`, `Alt+Tab`, `Super`)                    |
+| `hover`           | Move pointer to a coordinate-valid ref or `(x, y)`                                               |
+| `drag`            | Drag and drop between refs or coordinates                                                        |
+| `scroll`          | Scroll horizontally/vertically at optional ref or `(x, y)`                                       |
+| `screenshot`      | Capture PNG with optional `--region`, `--max-width`, `--grid`, `--labels`                        |
+| `screenshot_diff` | Compare fresh capture against a baseline PNG                                                     |
+| `wait_for`        | Stateless polling for `text`, `textGone`, `window`, `app`, or `ref`                              |
+| `clipboard`       | `get`, `set`, or `copy_focused` (`Ctrl+C` + read)                                                |
+| `handoff`         | Notify user (`Continue` button / `skylin resume`) and wait                                       |
+| `run_steps`       | Execute ordered `{tool, args}` steps sequentially, stopping on error or user yield               |
 
 ### Lifecycle Commands
 
