@@ -1,0 +1,138 @@
+"""Background SkyLin daemon hosting the GLib MainLoop, portal session, and Unix socket RPC."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import socketserver
+import threading
+from typing import Any
+
+from skylin.a11y.tree import enable_dbus_a11y_status
+from skylin.backends import create_backend
+from skylin.config import PID_PATH, SOCKET_PATH, ensure_dirs, load_settings
+from skylin.tools import SkyLinEngine
+
+try:
+    import gi
+
+    gi.require_version("GLib", "2.0")
+    from gi.repository import GLib
+except Exception:  # pragma: no cover
+    GLib = None
+
+
+class _UnixJSONRPCServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class SkyLinDaemon:
+    """Runs the persistent desktop automation daemon."""
+
+    def __init__(self) -> None:
+        self.backend = create_backend()
+        self.engine = SkyLinEngine(self.backend)
+        self._loop: Any = GLib.MainLoop() if GLib is not None else None
+        self._stop_event = threading.Event()
+        self._server: _UnixJSONRPCServer | None = None
+
+    def _handle_rpc(self, method: str, params: dict[str, Any]) -> Any:
+        if method == "ping":
+            return {"pong": True}
+        if method == "tool":
+            name = str(params["name"])
+            args = params.get("args") or {}
+            return self.engine.dispatch(name, args)
+        if method == "pair":
+            return self.backend.connect(interactive=True)
+        if method == "resume":
+            return self.engine.resume_handoff(params.get("id"))
+        if method == "shutdown":
+            threading.Timer(0.1, self.stop).start()
+            return {"stopping": True}
+        raise ValueError(f"Unknown RPC method: {method!r}")
+
+    def stop(self) -> None:
+        if self._stop_event.is_set():
+            return
+        self._stop_event.set()
+        if self._server is not None:
+            threading.Thread(target=self._server.shutdown, daemon=True).start()
+        if self._loop is not None:
+            GLib.idle_add(self._loop.quit)
+
+    def serve_forever(self) -> None:
+        ensure_dirs()
+        settings = load_settings()
+        if settings.get("autoEnableA11y", True):
+            enable_dbus_a11y_status(enable=True, screen_reader=True)
+
+        # Silent reconnect only (never pop up a prompt on background start)
+        self.backend.connect(interactive=False)
+
+        if SOCKET_PATH.exists():
+            try:
+                SOCKET_PATH.unlink()
+            except OSError:
+                pass
+        PID_PATH.write_text(f"{os.getpid()}\n", encoding="utf-8")
+
+        daemon_ref = self
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self) -> None:
+                raw = self.rfile.readline()
+                if not raw:
+                    return
+                req_id = None
+                try:
+                    req = json.loads(raw.decode("utf-8"))
+                    req_id = req.get("id")
+                    method = str(req.get("method", ""))
+                    params = req.get("params") or {}
+                    result = daemon_ref._handle_rpc(method, params)
+                    resp = {"id": req_id, "result": result}
+                except Exception as exc:
+                    resp = {
+                        "id": req_id,
+                        "error": {"code": -32000, "message": str(exc)},
+                    }
+                self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
+                self.wfile.flush()
+
+        self._server = _UnixJSONRPCServer(str(SOCKET_PATH), Handler)
+        try:
+            os.chmod(SOCKET_PATH, 0o600)
+        except OSError:
+            pass
+
+        def _on_sig(_signum: int, _frame: Any) -> None:
+            self.stop()
+
+        signal.signal(signal.SIGTERM, _on_sig)
+        signal.signal(signal.SIGINT, _on_sig)
+
+        server_thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        server_thread.start()
+
+        try:
+            if self._loop is not None:
+                self._loop.run()
+            else:
+                self._stop_event.wait()
+        finally:
+            self.backend.disconnect()
+            if self._server is not None:
+                self._server.server_close()
+            for p in (SOCKET_PATH, PID_PATH):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+
+
+def run_daemon() -> None:
+    """Entry point for `skylin serve`."""
+    SkyLinDaemon().serve_forever()

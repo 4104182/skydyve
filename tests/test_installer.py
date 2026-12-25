@@ -1,0 +1,100 @@
+"""Unit tests for installer MCP config patching, environment.d drop-in, and launcher."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from skylin.installer import (
+    configure_agents,
+    install_a11y_session,
+    install_launcher,
+    unconfigure_agents,
+    uninstall_a11y_session,
+)
+
+
+class TestInstaller(unittest.TestCase):
+    def test_configure_and_unconfigure_agents_preserves_other_servers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            # Prepare existing agent configs
+            (home / ".gemini").mkdir(parents=True)
+            (home / ".gemini" / "settings.json").write_text(
+                json.dumps({"mcpServers": {"other": {"command": "other", "args": []}}}),
+                encoding="utf-8",
+            )
+            (home / ".cursor").mkdir(parents=True)
+            (home / ".cursor" / "mcp.json").write_text(
+                json.dumps({"mcpServers": {"keep": {"command": "keep"}}}),
+                encoding="utf-8",
+            )
+            (home / ".config" / "opencode").mkdir(parents=True)
+            (home / ".config" / "opencode" / "opencode.json").write_text(
+                json.dumps({"mcp": {"existing": {"type": "local", "command": ["x"]}}}),
+                encoding="utf-8",
+            )
+            (home / ".claude.json").write_text(
+                json.dumps({"mcpServers": {"otherClaude": {"command": "c"}}}),
+                encoding="utf-8",
+            )
+            (home / ".codex").mkdir(parents=True)
+            (home / ".codex" / "config.toml").write_text(
+                '[mcp_servers.existing]\ncommand = "foo"\nargs = ["bar"]\n',
+                encoding="utf-8",
+            )
+
+            configured = configure_agents("/home/u/.local/bin/skylin", home_dir=home)
+            self.assertEqual(set(configured), {"gemini", "claude", "cursor", "opencode", "codex"})
+
+            gemini = json.loads((home / ".gemini" / "settings.json").read_text(encoding="utf-8"))
+            self.assertIn("other", gemini["mcpServers"])
+            self.assertEqual(gemini["mcpServers"]["skylin"]["args"], ["mcp"])
+
+            opencode = json.loads((home / ".config" / "opencode" / "opencode.json").read_text(encoding="utf-8"))
+            self.assertIn("existing", opencode["mcp"])
+            self.assertTrue(opencode["mcp"]["skylin"]["enabled"])
+
+            codex = (home / ".codex" / "config.toml").read_text(encoding="utf-8")
+            self.assertIn("[mcp_servers.existing]", codex)
+            self.assertIn("[mcp_servers.skylin]", codex)
+
+            removed = unconfigure_agents(home_dir=home)
+            self.assertEqual(set(removed), {"gemini", "claude", "cursor", "opencode", "codex"})
+
+            gemini_after = json.loads((home / ".gemini" / "settings.json").read_text(encoding="utf-8"))
+            self.assertIn("other", gemini_after["mcpServers"])
+            self.assertNotIn("skylin", gemini_after["mcpServers"])
+
+            codex_after = (home / ".codex" / "config.toml").read_text(encoding="utf-8")
+            self.assertIn("[mcp_servers.existing]", codex_after)
+            self.assertNotIn("[mcp_servers.skylin]", codex_after)
+
+    def test_a11y_env_d_install_and_uninstall(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            drop_in = Path(tmp) / "environment.d" / "90-skylin-a11y.conf"
+            res = install_a11y_session(env_d_path=drop_in, apply_live=False)
+            self.assertTrue(res["envDWritten"])
+            text = drop_in.read_text(encoding="utf-8")
+            self.assertIn("QT_ACCESSIBILITY=1", text)
+            self.assertIn("ACCESSIBILITY_ENABLED=1", text)
+            self.assertIn("GTK_MODULES=gail:atk-bridge", text)
+
+            rm = uninstall_a11y_session(env_d_path=drop_in, apply_live=False)
+            self.assertTrue(rm["envDRemoved"])
+            self.assertFalse(drop_in.exists())
+
+    def test_install_launcher_executable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            launcher = install_launcher(bin_dir=bin_dir, repo_root=Path("/tmp/fake-skylin"))
+            self.assertTrue(launcher.exists())
+            self.assertTrue(os.access(launcher, os.X_OK))
+            self.assertIn("from skylin.__main__ import main", launcher.read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

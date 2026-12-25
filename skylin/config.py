@@ -1,0 +1,151 @@
+"""XDG paths, session detection, settings, and secure restore-token storage."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from pathlib import Path
+from typing import Any
+
+
+def _xdg_dir(env_var: str, fallback: Path) -> Path:
+    val = os.environ.get(env_var)
+    if val:
+        return Path(val) / "skylin"
+    return fallback / "skylin"
+
+
+CONFIG_DIR: Path = _xdg_dir("XDG_CONFIG_HOME", Path.home() / ".config")
+DATA_DIR: Path = _xdg_dir("XDG_DATA_HOME", Path.home() / ".local" / "share")
+
+
+def _runtime_dir() -> Path:
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        return Path(xdg) / "skylin"
+    return Path(tempfile.gettempdir()) / f"skylin-{os.getuid()}"
+
+
+RUNTIME_DIR: Path = _runtime_dir()
+
+SETTINGS_PATH: Path = CONFIG_DIR / "settings.json"
+RESTORE_TOKEN_PATH: Path = DATA_DIR / "restore-token"
+LOG_PATH: Path = DATA_DIR / "daemon.log"
+
+SOCKET_PATH: Path = RUNTIME_DIR / "skylin.sock"
+PID_PATH: Path = RUNTIME_DIR / "daemon.pid"
+SCREENSHOTS_DIR: Path = RUNTIME_DIR / "screenshots"
+
+ENV_D_PATH: Path = Path.home() / ".config" / "environment.d" / "90-skylin-a11y.conf"
+
+DEFAULT_A11Y_ENV: dict[str, str] = {
+    "QT_ACCESSIBILITY": "1",
+    "ACCESSIBILITY_ENABLED": "1",
+    "GTK_MODULES": "gail:atk-bridge",
+}
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "autoEnableA11y": True,
+    "defaultOcrMode": "auto",
+    "snapshotDepth": 10,
+    "snapshotMaxItems": 100,
+    "ocrMinConfidence": 45,
+}
+
+
+def ensure_dirs() -> None:
+    """Create SkyLin XDG directories with restrictive permissions on runtime/data."""
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+    for d in (DATA_DIR, RUNTIME_DIR, SCREENSHOTS_DIR):
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
+
+
+def detect_session_type() -> str:
+    """Detect whether the current desktop session is wayland, x11, or unknown."""
+    override = os.environ.get("SKYLIN_BACKEND", "").strip().lower()
+    if override in ("wayland", "x11"):
+        return override
+    session = os.environ.get("XDG_SESSION_TYPE", "").strip().lower()
+    if session == "wayland":
+        return "wayland"
+    if session == "x11":
+        return "x11"
+    if os.environ.get("WAYLAND_DISPLAY"):
+        return "wayland"
+    if os.environ.get("DISPLAY"):
+        return "x11"
+    return "unknown"
+
+
+def _atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def load_settings(path: Path | None = None) -> dict[str, Any]:
+    """Load persisted settings merged with defaults."""
+    target = path or SETTINGS_PATH
+    data = dict(DEFAULT_SETTINGS)
+    try:
+        if target.exists():
+            loaded = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data.update(loaded)
+    except (OSError, json.JSONDecodeError):
+        pass
+    return data
+
+
+def save_settings(settings: dict[str, Any], path: Path | None = None) -> None:
+    """Atomically write settings JSON."""
+    target = path or SETTINGS_PATH
+    _atomic_write_text(target, json.dumps(settings, indent=2) + "\n", mode=0o600)
+
+
+def load_restore_token(path: Path | None = None) -> str | None:
+    """Read the saved Wayland portal restore_token, if any."""
+    target = path or RESTORE_TOKEN_PATH
+    try:
+        if target.exists():
+            token = target.read_text(encoding="utf-8").strip()
+            return token or None
+    except OSError:
+        pass
+    return None
+
+
+def save_restore_token(token: str, path: Path | None = None) -> None:
+    """Atomically persist the single-use portal restore_token with 0600 permissions."""
+    target = path or RESTORE_TOKEN_PATH
+    _atomic_write_text(target, token.strip() + "\n", mode=0o600)
+
+
+def clear_restore_token(path: Path | None = None) -> None:
+    """Remove saved portal restore_token if present."""
+    target = path or RESTORE_TOKEN_PATH
+    try:
+        target.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass

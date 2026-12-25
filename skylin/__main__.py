@@ -1,0 +1,430 @@
+"""SkyLin command-line interface."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from typing import Any
+
+from skylin import __version__
+from skylin.daemon import run_daemon
+from skylin.installer import run_doctor, run_install, run_uninstall
+from skylin.mcp_server import run_stdio_server
+from skylin.protocol import send_request, start_daemon_background, stop_daemon
+from skylin.tools import TOOL_SCHEMAS
+
+
+def _print_result(data: Any, json_out: bool = False, raw_text_key: str | None = None) -> None:
+    if json_out:
+        print(json.dumps(data, indent=2))
+        return
+    if raw_text_key and isinstance(data, dict) and raw_text_key in data:
+        print(data[raw_text_key])
+        return
+    print(json.dumps(data, indent=2))
+
+
+def _call_tool(name: str, args: dict[str, Any], json_out: bool = False, raw_text_key: str | None = None) -> int:
+    res = send_request("tool", {"name": name, "args": args})
+    _print_result(res, json_out=json_out, raw_text_key=raw_text_key)
+    if isinstance(res, dict) and res.get("ok") is False:
+        return 1
+    return 0
+
+
+def _merge_json_arg(base: dict[str, Any], raw_json: str | None) -> dict[str, Any]:
+    if not raw_json:
+        return base
+    parsed = json.loads(raw_json)
+    if not isinstance(parsed, dict):
+        raise ValueError("--json must be a JSON object")
+    merged = dict(base)
+    merged.update(parsed)
+    return merged
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="skylin",
+        description="SkyLin — Linux desktop automation CLI, daemon, and MCP server.",
+    )
+    parser.add_argument("--json-out", action="store_true", help="Print output as formatted JSON.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # Setup & lifecycle
+    sub.add_parser("version", help="Print SkyLin version.")
+    sub.add_parser("tools", help="List available desktop tools.")
+    sub.add_parser("doctor", help="Check system dependencies and accessibility state.")
+    sub.add_parser("serve", help="Run the SkyLin background daemon in the foreground.")
+    sub.add_parser("restart", help="Restart the SkyLin background daemon.")
+    sub.add_parser("stop", help="Stop the SkyLin background daemon.")
+    sub.add_parser("mcp", help="Run the stdio MCP server for AI agents.")
+    sub.add_parser("pair", help="Pair the Wayland RemoteDesktop/ScreenCast portal once.")
+    sub.add_parser("uninstall", help="Uninstall SkyLin from agents and clean up files.")
+
+    p_inst = sub.add_parser("install", help="Install launcher, enable a11y, configure agents, and pair.")
+    p_inst.add_argument("--no-a11y", action="store_true", help="Skip session-wide accessibility setup.")
+    p_inst.add_argument("--no-pair", action="store_true", help="Skip interactive Wayland portal pairing.")
+    p_inst.add_argument("--agent", "-a", action="append", help="Configure specific agent(s) only.")
+
+    p_res = sub.add_parser("resume", help="Resume a waiting handoff prompt.")
+    p_res.add_argument("id", nargs="?", help="Optional handoff id.")
+
+    # Tool commands
+    def add_json_flag(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--json", dest="json_arg", help="Pass arguments as a JSON object.")
+
+    p_status = sub.add_parser("status", help="Report desktop, daemon, AT-SPI2, OCR, and portal status.")
+    add_json_flag(p_status)
+
+    p_win = sub.add_parser("windows", help="List or control desktop windows.")
+    p_win.add_argument("action", nargs="?", default="list", choices=["list", "focus", "close", "minimize", "maximize"])
+    p_win.add_argument("window", nargs="?")
+    add_json_flag(p_win)
+
+    p_launch = sub.add_parser("launch", help="Launch an app, command, file, or URL with accessibility enabled.")
+    p_launch.add_argument("target", nargs="?")
+    p_launch.add_argument("--wait", type=float, default=5.0)
+    p_launch.add_argument("--no-a11y-flags", action="store_true")
+    p_launch.add_argument("extra_args", nargs=argparse.REMAINDER)
+    add_json_flag(p_launch)
+
+    p_snap = sub.add_parser("snapshot", help="Read compact semantic UI tree (with OCR fallback).")
+    p_snap.add_argument("--window", "-w")
+    p_snap.add_argument("--interactive", action="store_true")
+    p_snap.add_argument("--find")
+    p_snap.add_argument("--context", type=int, default=2)
+    p_snap.add_argument("--diff", action="store_true")
+    p_snap.add_argument("--delta", action="store_true")
+    p_snap.add_argument("--within")
+    p_snap.add_argument("--depth", type=int, default=10)
+    p_snap.add_argument("--max-items", type=int, default=100)
+    p_snap.add_argument("--ocr", choices=["auto", "always", "never"], default="auto")
+    add_json_flag(p_snap)
+
+    p_click = sub.add_parser("click", help="Click a snapshot ref (e*/o*) or screen coordinates.")
+    p_click.add_argument("ref", nargs="?")
+    p_click.add_argument("--x", type=float)
+    p_click.add_argument("--y", type=float)
+    p_click.add_argument("--window", "-w")
+    p_click.add_argument("--button", choices=["left", "right", "middle"], default="left")
+    p_click.add_argument("--double", action="store_true")
+    p_click.add_argument("--pointer", action="store_true")
+    add_json_flag(p_click)
+
+    p_fill = sub.add_parser("fill", help="Fill an input ref.")
+    p_fill.add_argument("ref", nargs="?")
+    p_fill.add_argument("text", nargs="?")
+    p_fill.add_argument("--window", "-w")
+    p_fill.add_argument("--paste", action="store_true")
+    p_fill.add_argument("--no-clear", action="store_true")
+    add_json_flag(p_fill)
+
+    p_type = sub.add_parser("type", help="Type literal text.")
+    p_type.add_argument("text", nargs="?")
+    p_type.add_argument("--ref")
+    p_type.add_argument("--window", "-w")
+    p_type.add_argument("--paste", action="store_true")
+    add_json_flag(p_type)
+
+    p_press = sub.add_parser("press", help="Press a key or shortcut combo.")
+    p_press.add_argument("combo", nargs="?")
+    p_press.add_argument("--ref")
+    p_press.add_argument("--window", "-w")
+    add_json_flag(p_press)
+
+    p_hover = sub.add_parser("hover", help="Move pointer to a ref or coordinates.")
+    p_hover.add_argument("ref", nargs="?")
+    p_hover.add_argument("--x", type=float)
+    p_hover.add_argument("--y", type=float)
+    p_hover.add_argument("--window", "-w")
+    add_json_flag(p_hover)
+
+    p_drag = sub.add_parser("drag", help="Drag between coordinates or refs.")
+    p_drag.add_argument("--x1", type=float)
+    p_drag.add_argument("--y1", type=float)
+    p_drag.add_argument("--x2", type=float)
+    p_drag.add_argument("--y2", type=float)
+    p_drag.add_argument("--from-ref")
+    p_drag.add_argument("--to-ref")
+    p_drag.add_argument("--window", "-w")
+    p_drag.add_argument("--button", choices=["left", "right", "middle"], default="left")
+    add_json_flag(p_drag)
+
+    p_scroll = sub.add_parser("scroll", help="Scroll vertically/horizontally.")
+    p_scroll.add_argument("--dx", type=float, default=0.0)
+    p_scroll.add_argument("--dy", type=float, default=0.0)
+    p_scroll.add_argument("--x", type=float)
+    p_scroll.add_argument("--y", type=float)
+    p_scroll.add_argument("--ref")
+    p_scroll.add_argument("--window", "-w")
+    add_json_flag(p_scroll)
+
+    p_shot = sub.add_parser("screenshot", help="Capture a screenshot (optional --grid / --labels).")
+    p_shot.add_argument("--output", "-o")
+    p_shot.add_argument("--region", help="x,y,w,h")
+    p_shot.add_argument("--max-width", type=int)
+    p_shot.add_argument("--grid", action="store_true")
+    p_shot.add_argument("--grid-step", type=int, default=100)
+    p_shot.add_argument("--labels", action="store_true")
+    p_shot.add_argument("--window", "-w")
+    add_json_flag(p_shot)
+
+    p_sdiff = sub.add_parser("screenshot-diff", help="Diff a fresh screenshot against a baseline PNG.")
+    p_sdiff.add_argument("baseline", nargs="?")
+    p_sdiff.add_argument("--region", help="x,y,w,h")
+    p_sdiff.add_argument("--max-width", type=int)
+    p_sdiff.add_argument("--threshold", type=int, default=12)
+    add_json_flag(p_sdiff)
+
+    p_wait = sub.add_parser("wait-for", help="Wait for UI text, window, app, or ref.")
+    p_wait.add_argument("--text")
+    p_wait.add_argument("--text-gone")
+    p_wait.add_argument("--window", "-w")
+    p_wait.add_argument("--app")
+    p_wait.add_argument("--ref")
+    p_wait.add_argument("--timeout", type=float, default=10.0)
+    p_wait.add_argument("--ocr", action="store_true")
+    add_json_flag(p_wait)
+
+    p_clip = sub.add_parser("clipboard", help="Read, write, or copy focused text.")
+    p_clip.add_argument("action", nargs="?", default="get", choices=["get", "set", "copy_focused"])
+    p_clip.add_argument("text", nargs="?")
+    add_json_flag(p_clip)
+
+    p_ho = sub.add_parser("handoff", help="Pause and notify the user to complete a manual step.")
+    p_ho.add_argument("message", nargs="?")
+    p_ho.add_argument("--timeout", type=float, default=300.0)
+    add_json_flag(p_ho)
+
+    p_steps = sub.add_parser("run-steps", help="Run a JSON array of {tool, args} steps sequentially.")
+    p_steps.add_argument("steps_json", nargs="?")
+    add_json_flag(p_steps)
+
+    return parser
+
+
+def _parse_region(raw: str | None) -> list[int] | None:
+    if not raw:
+        return None
+    parts = [int(p.strip()) for p in raw.split(",")]
+    if len(parts) != 4:
+        raise ValueError("--region must be x,y,w,h")
+    return parts
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    ns = parser.parse_args(argv)
+    cmd = ns.command
+
+    try:
+        if cmd == "version":
+            print(f"skylin {__version__}")
+            return 0
+        if cmd == "tools":
+            if ns.json_out:
+                print(json.dumps(TOOL_SCHEMAS, indent=2))
+            else:
+                for t in TOOL_SCHEMAS:
+                    print(f"  {t['name']:<18} {t['description']}")
+            return 0
+        if cmd == "doctor":
+            _print_result(run_doctor(), json_out=True)
+            return 0
+        if cmd == "serve":
+            run_daemon()
+            return 0
+        if cmd == "stop":
+            stopped = stop_daemon()
+            print(json.dumps({"stopped": stopped}))
+            return 0 if stopped else 1
+        if cmd == "restart":
+            stop_daemon()
+            started = start_daemon_background()
+            print(json.dumps({"restarted": started}))
+            return 0 if started else 1
+        if cmd == "mcp":
+            run_stdio_server()
+            return 0
+        if cmd == "install":
+            res = run_install(no_a11y=ns.no_a11y, no_pair=ns.no_pair, agents=ns.agent)
+            print(json.dumps(res, indent=2))
+            return 0
+        if cmd == "uninstall":
+            res = run_uninstall()
+            print(json.dumps(res, indent=2))
+            return 0
+        if cmd == "pair":
+            res = send_request("pair", {}, timeout=180.0, auto_start=True)
+            print(json.dumps(res, indent=2))
+            return 0 if isinstance(res, dict) and res.get("connected") else 1
+        if cmd == "resume":
+            res = send_request("resume", {"id": ns.id}, timeout=10.0, auto_start=False)
+            print(json.dumps(res, indent=2))
+            return 0
+
+        # Tool dispatch
+        if cmd == "status":
+            return _call_tool("status", _merge_json_arg({}, ns.json_arg), ns.json_out)
+        if cmd == "windows":
+            args = {"action": ns.action}
+            if ns.window:
+                args["window"] = ns.window
+            return _call_tool("windows", _merge_json_arg(args, ns.json_arg), ns.json_out)
+        if cmd == "launch":
+            args = {
+                "waitSeconds": ns.wait,
+                "noA11yFlags": ns.no_a11y_flags,
+            }
+            if ns.target:
+                args["target"] = ns.target
+            extra = [a for a in (ns.extra_args or []) if a != "--"]
+            if extra:
+                args["args"] = extra
+            return _call_tool("launch", _merge_json_arg(args, ns.json_arg), ns.json_out)
+        if cmd == "snapshot":
+            args: dict[str, Any] = {
+                "interactive": ns.interactive,
+                "context": ns.context,
+                "diff": ns.diff,
+                "delta": ns.delta,
+                "depth": ns.depth,
+                "maxItems": ns.max_items,
+                "ocr": ns.ocr,
+            }
+            if ns.window:
+                args["window"] = ns.window
+            if ns.find:
+                args["find"] = ns.find
+            if ns.within:
+                args["within"] = ns.within
+            return _call_tool("snapshot", _merge_json_arg(args, ns.json_arg), ns.json_out, raw_text_key="text")
+        if cmd == "click":
+            args = {"button": ns.button, "double": ns.double, "pointer": ns.pointer}
+            if ns.ref:
+                args["ref"] = ns.ref
+            if ns.x is not None:
+                args["x"] = ns.x
+            if ns.y is not None:
+                args["y"] = ns.y
+            if ns.window:
+                args["window"] = ns.window
+            return _call_tool("click", _merge_json_arg(args, ns.json_arg), ns.json_out)
+        if cmd == "fill":
+            args = {"paste": ns.paste, "clear": not ns.no_clear}
+            if ns.ref:
+                args["ref"] = ns.ref
+            if ns.text is not None:
+                args["text"] = ns.text
+            if ns.window:
+                args["window"] = ns.window
+            return _call_tool("fill", _merge_json_arg(args, ns.json_arg), ns.json_out)
+        if cmd == "type":
+            args = {"paste": ns.paste}
+            if ns.text is not None:
+                args["text"] = ns.text
+            if ns.ref:
+                args["ref"] = ns.ref
+            if ns.window:
+                args["window"] = ns.window
+            return _call_tool("type", _merge_json_arg(args, ns.json_arg), ns.json_out)
+        if cmd == "press":
+            args = {}
+            if ns.combo:
+                args["combo"] = ns.combo
+            if ns.ref:
+                args["ref"] = ns.ref
+            if ns.window:
+                args["window"] = ns.window
+            return _call_tool("press", _merge_json_arg(args, ns.json_arg), ns.json_out)
+        if cmd == "hover":
+            args = {}
+            if ns.ref:
+                args["ref"] = ns.ref
+            if ns.x is not None:
+                args["x"] = ns.x
+            if ns.y is not None:
+                args["y"] = ns.y
+            if ns.window:
+                args["window"] = ns.window
+            return _call_tool("hover", _merge_json_arg(args, ns.json_arg), ns.json_out)
+        if cmd == "drag":
+            args = {"button": ns.button}
+            for k, v in (
+                ("x1", ns.x1),
+                ("y1", ns.y1),
+                ("x2", ns.x2),
+                ("y2", ns.y2),
+                ("fromRef", ns.from_ref),
+                ("toRef", ns.to_ref),
+                ("window", ns.window),
+            ):
+                if v is not None:
+                    args[k] = v
+            return _call_tool("drag", _merge_json_arg(args, ns.json_arg), ns.json_out)
+        if cmd == "scroll":
+            args = {"dx": ns.dx, "dy": ns.dy}
+            for k, v in (("x", ns.x), ("y", ns.y), ("ref", ns.ref), ("window", ns.window)):
+                if v is not None:
+                    args[k] = v
+            return _call_tool("scroll", _merge_json_arg(args, ns.json_arg), ns.json_out)
+        if cmd == "screenshot":
+            args = {"grid": ns.grid, "gridStep": ns.grid_step, "labels": ns.labels}
+            if ns.output:
+                args["output"] = ns.output
+            reg = _parse_region(ns.region)
+            if reg:
+                args["region"] = reg
+            if ns.max_width:
+                args["maxWidth"] = ns.max_width
+            if ns.window:
+                args["window"] = ns.window
+            return _call_tool("screenshot", _merge_json_arg(args, ns.json_arg), ns.json_out)
+        if cmd == "screenshot-diff":
+            args = {"threshold": ns.threshold}
+            if ns.baseline:
+                args["baseline"] = ns.baseline
+            reg = _parse_region(ns.region)
+            if reg:
+                args["region"] = reg
+            if ns.max_width:
+                args["maxWidth"] = ns.max_width
+            return _call_tool("screenshot_diff", _merge_json_arg(args, ns.json_arg), ns.json_out)
+        if cmd == "wait-for":
+            args = {"timeout": ns.timeout, "ocr": ns.ocr}
+            for k, v in (
+                ("text", ns.text),
+                ("textGone", ns.text_gone),
+                ("window", ns.window),
+                ("app", ns.app),
+                ("ref", ns.ref),
+            ):
+                if v is not None:
+                    args[k] = v
+            return _call_tool("wait_for", _merge_json_arg(args, ns.json_arg), ns.json_out)
+        if cmd == "clipboard":
+            args = {"action": ns.action}
+            if ns.text is not None:
+                args["text"] = ns.text
+            return _call_tool("clipboard", _merge_json_arg(args, ns.json_arg), ns.json_out)
+        if cmd == "handoff":
+            args = {"timeout": ns.timeout}
+            if ns.message:
+                args["message"] = ns.message
+            return _call_tool("handoff", _merge_json_arg(args, ns.json_arg), ns.json_out)
+        if cmd == "run-steps":
+            args = {}
+            if ns.steps_json:
+                args["steps"] = json.loads(ns.steps_json)
+            return _call_tool("run_steps", _merge_json_arg(args, ns.json_arg), ns.json_out)
+
+    except Exception as exc:
+        print(f"skylin error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
