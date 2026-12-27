@@ -10,7 +10,13 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from skydyve.browser_cdp import BrowserEventClient, BrowserManager, CDPError
+from skydyve.browser_cdp import (
+    BrowserEventClient,
+    BrowserManager,
+    CDPError,
+    _CDPEventConnection,
+    encode_ws_frame,
+)
 
 
 class _FakeWS:
@@ -199,6 +205,38 @@ class TestBrowserDom(unittest.TestCase):
         # max_nodes caps output
         capped = self.mgr.ax(max_nodes=2)
         self.assertTrue(capped["truncated"])
+
+    def test_event_connection_preserves_coalesced_and_fragmented_frames(self) -> None:
+        class _Sock:
+            def __init__(self, payload: bytes) -> None:
+                self.data = bytearray(payload)
+
+            def recv(self, n: int) -> bytes:
+                if not self.data:
+                    return b""
+                out = bytes(self.data[:n])
+                del self.data[:n]
+                return out
+
+            def sendall(self, _data: bytes) -> None:
+                pass
+
+        conn = _CDPEventConnection.__new__(_CDPEventConnection)
+        conn._buf = bytearray()
+        conn._closed = False
+        frame1 = encode_ws_frame(b'{"id":1,"result":{}}')
+        frame2 = encode_ws_frame(b'{"method":"Network.responseReceived","params":{"response":{"status":404}}}')
+        conn._sock = _Sock(frame1 + frame2)
+        self.assertIn('"id":1', conn._recv_message())
+        self.assertIn("Network.responseReceived", conn._recv_message())
+
+        # Fragmented message arrives across multiple WS frames + a ping in between.
+        frag = encode_ws_frame(b'{"method":"Runtime.console', fin=False)
+        cont = b"\x80" + encode_ws_frame(b'APICalled","params":{}}')[1:]
+        ping = encode_ws_frame(b"", opcode=0x9)
+        conn._sock = _Sock(frag + ping + cont)
+        msg = conn._recv_message()
+        self.assertIn("Runtime.consoleAPICalled", msg)
 
     def test_event_client_lifecycle_and_methods_safe(self) -> None:
         # Fake event connection used by BrowserEventClient (no sockets)

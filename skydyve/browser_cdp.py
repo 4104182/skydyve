@@ -501,6 +501,7 @@ class BrowserManager:
             target_port = int(port or self._port or self.default_port)
             if self._is_cdp_alive(target_port):
                 self._port = target_port
+                self._start_event_client()
                 if url:
                     self.navigate(url)
                 return {**self.status(), "alreadyRunning": True}
@@ -545,8 +546,16 @@ class BrowserManager:
             except Exception:
                 self.stop()
                 raise
+            self._start_event_client()
 
             return {**self.status(), "started": True}
+
+    def _start_event_client(self) -> None:
+        """Attach the long-lived CDP event client so page events are never missed."""
+        try:
+            self.event_client.start()
+        except Exception:
+            pass
 
     def connect(self, port: int | None = None) -> dict[str, Any]:
         with self._lock:
@@ -556,6 +565,7 @@ class BrowserManager:
             self._owned = False
             self._proc = None
             self._headless = False
+            self._start_event_client()
             return {
                 **self.status(),
                 "browser": ver.get("Browser"),
@@ -581,6 +591,12 @@ class BrowserManager:
     def stop(self) -> dict[str, Any]:
         with self._lock:
             self._close_pooled_ws()
+            client = self._event_client
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
             proc = self._proc
             owned = self._owned
             self._proc = None
@@ -1247,63 +1263,35 @@ class _CDPEventConnection:
         self._reader = threading.Thread(target=self._read_loop, name=f"cdp-events-{self.label or 'conn'}", daemon=True)
         self._reader.start()
 
-    def _recv_message(self) -> str:
+    def _recv_exact(self, n: int) -> bytes:
         assert self._sock is not None
-        buf = bytearray()
-        while True:
-            while True:
-                if len(buf) >= 2:
-                    b0, b1 = buf[0], buf[1]
-                    opcode = b0 & 0x0F
-                    fin = bool(b0 & 0x80)
-                    masked = bool(b1 & 0x80)
-                    ln = b1 & 0x7F
-                    off = 2
-                    if ln == 126:
-                        if len(buf) < 4:
-                            break
-                        ln = int.from_bytes(buf[2:4], "big")
-                        off = 4
-                    elif ln == 127:
-                        if len(buf) < 10:
-                            break
-                        ln = int.from_bytes(buf[2:10], "big")
-                        off = 10
-                    mask = b""
-                    if masked:
-                        if len(buf) < off + 4:
-                            break
-                        mask = bytes(buf[off : off + 4])
-                        off += 4
-                    if len(buf) < off + ln:
-                        break
-                    payload = bytes(buf[off : off + ln])
-                    del buf[: off + ln]
-                    if masked:
-                        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-                    if opcode == 0x8:
-                        raise CDPError("CDP event connection closed by browser")
-                    if opcode == 0x9:
-                        try:
-                            self._sock.sendall(encode_ws_frame(payload, opcode=0xA))
-                        except OSError:
-                            pass
-                        continue
-                    if opcode == 0xA:
-                        continue
-                    return payload.decode("utf-8", errors="replace")
-                break
+        while len(self._buf) < n:
             chunk = self._sock.recv(65536)
             if not chunk:
                 raise CDPError("CDP event connection socket closed")
-            buf.extend(chunk)
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
 
-    def _recv_some(self) -> bytes:
-        assert self._sock is not None
-        data = self._sock.recv(65536)
-        if not data:
-            raise CDPError("CDP event connection socket closed")
-        return data
+    def _recv_message(self) -> str:
+        chunks: list[bytes] = []
+        while True:
+            opcode, fin, payload = read_ws_frame(self._recv_exact)
+            if opcode == 0x8:
+                raise CDPError("CDP event connection closed by browser")
+            if opcode == 0x9:
+                try:
+                    assert self._sock is not None
+                    self._sock.sendall(encode_ws_frame(payload, opcode=0xA))
+                except OSError:
+                    pass
+                continue
+            if opcode == 0xA:
+                continue
+            chunks.append(payload)
+            if fin:
+                return b"".join(chunks).decode("utf-8", errors="replace")
 
     def _read_loop(self) -> None:
         while not self._closed:
