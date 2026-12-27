@@ -22,6 +22,7 @@ class WmSource:
         interval: float = 1.0,
         sleeper: Any = time.sleep,
         on_windows: Any = None,
+        extra_providers: Any = None,
     ) -> None:
         self.provider = provider
         self.world = world
@@ -35,6 +36,7 @@ class WmSource:
         self._prev_stack: list[str] | None = None
         self._prev_focused: str | None = None
         self._on_windows = on_windows
+        self._extra_providers = extra_providers
         self._last_reconcile: float = 0.0
 
     def start(self) -> None:
@@ -75,61 +77,85 @@ class WmSource:
             caps = provider.capabilities()
         except Exception:
             pass
-        stack_known = bool(caps.get("stacking", False)) and any(
+        host_stack_known = bool(caps.get("stacking", False)) and any(
             getattr(w, "stack_index", None) is not None for w in raw_wins
         )
+        stack_known = host_stack_known
         wins: list[dict[str, Any]] = []
-        by_wm: dict[str, dict[str, Any]] = {}
-        for w in raw_wins:
-            wm_id = str(w.wm_id)
-            stable_id = f"wm:{wm_id}"
-            if self.registry is not None:
-                try:
-                    rec = self.registry.resolve_or_create(
-                        provider=getattr(w, "provider", None) or getattr(provider, "name", "wm"),
-                        wm_id=wm_id,
-                        stable_seq=getattr(w, "stable_seq", None),
-                        pid=int(getattr(w, "pid", 0) or 0),
-                        app=str(getattr(w, "app", "") or ""),
-                        title=str(getattr(w, "title", "") or ""),
-                    )
-                    stable_id = rec.id
-                except Exception:
-                    pass
-            entry = {
-                "id": stable_id,
-                "wmId": wm_id,
-                "app": str(getattr(w, "app", "") or ""),
-                "title": str(getattr(w, "title", "") or ""),
-                "pid": int(getattr(w, "pid", 0) or 0),
-                "stackIndex": getattr(w, "stack_index", None),
-                "focused": bool(getattr(w, "focused", False)),
-                "minimized": bool(getattr(w, "minimized", False)),
-                "rect": list(getattr(w, "rect", None) or []) or None,
-                "workspace": getattr(w, "workspace", None),
-                "stackKnown": bool(stack_known),
-                "stableSeq": getattr(w, "stable_seq", None),
-                "provider": getattr(w, "provider", None) or getattr(provider, "name", ""),
-                "occluded": False,
-            }
-            wins.append(entry)
-            by_wm[wm_id] = entry
-            if stable_id != f"wm:{wm_id}":
-                by_wm[stable_id] = entry
-
-        for wid, entry in by_wm.items():
-            if not wid.startswith("wm:"):
-                entry["occluded"] = compute_occluded(raw_wins, entry["wmId"])
+        records: list[tuple[str, dict[str, Any]]] = []
+        groups: list[tuple[str | None, list[Any]]] = [(None, list(raw_wins))]
+        extra_groups: list[tuple[str, list[Any]]] = []
+        if self._extra_providers is not None:
+            try:
+                for label, ep in self._extra_providers() or []:
+                    try:
+                        if ep is not None and ep.available():
+                            extra_groups.append((str(label), list(ep.list_windows())))
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+        for label, group_wins in groups + extra_groups:
+            if not group_wins:
+                continue
+            is_host = label is None
+            group_stack_known = (
+                host_stack_known
+                if is_host
+                else any(getattr(w, "stack_index", None) is not None for w in group_wins)
+            )
+            for w in group_wins:
+                wm_id = str(w.wm_id)
+                prov_name = (
+                    str(getattr(w, "provider", None) or getattr(provider, "name", ""))
+                    if is_host
+                    else label
+                )
+                key = f"{prov_name}:{wm_id}"
+                stable_id = f"wm:{wm_id}"
+                if self.registry is not None:
+                    try:
+                        rec = self.registry.resolve_or_create(
+                            provider=prov_name,
+                            wm_id=wm_id,
+                            stable_seq=getattr(w, "stable_seq", None),
+                            pid=int(getattr(w, "pid", 0) or 0),
+                            app=str(getattr(w, "app", "") or ""),
+                            title=str(getattr(w, "title", "") or ""),
+                        )
+                        stable_id = rec.id
+                    except Exception:
+                        pass
+                entry = {
+                    "id": stable_id,
+                    "wmId": wm_id,
+                    "app": str(getattr(w, "app", "") or ""),
+                    "title": str(getattr(w, "title", "") or ""),
+                    "pid": int(getattr(w, "pid", 0) or 0),
+                    "stackIndex": getattr(w, "stack_index", None),
+                    "focused": bool(getattr(w, "focused", False)) if is_host else False,
+                    "minimized": bool(getattr(w, "minimized", False)),
+                    "rect": list(getattr(w, "rect", None) or []) or None,
+                    "workspace": getattr(w, "workspace", None),
+                    "stackKnown": bool(group_stack_known),
+                    "stableSeq": getattr(w, "stable_seq", None),
+                    "provider": prov_name,
+                    "occluded": False,
+                    "hiddenWorkspace": not is_host,
+                }
+                entry["occluded"] = compute_occluded(group_wins, wm_id) if group_stack_known else False
+                wins.append(entry)
+                records.append((key, entry))
 
         focused_entry = next((w for w in wins if w["focused"]), None)
         with self._lock:
             prev = self._prev_windows
             prev_stack = self._prev_stack
             prev_focused = self._prev_focused
-            cur_ids = {w["wmId"] for w in wins}
-            for w in wins:
+            cur_ids = {key for key, _ in records}
+            for key, w in records:
                 wm_id = w["wmId"]
-                if wm_id not in prev:
+                if key not in prev:
                     self.world.publish(
                         "wm",
                         "wm.created",
@@ -143,7 +169,7 @@ class WmSource:
                         },
                     )
                 else:
-                    old = prev[wm_id]
+                    old = prev[key]
                     if old.get("title") != w["title"]:
                         self.world.publish(
                             "wm",
@@ -157,14 +183,14 @@ class WmSource:
                                 "previous": old.get("title"),
                             },
                         )
-            for old_id, old in prev.items():
-                if old_id not in cur_ids:
+            for old_key, old in prev.items():
+                if old_key not in cur_ids:
                     self.world.publish(
                         "wm",
                         "wm.closed",
                         {
                             "window": old.get("id"),
-                            "wmId": old_id,
+                            "wmId": old.get("wmId", old_key),
                             "topic": "closed",
                             "summary": f"window closed: {old.get('title')}",
                             "app": old.get("app"),
@@ -203,7 +229,7 @@ class WmSource:
                         "stack": stack,
                     },
                 )
-            self._prev_windows = {w["wmId"]: w for w in wins}
+            self._prev_windows = {key: w for key, w in records}
             self._prev_stack = stack if stack_known else None
             self._prev_focused = cur_focused
         # Drain provider-native events (GNOME D-Bus signals)

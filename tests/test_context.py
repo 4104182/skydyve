@@ -300,6 +300,43 @@ class TestContextEngine(unittest.TestCase):
             self.assertEqual(src.reconcile(), [])
             self.assertFalse(world.source_health()["wm"]["healthy"])
 
+    def test_wm_source_includes_extra_workspace_provider_without_stealing_focus(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = StableWindowRegistry(Path(tmp) / "registry.json")
+            world = WorldModel(max_events=100, coalesce_ms=0)
+            ws_provider = _FakeWmProvider()
+            ws_provider.name = "x11_ewmh"
+            ws_provider.windows = [
+                WmWindow(wm_id="0x1", provider="x11_ewmh", pid=30, app="XClock", title="clock", stack_index=0, focused=True, rect=(0, 0, 100, 100)),
+            ]
+            self.provider.windows = [
+                WmWindow(wm_id="0x1", provider="fake", pid=10, app="code", title="Editor", stack_index=0, focused=True, rect=(0, 0, 800, 600)),
+            ]
+            src = WmSource(
+                self.provider,
+                world,
+                reg,
+                interval=0.1,
+                extra_providers=lambda: [("workspace:x11_ewmh", ws_provider)],
+            )
+            wins = src.reconcile()
+            self.assertEqual(len(wins), 2)
+            self.assertEqual(wins[0]["id"], "w1")
+            self.assertEqual(wins[1]["id"], "w2")
+            self.assertEqual(wins[1]["provider"], "workspace:x11_ewmh")
+            self.assertFalse(wins[1]["focused"])
+            self.assertTrue(wins[1]["hiddenWorkspace"])
+            state = world.get_state()
+            self.assertEqual(state["focused"]["wmId"], "0x1")
+            self.assertEqual(state["focused"]["id"], "w1")
+            # Workspace-only target remains live and refreshes from the workspace group.
+            world.set_target({"id": "w2", "wmId": "0x1", "app": "XClock", "title": "clock"})
+            src.reconcile()
+            target = world.get_state("target")
+            self.assertFalse(target.get("gone", False))
+            self.assertEqual(target["id"], "w2")
+            self.assertEqual(target["app"], "XClock")
+
     def test_procs_source_busy_idle_exit(self) -> None:
         world = WorldModel(max_events=100, coalesce_ms=0)
         now = [10.0]

@@ -835,6 +835,7 @@ class SkydyveEngine:
                 wm_provider=self.wm,
                 registration=self.registry,
                 browser=self.browser,
+                workspace=self.workspace,
                 settings=self.settings,
             )
         )
@@ -1197,6 +1198,9 @@ class SkydyveEngine:
             # Namespace provider so workspace wm_ids never collide with host ids in the registry.
             win = self._wm_window_to_info(wm_w, provider="workspace:x11_ewmh")
             if win is not None:
+                # Workspace input is isolated and never user focus on the host desktop.
+                win.active = False
+                win.focused = False
                 out.append(win)
         return out
 

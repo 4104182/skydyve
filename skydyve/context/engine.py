@@ -24,6 +24,7 @@ class ContextEngine:
         wm_provider: Any = None,
         registration: Any = None,
         browser: Any = None,
+        workspace: Any = None,
         settings: dict[str, Any] | None = None,
         start_sources: bool = True,
     ) -> None:
@@ -31,6 +32,7 @@ class ContextEngine:
         self.wm_provider = wm_provider
         self.registration = registration
         self.browser = browser
+        self.workspace = workspace
         self._start_sources = start_sources
         self._max_events = int(self.settings.get("contextMaxEvents", 1000) or 1000)
         reconcile_ms = int(self.settings.get("contextReconcileMs", 1000) or 1000)
@@ -50,6 +52,7 @@ class ContextEngine:
                 self.world,
                 self.registration,
                 interval=max(0.1, reconcile_ms / 1000.0),
+                extra_providers=self._extra_wm_providers,
             )
         self.procs_source = ProcsSource(
             self.world,
@@ -59,6 +62,17 @@ class ContextEngine:
         self.dbus_source = DbusSource(self.world)
         if browser is not None:
             self.browser_source = BrowserSource(browser, self.world)
+
+    def _extra_wm_providers(self) -> list[tuple[str, Any]]:
+        if self.workspace is None:
+            return []
+        try:
+            prov = self.workspace.provider()
+        except Exception:
+            prov = None
+        if prov is None:
+            return []
+        return [("workspace:x11_ewmh", prov)]
 
     # ------------------------------------------------------------------ lifecycle
     def start(self) -> None:
