@@ -142,8 +142,6 @@ class WmSource:
                             "title": w["title"],
                         },
                     )
-                    if "dialog" in str(getattr(w, "window_type", "")).lower():
-                        pass
                 else:
                     old = prev[wm_id]
                     if old.get("title") != w["title"]:

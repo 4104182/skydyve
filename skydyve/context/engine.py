@@ -151,7 +151,8 @@ class ContextEngine:
                 }
             except Exception:
                 pass
-        lag_ms = max(0.0, (time.monotonic() - self._last_publish_mono) * 1000.0)
+        last_activity = max(self._last_publish_mono, self.world.last_activity_mono())
+        lag_ms = max(0.0, (time.monotonic() - last_activity) * 1000.0)
         return {
             "cursor": self.world.seq,
             "started": self._started,

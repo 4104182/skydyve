@@ -97,12 +97,23 @@ class WorldModel:
         self._health: dict[str, dict[str, Any]] = {}
         self._tracked_pids: set[int] = set()
         self._last_event_at: float | None = None
+        self._last_activity_mono: float = float(clock())
+
+    # ------------------------------------------------------------------ activity
+    def touch(self) -> None:
+        with self._lock:
+            self._last_activity_mono = float(self._clock())
+
+    def last_activity_mono(self) -> float:
+        with self._lock:
+            return self._last_activity_mono
 
     # ------------------------------------------------------------------ state
     def update_state(self, **kwargs: Any) -> None:
         with self._lock:
             for k, v in kwargs.items():
                 self._state[k] = sanitize_value(k, v)
+            self._last_activity_mono = float(self._clock())
             self._cond.notify_all()
 
     def get_state(self, key: str | None = None) -> Any:
@@ -119,6 +130,7 @@ class WorldModel:
     def set_target(self, target: dict[str, Any] | None) -> None:
         with self._lock:
             self._state["target"] = sanitize_value("target", target) if target else None
+            self._last_activity_mono = float(self._clock())
             self._cond.notify_all()
 
     def set_source_health(self, source: str, healthy: bool, detail: str = "") -> None:
@@ -128,6 +140,7 @@ class WorldModel:
                 "detail": _clip(detail, 120),
                 "ts": _utc_now(),
             }
+            self._last_activity_mono = float(self._clock())
             self._cond.notify_all()
 
     def source_health(self) -> dict[str, Any]:
@@ -192,6 +205,7 @@ class WorldModel:
                 self._coalesced[coalesce_key] = (now, seq)
             self._events.append(event)
             self._last_event_at = now
+            self._last_activity_mono = float(now)
             # Prune coalesce map opportunistically
             if len(self._coalesced) > 500:
                 self._coalesced = {

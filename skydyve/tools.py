@@ -1495,11 +1495,22 @@ class SkydyveEngine:
             target = self.memory.get_target()
         except Exception:
             target = None
+        session_type = detect_session_type()
+        bridge = wm_status.get("bridge") if isinstance(wm_status, dict) else None
+        bridge_connected = bool(isinstance(bridge, dict) and bridge.get("connected"))
+        needs_relogin = bool(isinstance(bridge, dict) and bridge.get("needsRelogin"))
+        needs_extension = bool(
+            session_type == "wayland"
+            and "gnome" in (os.environ.get("XDG_CURRENT_DESKTOP") or "").lower()
+            and not bridge_connected
+        )
         return {
             "daemon": "running",
-            "sessionType": detect_session_type(),
+            "sessionType": session_type,
             "backend": bstatus,
             "wm": wm_status,
+            "needsExtension": needs_extension,
+            "needsRelogin": needs_relogin,
             "workspace": self.workspace.status(),
             "memory": self.memory.compact_status(),
             "browser": self.browser.status(),
