@@ -126,6 +126,8 @@ def compute_tool_timeout(
         return max(default, float(params.get("timeout", 300.0)) + 15.0)
     if name == "wait_for":
         return max(default, float(params.get("timeout", 10.0)) + 15.0)
+    if name == "system":
+        return 15.0
     if name == "voice":
         action = str(params.get("action") or "status").lower().replace("-", "_")
         if action == "listen":

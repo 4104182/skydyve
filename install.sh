@@ -38,6 +38,7 @@ Options:
   --no-pair           Skip interactive Wayland portal pairing
   --no-skills         Skip installing global SKILL.md files
   --no-uinput         Skip installing the /dev/uinput udev rule
+  --no-extension      Skip installing the GNOME Shell bridge extension
   -a, --agent <name>  Configure specific agent(s) only (repeatable)
   --no-modify-path    Do not append ~/.local/bin to shell profile files
   -h, --help          Show this help text
@@ -75,7 +76,7 @@ EOF
         PASS_ARGS+=("$1")
         shift
         ;;
-      --no-ocr-deps|--no-workspace-deps|--no-a11y|--no-pair|--no-skills|--no-uinput)
+      --no-ocr-deps|--no-workspace-deps|--no-a11y|--no-pair|--no-skills|--no-uinput|--no-extension)
         PASS_ARGS+=("$1")
         shift
         ;;
@@ -162,6 +163,7 @@ Skydyve setup will:
   2. Install ~/.local/bin/skydyve, global SKILL.md files, and /dev/uinput uaccess rule
   3. Register `skydyve mcp` in detected local AI agents
   4. Enable silent session accessibility (never launches an audio screen reader)
+  5. Install the Skydyve Bridge GNOME Shell extension (log out/in once to activate)
 EOF
     local reply=""
     printf 'Proceed with Skydyve installation? [Y/n] ' >/dev/tty

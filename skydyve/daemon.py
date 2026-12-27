@@ -87,6 +87,10 @@ class SkydyveDaemon:
         settings = load_settings()
         if settings.get("autoEnableA11y", True):
             enable_dbus_a11y_status(enable=True)
+        try:
+            self.engine.start_background()
+        except Exception:
+            pass
 
         if SOCKET_PATH.exists():
             try:

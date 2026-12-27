@@ -177,6 +177,16 @@ class WindowInfo:
     extents: tuple[int, int, int, int] | None = None
     accessible: Any = field(default=None, repr=False)
     app_accessible: Any = field(default=None, repr=False)
+    stack_index: int | None = None
+    occluded: bool = False
+    focused: bool | None = None
+    minimized: bool = False
+    workspace: int | None = None
+    wm_id: str | None = None
+    wm_provider: str | None = None
+    stack_known: bool = False
+    stable_seq: int | None = None
+    atspi_key: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -189,6 +199,17 @@ class WindowInfo:
             "exe": self.exe,
             "cmdline": self.cmdline,
             "extents": list(self.extents) if self.extents else None,
+            "stackIndex": self.stack_index,
+            "occluded": self.occluded,
+            "focused": bool(self.focused if self.focused is not None else self.active),
+            "focusedByUser": bool(self.focused if self.focused is not None else self.active),
+            "minimized": self.minimized,
+            "workspace": self.workspace,
+            "rect": list(self.extents) if self.extents else None,
+            "wmId": self.wm_id,
+            "wmProvider": self.wm_provider,
+            "stableSeq": self.stable_seq,
+            "stackKnown": self.stack_known,
         }
 
 
@@ -482,8 +503,22 @@ def list_apps() -> list[dict[str, Any]]:
     return apps
 
 
-def list_windows_and_app_count() -> tuple[list[WindowInfo], int]:
-    """Enumerate visible top-level windows and AT-SPI2 app count in a single desktop pass."""
+def _rects_overlap(
+    a: tuple[int, int, int, int] | None,
+    b: tuple[int, int, int, int] | None,
+) -> bool:
+    if not a or not b:
+        return False
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    return ax < bx + bw and bx < ax + aw and ay < by + bh and by < ay + ah
+
+
+def _atspi_key(pid: int, role: str, title: str, frame_index: int) -> str:
+    return f"{pid}:{role}:{title}:{frame_index}"
+
+
+def _enumerate_atspi_windows() -> tuple[list[WindowInfo], int]:
     if Atspi is None:
         return [], 0
     windows: list[WindowInfo] = []
@@ -493,7 +528,6 @@ def list_windows_and_app_count() -> tuple[list[WindowInfo], int]:
     except Exception:
         return [], 0
 
-    idx = 1
     apps_seen = 0
     for i in range(app_count):
         app = desktop.get_child_at_index(i)
@@ -530,7 +564,7 @@ def list_windows_and_app_count() -> tuple[list[WindowInfo], int]:
             active = "active" in states or "focused" in states
             windows.append(
                 WindowInfo(
-                    id=f"w{idx}",
+                    id="",
                     app=app_name,
                     title=title,
                     pid=pid,
@@ -541,34 +575,192 @@ def list_windows_and_app_count() -> tuple[list[WindowInfo], int]:
                     extents=ext,
                     accessible=frame,
                     app_accessible=app,
+                    focused=active,
+                    atspi_key=_atspi_key(pid, role, title, j),
                 )
             )
-            idx += 1
     return windows, apps_seen
 
 
-def list_windows() -> list[WindowInfo]:
+def _merge_wm_windows(
+    atspi_wins: list[WindowInfo],
+    wm_windows: list[Any],
+) -> list[WindowInfo]:
+    """Merge compositor/EWMH window records with AT-SPI frames."""
+    remaining = list(atspi_wins)
+    merged: list[WindowInfo] = []
+    for wm in wm_windows:
+        match: WindowInfo | None = None
+        wm_pid = int(getattr(wm, "pid", 0) or 0)
+        wm_title = str(getattr(wm, "title", "") or "").strip().lower()
+        wm_rect = getattr(wm, "rect", None)
+        # Pass 1: pid + title match
+        for cand in remaining:
+            if wm_pid and cand.pid == wm_pid:
+                ctitle = (cand.title or "").strip().lower()
+                if wm_title and ctitle and (wm_title == ctitle or wm_title in ctitle or ctitle in wm_title):
+                    match = cand
+                    break
+        # Pass 2: pid + rect overlap
+        if match is None and wm_pid:
+            for cand in remaining:
+                if cand.pid == wm_pid and _rects_overlap(cand.extents, wm_rect):
+                    match = cand
+                    break
+        # Pass 3: pid only (single-frame apps) or title+rect overlap
+        if match is None and wm_pid:
+            pid_cands = [c for c in remaining if c.pid == wm_pid]
+            if len(pid_cands) == 1:
+                match = pid_cands[0]
+        if match is None and wm_title:
+            for cand in remaining:
+                ctitle = (cand.title or "").strip().lower()
+                if ctitle and (wm_title == ctitle or wm_title in ctitle or ctitle in wm_title) and _rects_overlap(cand.extents, wm_rect):
+                    match = cand
+                    break
+        if match is not None:
+            remaining.remove(match)
+            target = match
+        else:
+            target = WindowInfo(
+                id="",
+                app=str(getattr(wm, "app", "") or ""),
+                title=str(getattr(wm, "title", "") or ""),
+                pid=wm_pid,
+                role="window",
+                active=bool(getattr(wm, "focused", False)),
+                exe="",
+                cmdline="",
+                extents=wm_rect,
+                accessible=None,
+                app_accessible=None,
+            )
+        target.wm_id = str(getattr(wm, "wm_id", "") or "") or None
+        target.wm_provider = str(getattr(wm, "provider", "") or "") or None
+        target.stable_seq = getattr(wm, "stable_seq", None)
+        target.stack_index = getattr(wm, "stack_index", None)
+        target.focused = bool(getattr(wm, "focused", False))
+        target.active = target.focused
+        target.minimized = bool(getattr(wm, "minimized", False))
+        target.workspace = getattr(wm, "workspace", None)
+        target.stack_known = target.stack_index is not None
+        if wm_rect and not target.extents:
+            target.extents = wm_rect
+        if not target.title:
+            target.title = str(getattr(wm, "title", "") or "")
+        if not target.app:
+            target.app = str(getattr(wm, "app", "") or "")
+        merged.append(target)
+    # Remaining AT-SPI windows (no WM match)
+    for cand in remaining:
+        cand.stack_known = False
+        cand.occluded = False
+        merged.append(cand)
+    return merged
+
+
+def _apply_occlusion(windows: list[WindowInfo]) -> None:
+    known = [w for w in windows if w.stack_known and w.stack_index is not None]
+    for w in windows:
+        if not w.stack_known or w.stack_index is None or w.minimized:
+            w.occluded = False
+            continue
+        occluded = False
+        for other in known:
+            if other is w or other.minimized or other.stack_index is None:
+                continue
+            if other.stack_index < w.stack_index and _rects_overlap(w.extents, other.extents):
+                occluded = True
+                break
+        w.occluded = occluded
+
+
+def list_windows_and_app_count(
+    wm_provider: Any = None,
+    registry: Any = None,
+    *,
+    include_workspace: bool = False,
+) -> tuple[list[WindowInfo], int]:
+    """Enumerate visible top-level windows and AT-SPI2 app count in a single pass.
+
+    When ``wm_provider`` is supplied, EWMH/compositor data is merged in (stack order,
+    focus, geometry, minimize/workspace). When ``registry`` is supplied, ids are
+    allocated from :class:`StableWindowRegistry` and remain stable across churn.
+    """
+    atspi_wins, apps_seen = _enumerate_atspi_windows()
+    wm_list: list[Any] = []
+    if wm_provider is not None:
+        try:
+            if wm_provider.available():
+                wm_list = list(wm_provider.list_windows())
+        except Exception:
+            wm_list = []
+    windows = _merge_wm_windows(atspi_wins, wm_list) if wm_list else atspi_wins
+    if wm_list:
+        _apply_occlusion(windows)
+    elif windows:
+        for w in windows:
+            w.stack_known = False
+            w.occluded = False
+
+    if registry is not None:
+        for w in windows:
+            if w.wm_id and w.wm_provider:
+                rec = registry.resolve_or_create(
+                    provider=w.wm_provider,
+                    wm_id=w.wm_id,
+                    stable_seq=w.stable_seq,
+                    pid=w.pid,
+                    app=w.app,
+                    title=w.title,
+                )
+                # Attach stable AT-SPI key for later merges when WM data is absent
+                if w.atspi_key and not rec.atspi_key:
+                    registry.update(rec.id, atspi_key=w.atspi_key)
+            else:
+                rec = registry.resolve_or_create(
+                    atspi_key=w.atspi_key or f"{w.pid}:{w.role}:{w.title}",
+                    pid=w.pid,
+                    app=w.app,
+                    title=w.title,
+                )
+                if w.atspi_key and not rec.atspi_key:
+                    registry.update(rec.id, atspi_key=w.atspi_key)
+            w.id = rec.id
+    else:
+        for idx, w in enumerate(windows, 1):
+            w.id = f"w{idx}"
+    return windows, apps_seen
+
+
+def list_windows(wm_provider: Any = None, registry: Any = None) -> list[WindowInfo]:
     """Enumerate visible top-level windows enriched with /proc/<pid> metadata."""
-    wins, _ = list_windows_and_app_count()
+    wins, _ = list_windows_and_app_count(wm_provider=wm_provider, registry=registry)
     return wins
 
 
 def resolve_window(
     query: str | None = None,
     windows: list[WindowInfo] | None = None,
+    *,
+    target_id: str | None = None,
 ) -> WindowInfo | None:
-    """Resolve a window handle ('w1'), app name, or title substring."""
+    """Resolve a window handle ('w1'), app name, or title substring.
+
+    Never falls back to the currently active window: when ``query`` is omitted,
+    only ``target_id`` (the session-bound target) is resolved.
+    """
     wins = windows if windows is not None else list_windows()
     if not wins:
         return None
     if not query:
+        if not target_id:
+            return None
+        tid = str(target_id).strip().lower()
         for w in wins:
-            if w.active and w.app.lower() != "gnome-shell":
+            if w.id.lower() == tid:
                 return w
-        for w in wins:
-            if w.app.lower() not in ("gnome-shell", "gjs"):
-                return w
-        return wins[0]
+        return None
 
     q = query.strip()
     q_low = q.lower()
@@ -657,8 +849,14 @@ def perform_node_action(
     return False, None
 
 
-def grab_node_focus(node: Any) -> bool:
-    """Attempt to focus an accessible node via AT-SPI2 Component interface."""
+def grab_node_focus(node: Any, *, allow_raise: bool = False) -> bool:
+    """Attempt to focus an accessible node via AT-SPI2 Component interface.
+
+    Focus changes are refused unless the caller explicitly allows them (after
+    the placement/raise policy has been checked).
+    """
+    if not allow_raise:
+        return False
     try:
         if hasattr(node, "grab_focus") and callable(node.grab_focus):
             return bool(node.grab_focus())
@@ -1079,10 +1277,18 @@ def focus_window(
     win: WindowInfo,
     session_type: str = "wayland",
     display: str | None = None,
+    *,
+    allow_raise: bool = False,
 ) -> bool:
-    """Focus a window across DEs: AT-SPI2 -> D-Bus Application -> X11 -> DE CLI."""
+    """Focus a window across DEs: AT-SPI2 -> D-Bus Application -> X11 -> DE CLI.
+
+    Raising/focusing is denied unless ``allow_raise`` is set by a caller that
+    has already checked the placement and explicit-raise policy.
+    """
+    if not allow_raise:
+        return False
     if win.accessible is not None:
-        if grab_node_focus(win.accessible):
+        if grab_node_focus(win.accessible, allow_raise=True):
             return True
         ok, _ = perform_node_action(win.accessible, ("activate", "raise", "dodefault"))
         if ok:
@@ -1168,11 +1374,18 @@ def window_action(
     action: str,
     session_type: str = "wayland",
     display: str | None = None,
+    *,
+    allow_raise: bool = False,
 ) -> bool:
     """Execute focus, close, minimize, or maximize on a window."""
     act = action.lower()
     if act == "focus":
-        return focus_window(win, session_type=session_type, display=display)
+        return focus_window(
+            win,
+            session_type=session_type,
+            display=display,
+            allow_raise=allow_raise,
+        )
 
     action_aliases = {
         "close": ("window.close", "close"),

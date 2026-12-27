@@ -94,6 +94,7 @@ def _empty_session() -> dict[str, Any]:
         "notes": [],
         "lastWindow": None,
         "lastTab": None,
+        "targetWindow": None,
         "launchedWindows": {},
     }
 
@@ -102,7 +103,22 @@ def _compact_window(win: dict[str, Any] | None) -> dict[str, Any] | None:
     if not isinstance(win, dict):
         return None
     out: dict[str, Any] = {}
-    for key in ("id", "app", "title", "pid", "inWorkspace"):
+    for key in (
+        "id",
+        "app",
+        "title",
+        "pid",
+        "inWorkspace",
+        "wmId",
+        "wmProvider",
+        "stackKnown",
+        "boundBy",
+        "boundAt",
+        "focusedByUser",
+        "stackIndex",
+        "occluded",
+        "gone",
+    ):
         if key in win and win[key] is not None:
             out[key] = win[key]
     return out or None
@@ -166,6 +182,7 @@ class SessionMemory:
                             self._session["notes"] = [str(n) for n in notes[-_MAX_NOTES:]]
                         self._session["lastWindow"] = _compact_window(loaded.get("lastWindow"))
                         self._session["lastTab"] = _compact_tab(loaded.get("lastTab"))
+                        self._session["targetWindow"] = _compact_window(loaded.get("targetWindow"))
                         launched = loaded.get("launchedWindows")
                         if isinstance(launched, dict):
                             self._session["launchedWindows"] = {
@@ -281,6 +298,14 @@ class SessionMemory:
             event["target"] = target
         if safe_args:
             event["args"] = safe_args
+        effect = res.get("effect")
+        if isinstance(effect, dict):
+            summary = str(effect.get("summary") or "")[:160]
+            if summary:
+                event["effectSummary"] = summary
+            seqs = effect.get("eventSeqs")
+            if isinstance(seqs, list) and seqs:
+                event["eventSeqs"] = [int(s) for s in seqs[:10] if isinstance(s, (int, float))]
 
         with self._lock:
             self._events.append(event)
@@ -341,6 +366,30 @@ class SessionMemory:
             self._save_session()
         return entry
 
+    def set_target(self, window: dict[str, Any] | str, *, by: str = "manual") -> dict[str, Any]:
+        """Bind the persistent target window; survives user focus changes."""
+        with self._lock:
+            if isinstance(window, dict):
+                cw = _compact_window(window) or {}
+            else:
+                cw = {"id": str(window).strip()}
+            if cw.get("id"):
+                cw["boundBy"] = str(by)
+                cw["boundAt"] = _utc_now()
+                self._session["targetWindow"] = cw
+                self._save_session()
+            return dict(self._session.get("targetWindow") or {})
+
+    def clear_target(self) -> None:
+        with self._lock:
+            self._session["targetWindow"] = None
+            self._save_session()
+
+    def get_target(self) -> dict[str, Any] | None:
+        with self._lock:
+            tgt = self._session.get("targetWindow")
+            return dict(tgt) if isinstance(tgt, dict) else None
+
     def set_task(
         self,
         task: str | None = None,
@@ -355,8 +404,11 @@ class SessionMemory:
             if window is not None:
                 if isinstance(window, dict):
                     self._session["lastWindow"] = _compact_window(window)
+                    if window.get("id"):
+                        self.set_target(window, by="set_task")
                 elif isinstance(window, str) and window.strip():
                     self._session["lastWindow"] = {"id": window.strip()}
+                    self.set_target(window.strip(), by="set_task")
             if note is not None and note.strip():
                 notes = self._session.setdefault("notes", [])
                 notes.append(f"[{_utc_now()}] {note.strip()[:240]}")
@@ -404,6 +456,7 @@ class SessionMemory:
                 "notes": list(self._session.get("notes", [])[-10:]),
                 "lastWindow": self._session.get("lastWindow"),
                 "lastTab": self._session.get("lastTab"),
+                "targetWindow": self._session.get("targetWindow"),
                 "launchedWindows": launched,
                 "historyCount": len(self._events),
                 "recent": recent,
@@ -428,6 +481,7 @@ class SessionMemory:
                 "lastAction": last_action,
                 "lastWindow": self._session.get("lastWindow"),
                 "lastTab": self._session.get("lastTab"),
+                "targetWindow": self._session.get("targetWindow"),
                 "launchedCount": len(self._session.get("launchedWindows", {})),
                 "historyCount": len(self._events),
             }

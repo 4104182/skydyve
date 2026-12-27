@@ -33,6 +33,140 @@ from skydyve.protocol import send_request, stop_daemon
 UDEV_UINPUT_RULE_PATH = Path("/etc/udev/rules.d/80-skydyve-uinput.rules")
 UDEV_UINPUT_RULE_CONTENT = 'KERNEL=="uinput", MODE="0660", TAG+="uaccess"\n'
 
+EXTENSION_UUID = "skydyve-bridge@mo3-labs"
+EXTENSION_SOURCE_DIR = Path(__file__).resolve().parent / "extension" / EXTENSION_UUID
+
+
+def gnome_extension_dir(home_dir: Path | None = None) -> Path:
+    home = home_dir or Path.home()
+    return home / ".local" / "share" / "gnome-shell" / "extensions" / EXTENSION_UUID
+
+
+def dbus_bridge_connected(timeout_ms: int = 400) -> bool:
+    """Check whether the Skydyve GNOME bridge owns org.skydyve.Shell."""
+    try:
+        import gi
+
+        gi.require_version("Gio", "2.0")
+        gi.require_version("GLib", "2.0")
+        from gi.repository import Gio, GLib
+
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        res = bus.call_sync(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+            GLib.Variant("(s)", ("org.skydyve.Shell",)),
+            GLib.VariantType.new("(b)"),
+            Gio.DBusCallFlags.NONE,
+            timeout_ms,
+            None,
+        )
+        return bool(res.unpack()[0])
+    except Exception:
+        return False
+
+
+def gnome_shell_version() -> str | None:
+    """Best-effort GNOME Shell major version (e.g. '50')."""
+    if not shutil.which("gnome-shell"):
+        return None
+    try:
+        proc = subprocess.run(
+            ["gnome-shell", "--version"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        m = re.search(r"(\d+)(?:\.\d+)*", proc.stdout or "")
+        return m.group(1) if m else None
+    except Exception:
+        return None
+
+
+def install_gnome_extension(
+    home_dir: Path | None = None,
+    source_dir: Path | None = None,
+    *,
+    which: Any = shutil.which,
+    runner: Any = subprocess.run,
+) -> dict[str, Any]:
+    """Copy the GNOME Shell bridge extension and enable it for the current user."""
+    source = source_dir or EXTENSION_SOURCE_DIR
+    dest = gnome_extension_dir(home_dir)
+    if not source.is_dir():
+        return {
+            "installed": False,
+            "enabled": False,
+            "needsRelogin": False,
+            "uuid": EXTENSION_UUID,
+            "path": str(dest),
+            "error": f"Extension source not found: {source}",
+        }
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(source, dest, dirs_exist_ok=True)
+    enabled = False
+    enable_error: str | None = None
+    if which("gnome-extensions"):
+        try:
+            proc = runner(
+                ["gnome-extensions", "enable", EXTENSION_UUID],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            enabled = int(getattr(proc, "returncode", 1)) == 0
+            if not enabled:
+                enable_error = (getattr(proc, "stderr", "") or "").strip() or None
+        except Exception as exc:
+            enable_error = str(exc)
+    else:
+        enable_error = "gnome-extensions CLI not found"
+    connected = dbus_bridge_connected()
+    return {
+        "installed": True,
+        "enabled": enabled,
+        "needsRelogin": bool(enabled and not connected),
+        "uuid": EXTENSION_UUID,
+        "path": str(dest),
+        "shellVersion": gnome_shell_version(),
+        "connected": connected,
+        **({"error": enable_error} if enable_error else {}),
+    }
+
+
+def uninstall_gnome_extension(
+    home_dir: Path | None = None,
+    *,
+    which: Any = shutil.which,
+    runner: Any = subprocess.run,
+) -> dict[str, Any]:
+    """Disable and remove the GNOME Shell bridge extension files."""
+    dest = gnome_extension_dir(home_dir)
+    disabled = False
+    if which("gnome-extensions"):
+        try:
+            proc = runner(
+                ["gnome-extensions", "disable", EXTENSION_UUID],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            disabled = int(getattr(proc, "returncode", 1)) == 0
+        except Exception:
+            pass
+    removed = False
+    if dest.exists():
+        shutil.rmtree(dest, ignore_errors=True)
+        removed = True
+    return {
+        "removed": removed,
+        "disabled": disabled,
+        "path": str(dest),
+        "uuid": EXTENSION_UUID,
+    }
+
 PACKAGE_MANAGERS: dict[str, dict[str, str]] = {
     "apt-get": {
         "gi": "python3-gi",
@@ -425,8 +559,64 @@ def check_dependencies() -> dict[str, Any]:
             missing_required.append("xclip")
             apt_hints.append(apt_map["xclip"])
 
+    try:
+        from skydyve.wm import detect_provider
+
+        wm_provider = detect_provider()
+        wm_info = wm_provider.status()
+    except Exception as exc:
+        wm_info = {
+            "provider": "unavailable",
+            "available": False,
+            "connected": False,
+            "stackKnown": False,
+            "capabilities": {},
+            "bridge": None,
+            "error": str(exc),
+        }
+    bridge = wm_info.get("bridge") if isinstance(wm_info, dict) else None
+    ext_dir = gnome_extension_dir()
+    ext_installed = (ext_dir / "metadata.json").is_file() and (ext_dir / "extension.js").is_file()
+    ext_enabled = bool(isinstance(bridge, dict) and bridge.get("enabled")) or None
+    if ext_enabled is None:
+        ext_enabled = False
+        if shutil.which("gnome-extensions"):
+            try:
+                proc = subprocess.run(
+                    ["gnome-extensions", "list"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                ext_enabled = EXTENSION_UUID in (proc.stdout or "")
+            except Exception:
+                ext_enabled = False
+    bridge_connected = bool(isinstance(bridge, dict) and bridge.get("connected")) or dbus_bridge_connected()
+    needs_relogin = bool(ext_installed and ext_enabled and not bridge_connected)
+    needs_extension = bool(
+        session == "wayland"
+        and "gnome" in (os.environ.get("XDG_CURRENT_DESKTOP") or "").lower()
+        and not bridge_connected
+    )
+    ewmh_tools = {
+        name: bool(shutil.which(name)) for name in ("wmctrl", "xdotool", "xprop", "xwininfo")
+    }
+
     return {
         "sessionType": session,
+        "wm": wm_info,
+        "extension": {
+            "uuid": EXTENSION_UUID,
+            "installed": ext_installed,
+            "enabled": ext_enabled,
+            "connected": bridge_connected,
+            "needsRelogin": needs_relogin,
+            "sourceAvailable": EXTENSION_SOURCE_DIR.is_dir(),
+            "path": str(ext_dir),
+        },
+        "needsExtension": needs_extension,
+        "needsRelogin": needs_relogin,
+        "ewmhTools": ewmh_tools,
         "required": {
             "gi": has_gi,
             "atspi": has_atspi,
@@ -966,6 +1156,7 @@ def run_install(
     no_pair: bool = False,
     no_skills: bool = False,
     no_uinput: bool = False,
+    no_extension: bool = False,
     yes: bool = False,
     non_interactive: bool = False,
     agents: list[str] | None = None,
@@ -991,6 +1182,9 @@ def run_install(
     uinput_res = None
     if not no_uinput:
         uinput_res = setup_uinput_rule(non_interactive=effective_non_interactive)
+    ext_res = None
+    if not no_extension:
+        ext_res = install_gnome_extension()
     configured = configure_agents(str(launcher), agents=agents)
     installed_skills = [] if no_skills else install_skills()
 
@@ -1020,6 +1214,7 @@ def run_install(
         "dependencies": deps,
         "accessibility": a11y_res,
         "uinput": uinput_res,
+        "extension": ext_res,
         "configuredAgents": configured,
         "installedSkills": installed_skills,
         "pairing": pair_res,
@@ -1031,6 +1226,7 @@ def run_uninstall() -> dict[str, Any]:
     removed_agents = unconfigure_agents()
     removed_skills = uninstall_skills()
     a11y_res = uninstall_a11y_session(apply_live=True)
+    ext_res = uninstall_gnome_extension()
     stop_daemon()
     clear_restore_token()
 
@@ -1060,6 +1256,7 @@ def run_uninstall() -> dict[str, Any]:
         "removedSkills": removed_skills,
         "launcherRemoved": launcher_removed,
         "accessibility": a11y_res,
+        "extension": ext_res,
     }
     if uinput_note:
         out["uinputNote"] = uinput_note

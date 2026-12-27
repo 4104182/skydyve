@@ -498,7 +498,7 @@ class TestInstaller(unittest.TestCase):
 
             ver = subprocess.run([str(launcher), "version"], env=env, capture_output=True, text=True, timeout=10)
             self.assertEqual(ver.returncode, 0, ver.stderr)
-            self.assertIn("skydyve 0.1.0", ver.stdout)
+            self.assertIn("skydyve 0.2.0", ver.stdout)
 
             self.assertTrue((home / ".agents" / "skills" / "skydyve" / "SKILL.md").is_file())
             profile = home / ".profile"

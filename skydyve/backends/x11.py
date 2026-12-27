@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import ctypes
+from typing import Any
+
 import os
 import shutil
 import subprocess
@@ -300,3 +303,126 @@ class X11Backend(DesktopBackend):
             return True
         except OSError:
             return False
+
+
+# ---------------------------------------------------------------------------
+# Synthetic XSendEvent helper for X11/XWayland targets (never moves real cursor)
+# ---------------------------------------------------------------------------
+
+def _load_x11() -> Any:
+    import ctypes
+    import ctypes.util
+
+    name = ctypes.util.find_library("X11") or "libX11.so.6"
+    lib = ctypes.CDLL(name)
+    return lib
+
+
+class _XButtonEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("root", ctypes.c_ulong),
+        ("subwindow", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("x_root", ctypes.c_int),
+        ("y_root", ctypes.c_int),
+        ("state", ctypes.c_uint),
+        ("button", ctypes.c_uint),
+        ("same_screen", ctypes.c_int),
+    ]
+
+
+class _XEvent(ctypes.Union):
+    _fields_ = [("type", ctypes.c_int), ("xbutton", _XButtonEvent), ("pad", ctypes.c_long * 24)]
+
+
+def build_button_event(
+    window_id: int,
+    *,
+    x: int,
+    y: int,
+    button: int = 1,
+    press: bool = True,
+    state: int = 0,
+    root_x: int | None = None,
+    root_y: int | None = None,
+) -> bytes:
+    """Build raw XButtonEvent bytes for a synthetic target-window click."""
+    ev = _XButtonEvent()
+    ev.type = 4 if press else 5  # ButtonPress / ButtonRelease
+    ev.display = None
+    ev.window = int(window_id)
+    ev.root = 0
+    ev.subwindow = 0
+    ev.time = 0
+    ev.x = int(x)
+    ev.y = int(y)
+    ev.x_root = int(root_x if root_x is not None else x)
+    ev.y_root = int(root_y if root_y is not None else y)
+    ev.state = int(state)
+    ev.button = int(button)
+    ev.same_screen = 1
+    return bytes(ev)
+
+
+def xsend_button_click(
+    window_id: int,
+    x: int,
+    y: int,
+    *,
+    button: int = 1,
+    display_name: str | None = None,
+) -> dict[str, Any]:
+    """Send synthetic ButtonPress/Release directly to an X11 window via XSendEvent.
+
+    Never moves the real pointer and never focuses/raises the target. Requires libX11.
+    """
+    try:
+        lib = _load_x11()
+    except Exception as exc:
+        return {"ok": False, "method": "xsend-event", "error": f"libX11 unavailable: {exc}"}
+    try:
+        lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        lib.XOpenDisplay.restype = ctypes.c_void_p
+        lib.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+        lib.XSendEvent.restype = ctypes.c_int
+        lib.XFlush.argtypes = [ctypes.c_void_p]
+        lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        dpy = lib.XOpenDisplay(display_name.encode() if display_name else None)
+        if not dpy:
+            return {"ok": False, "method": "xsend-event", "error": "XOpenDisplay failed"}
+        win = int(window_id, 0) if isinstance(window_id, str) else int(window_id)
+        button_mask = 1 << (8 + (int(button) - 1))
+        ok = True
+        for press in (True, False):
+            ev = _XButtonEvent()
+            ev.type = 4 if press else 5
+            ev.serial = 0
+            ev.send_event = 1
+            ev.display = dpy
+            ev.window = win
+            ev.root = 0
+            ev.subwindow = 0
+            ev.time = 0
+            ev.x = int(x)
+            ev.y = int(y)
+            ev.x_root = int(x)
+            ev.y_root = int(y)
+            ev.state = 0
+            ev.button = int(button)
+            ev.same_screen = 1
+            ev_u = _XEvent()
+            ev_u.xbutton = ev
+            rc = lib.XSendEvent(dpy, win, 1, button_mask | (1 << 11), ctypes.byref(ev_u))
+            ok = ok and bool(rc)
+        lib.XFlush(dpy)
+        lib.XCloseDisplay(dpy)
+        return {"ok": ok, "method": "xsend-event", "window": win, "x": int(x), "y": int(y), "button": int(button)}
+    except Exception as exc:
+        return {"ok": False, "method": "xsend-event", "error": str(exc)}

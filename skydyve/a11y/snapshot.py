@@ -397,6 +397,7 @@ class SnapshotManager:
         ocr_available: bool | None = None,
         wakeup_wait: float = 0.18,
         stateless: bool = False,
+        workspace: bool = False,
     ) -> dict[str, Any]:
         """Build a compact snapshot for `win` with automatic wake-up and OCR fallback."""
         root = win.accessible
@@ -452,14 +453,19 @@ class SnapshotManager:
         ocr_used = False
         has_ocr = ocr_available if ocr_available is not None else ocr_mod.is_available()
 
+        occluded = bool(getattr(win, "occluded", False)) or (not win.active)
+        ocr_skipped: str | None = None
         should_ocr = False
-        if ocr_mode == "always":
+        if occluded and not workspace:
+            if ocr_mode in ("auto", "always"):
+                ocr_skipped = "occluded"
+        elif ocr_mode == "always":
             should_ocr = True
         elif (
             ocr_mode == "auto"
-            and win.active
             and not within
             and walk.interactive_count < SPARSE_INTERACTIVE_THRESHOLD
+            and (win.active or workspace or not bool(getattr(win, "occluded", False)))
         ):
             should_ocr = True
 
@@ -495,7 +501,7 @@ class SnapshotManager:
         else:
             source = "atspi"
 
-        ocr_target_occluded = bool(ocr_used and not win.active)
+        ocr_target_occluded = bool(ocr_used and not win.active and not workspace)
 
         # Header
         active_tag = " active" if win.active else ""
@@ -544,6 +550,7 @@ class SnapshotManager:
                     "ocrCount": len(ocr_items),
                     "ocrAvailable": has_ocr,
                     "ocrTargetOccluded": ocr_target_occluded,
+                    "ocrSkipped": ocr_skipped,
                     "wokeUp": woke_up,
                     "refCount": len(merged_refs),
                     "isDiff": True,
@@ -557,6 +564,7 @@ class SnapshotManager:
                     "ocrCount": len(ocr_items),
                     "ocrAvailable": has_ocr,
                     "ocrTargetOccluded": ocr_target_occluded,
+                    "ocrSkipped": ocr_skipped,
                     "wokeUp": woke_up,
                     "refCount": len(merged_refs),
                     "isDiff": True,
@@ -584,6 +592,7 @@ class SnapshotManager:
             "ocrCount": len(ocr_items),
             "ocrAvailable": has_ocr,
             "ocrTargetOccluded": ocr_target_occluded,
+            "ocrSkipped": ocr_skipped,
             "wokeUp": woke_up,
             "refCount": len(merged_refs),
             "refs": sorted(merged_refs.keys()),

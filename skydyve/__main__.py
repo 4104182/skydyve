@@ -74,6 +74,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument("--no-pair", action="store_true", help="Skip interactive Wayland portal pairing.")
     p_inst.add_argument("--no-skills", action="store_true", help="Skip installing global SKILL.md files.")
     p_inst.add_argument("--no-uinput", action="store_true", help="Skip installing the /dev/uinput udev rule.")
+    p_inst.add_argument("--no-extension", action="store_true", help="Skip installing the GNOME Shell bridge extension.")
     p_inst.add_argument("--agent", "-a", action="append", help="Configure specific agent(s) only.")
 
     p_res = sub.add_parser("resume", help="Resume a waiting handoff prompt.")
@@ -89,13 +90,17 @@ def _build_parser() -> argparse.ArgumentParser:
     def add_workspace_flag(p: argparse.ArgumentParser) -> None:
         p.add_argument("--workspace", action="store_true", help="Target Skydyve's isolated background Xvfb workspace.")
 
+    def add_raise_flag(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--raise", dest="raise_window", action="store_true", help="Explicitly allow raising/focusing the target (requires user permission).")
+
     p_status = sub.add_parser("status", help="Report desktop, daemon, AT-SPI2, OCR, uinput, workspace, and portal status.")
     add_json_flag(p_status)
 
     p_win = sub.add_parser("windows", help="List or control desktop windows.")
-    p_win.add_argument("action", nargs="?", default="list", choices=["list", "focus", "close", "minimize", "maximize"])
+    p_win.add_argument("action", nargs="?", default="list", choices=["list", "target", "focus", "close", "minimize", "maximize"])
     p_win.add_argument("window", nargs="?")
     add_workspace_flag(p_win)
+    add_raise_flag(p_win)
     add_force_flag(p_win)
     add_json_flag(p_win)
 
@@ -103,8 +108,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_launch.add_argument("target", nargs="?")
     p_launch.add_argument("--wait", type=float, default=5.0)
     p_launch.add_argument("--no-a11y-flags", action="store_true")
-    p_launch.add_argument("--background", action="store_true", help="Launch in the isolated background Xvfb workspace.")
+    p_launch.add_argument("--background", action="store_true", help="Launch below user windows (placement=below; visible, focus preserved).")
+    p_launch.add_argument("--placement", choices=["below", "hidden", "foreground"], help="Placement mode: below (default), hidden (Xvfb), foreground (explicit raise).")
     add_workspace_flag(p_launch)
+    add_raise_flag(p_launch)
     p_launch.add_argument("extra_args", nargs=argparse.REMAINDER)
     add_json_flag(p_launch)
 
@@ -158,6 +165,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_click.add_argument("--double", action="store_true")
     p_click.add_argument("--pointer", action="store_true")
     add_workspace_flag(p_click)
+    add_raise_flag(p_click)
     add_force_flag(p_click)
     add_json_flag(p_click)
 
@@ -191,6 +199,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_fill.add_argument("--paste", action="store_true")
     p_fill.add_argument("--no-clear", action="store_true")
     add_workspace_flag(p_fill)
+    add_raise_flag(p_fill)
     add_force_flag(p_fill)
     add_json_flag(p_fill)
 
@@ -200,6 +209,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_type.add_argument("--window", "-w")
     p_type.add_argument("--paste", action="store_true")
     add_workspace_flag(p_type)
+    add_raise_flag(p_type)
     add_force_flag(p_type)
     add_json_flag(p_type)
 
@@ -208,6 +218,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_press.add_argument("--ref")
     p_press.add_argument("--window", "-w")
     add_workspace_flag(p_press)
+    add_raise_flag(p_press)
     add_force_flag(p_press)
     add_json_flag(p_press)
 
@@ -244,23 +255,30 @@ def _build_parser() -> argparse.ArgumentParser:
     add_force_flag(p_scroll)
     add_json_flag(p_scroll)
 
-    p_shot = sub.add_parser("screenshot", help="Capture a screenshot (optional --grid / --labels).")
-    p_shot.add_argument("--output", "-o")
-    p_shot.add_argument("--region", help="x,y,w,h")
-    p_shot.add_argument("--max-width", type=int)
-    p_shot.add_argument("--grid", action="store_true")
-    p_shot.add_argument("--grid-step", type=int, default=100)
-    p_shot.add_argument("--labels", action="store_true")
-    p_shot.add_argument("--window", "-w")
-    add_workspace_flag(p_shot)
-    add_json_flag(p_shot)
+    p_ctx = sub.add_parser("context", help="Read live desktop world model, deltas, dialogs, busy apps, and source health.")
+    p_ctx.add_argument("--since", type=int, help="Return events with seq > since.")
+    p_ctx.add_argument("--include", help="Comma-separated sections: stack,events,dialogs,busy,system,browser,focus.")
+    p_ctx.add_argument("--max-events", type=int, default=50)
+    p_ctx.add_argument("--window", "-w", help="Query a specific window without rebinding the target.")
+    add_json_flag(p_ctx)
 
-    p_sdiff = sub.add_parser("screenshot-diff", help="Diff a fresh screenshot against a baseline PNG.")
-    p_sdiff.add_argument("baseline", nargs="?")
-    p_sdiff.add_argument("--region", help="x,y,w,h")
-    p_sdiff.add_argument("--max-width", type=int)
-    p_sdiff.add_argument("--threshold", type=int, default=12)
-    add_json_flag(p_sdiff)
+    p_sys = sub.add_parser("system", help="Read-only OS state: processes, sessions, power, network, notifications, logs, mounts.")
+    p_sys.add_argument("action", nargs="?", default="all", choices=["processes", "sessions", "power", "network", "notifications", "logs", "mounts", "all"])
+    p_sys.add_argument("--pid", type=int)
+    p_sys.add_argument("--filter")
+    p_sys.add_argument("--limit", type=int, default=50)
+    p_sys.add_argument("--unit")
+    p_sys.add_argument("--lines", type=int, default=40)
+    p_sys.add_argument("--priority")
+    add_json_flag(p_sys)
+
+    p_debug = sub.add_parser("debug", help="Human-only diagnostic commands (not exposed to MCP agents).")
+    p_debug_sub = p_debug.add_subparsers(dest="debug_command", required=True)
+    p_dbg_shot = p_debug_sub.add_parser("screenshot", help="Capture a diagnostic PNG locally.")
+    p_dbg_shot.add_argument("--output", "-o")
+    p_dbg_shot.add_argument("--region", help="x,y,w,h")
+    p_dbg_shot.add_argument("--max-width", type=int)
+    add_json_flag(p_dbg_shot)
 
     p_wait = sub.add_parser("wait-for", help="Wait for UI text, window, app, or ref.")
     p_wait.add_argument("--text")
@@ -270,6 +288,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_wait.add_argument("--ref")
     p_wait.add_argument("--timeout", type=float, default=10.0)
     p_wait.add_argument("--ocr", action="store_true")
+    p_wait.add_argument("--since", type=int, help="Context cursor for event-driven waits.")
+    p_wait.add_argument("--event", help="Event type prefix to match (e.g. browser.dialog, wm.created).")
     add_json_flag(p_wait)
 
     p_clip = sub.add_parser("clipboard", help="Read, write, or copy focused text.")
@@ -299,7 +319,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "action",
             nargs="?",
             default="summary",
-            choices=["summary", "list", "set-task", "clear"],
+            choices=["summary", "list", "set-task", "clear", "target", "set-target", "clear-target"],
         )
         p_mem.add_argument("--limit", type=int, default=15)
         p_mem.add_argument("--tool")
@@ -329,7 +349,9 @@ def _build_parser() -> argparse.ArgumentParser:
             "scroll",
             "text",
             "eval",
-            "screenshot",
+            "dom",
+            "ax",
+            "events",
         ],
     )
     p_br.add_argument("target", nargs="?", help="Optional URL, ref, key, or JS expression.")
@@ -349,6 +371,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_br.add_argument("--expression")
     p_br.add_argument("--output", "-o")
     p_br.add_argument("--find")
+    p_br.add_argument("--xpath")
+    p_br.add_argument("--pierce", action=argparse.BooleanOptionalAction, default=None)
+    p_br.add_argument("--attrs", help="Comma-separated DOM attribute names to include.")
+    p_br.add_argument("--styles", help="Comma-separated computed style names to include.")
+    p_br.add_argument("--max-nodes", type=int)
+    p_br.add_argument("--interactive-only", action="store_true")
+    p_br.add_argument("--since", type=float)
     p_br.add_argument("--full", action="store_true", help="Include headings and text nodes in snapshot.")
     p_br.add_argument("--max-items", type=int, default=100)
     p_br.add_argument("--max-chars", type=int, default=8000)
@@ -465,6 +494,7 @@ def main(argv: list[str] | None = None) -> int:
                 no_pair=ns.no_pair,
                 no_skills=ns.no_skills,
                 no_uinput=ns.no_uinput,
+                no_extension=ns.no_extension,
                 yes=ns.yes,
                 non_interactive=ns.non_interactive,
                 agents=ns.agent,
@@ -512,14 +542,22 @@ def main(argv: list[str] | None = None) -> int:
                 args["workspace"] = True
             if ns.force:
                 args["force"] = True
+            if getattr(ns, "raise_window", False):
+                args["raise"] = True
             return _call_tool("windows", _merge_json_arg(args, ns.json_arg), ns.json_out)
         if cmd == "launch":
             args = {
                 "waitSeconds": ns.wait,
                 "noA11yFlags": ns.no_a11y_flags,
             }
-            if ns.background or ns.workspace:
+            if ns.background:
                 args["background"] = True
+            if ns.workspace:
+                args["workspace"] = True
+            if ns.placement:
+                args["placement"] = ns.placement
+            if getattr(ns, "raise_window", False):
+                args["raise"] = True
             if ns.target:
                 args["target"] = ns.target
             extra = [a for a in (ns.extra_args or []) if a != "--"]
@@ -591,6 +629,8 @@ def main(argv: list[str] | None = None) -> int:
                 args["workspace"] = True
             if ns.force:
                 args["force"] = True
+            if getattr(ns, "raise_window", False):
+                args["raise"] = True
             return _call_tool("click", _merge_json_arg(args, ns.json_arg), ns.json_out)
         if cmd == "move":
             args = {"smooth": ns.smooth, "steps": ns.steps, "durationMs": ns.duration_ms}
@@ -634,6 +674,8 @@ def main(argv: list[str] | None = None) -> int:
                 args["workspace"] = True
             if ns.force:
                 args["force"] = True
+            if getattr(ns, "raise_window", False):
+                args["raise"] = True
             return _call_tool("fill", _merge_json_arg(args, ns.json_arg), ns.json_out)
         if cmd == "type":
             args = {"paste": ns.paste}
@@ -647,6 +689,8 @@ def main(argv: list[str] | None = None) -> int:
                 args["workspace"] = True
             if ns.force:
                 args["force"] = True
+            if getattr(ns, "raise_window", False):
+                args["raise"] = True
             return _call_tool("type", _merge_json_arg(args, ns.json_arg), ns.json_out)
         if cmd == "press":
             args = {}
@@ -660,6 +704,8 @@ def main(argv: list[str] | None = None) -> int:
                 args["workspace"] = True
             if ns.force:
                 args["force"] = True
+            if getattr(ns, "raise_window", False):
+                args["raise"] = True
             return _call_tool("press", _merge_json_arg(args, ns.json_arg), ns.json_out)
         if cmd == "hover":
             args = {}
@@ -704,30 +750,51 @@ def main(argv: list[str] | None = None) -> int:
             if ns.force:
                 args["force"] = True
             return _call_tool("scroll", _merge_json_arg(args, ns.json_arg), ns.json_out)
-        if cmd == "screenshot":
-            args = {"grid": ns.grid, "gridStep": ns.grid_step, "labels": ns.labels}
-            if ns.output:
-                args["output"] = ns.output
-            reg = _parse_region(ns.region)
-            if reg:
-                args["region"] = reg
-            if ns.max_width:
-                args["maxWidth"] = ns.max_width
+        if cmd == "context":
+            args: dict[str, Any] = {"maxEvents": ns.max_events}
+            if ns.since is not None:
+                args["since"] = ns.since
+            if ns.include:
+                args["include"] = [x.strip() for x in ns.include.split(",") if x.strip()]
             if ns.window:
                 args["window"] = ns.window
-            if ns.workspace:
-                args["workspace"] = True
-            return _call_tool("screenshot", _merge_json_arg(args, ns.json_arg), ns.json_out)
-        if cmd == "screenshot-diff":
-            args = {"threshold": ns.threshold}
-            if ns.baseline:
-                args["baseline"] = ns.baseline
-            reg = _parse_region(ns.region)
-            if reg:
-                args["region"] = reg
-            if ns.max_width:
-                args["maxWidth"] = ns.max_width
-            return _call_tool("screenshot_diff", _merge_json_arg(args, ns.json_arg), ns.json_out)
+            return _call_tool("context", _merge_json_arg(args, ns.json_arg), ns.json_out)
+        if cmd == "system":
+            args = {"action": ns.action, "limit": ns.limit, "lines": ns.lines}
+            for k, v in (
+                ("pid", ns.pid),
+                ("filter", ns.filter),
+                ("unit", ns.unit),
+                ("priority", ns.priority),
+            ):
+                if v is not None:
+                    args[k] = v
+            return _call_tool("system", _merge_json_arg(args, ns.json_arg), ns.json_out)
+        if cmd == "debug":
+            if ns.debug_command == "screenshot":
+                from skydyve.backends import create_backend
+
+                backend = create_backend()
+                try:
+                    if getattr(backend, "session_type", "x11") != "x11":
+                        try:
+                            backend.connect(interactive=True)
+                        except Exception:
+                            pass
+                    reg = _parse_region(ns.region)
+                    res = backend.screenshot(
+                        output_path=__import__("pathlib").Path(ns.output) if ns.output else None,
+                        region=tuple(reg) if reg else None,
+                        max_width=ns.max_width,
+                    )
+                finally:
+                    try:
+                        backend.disconnect()
+                    except Exception:
+                        pass
+                _print_result(res, json_out=ns.json_out)
+                return 0
+            raise ValueError(f"Unknown debug command: {ns.debug_command!r}")
         if cmd == "wait-for":
             args = {"timeout": ns.timeout, "ocr": ns.ocr}
             for k, v in (
@@ -736,6 +803,8 @@ def main(argv: list[str] | None = None) -> int:
                 ("window", ns.window),
                 ("app", ns.app),
                 ("ref", ns.ref),
+                ("since", ns.since),
+                ("event", ns.event),
             ):
                 if v is not None:
                     args[k] = v
@@ -793,6 +862,8 @@ def main(argv: list[str] | None = None) -> int:
                 ("tabId", ns.tab_id),
                 ("ref", ns.ref),
                 ("selector", ns.selector),
+                ("xpath", ns.xpath),
+                ("pierce", ns.pierce),
                 ("x", ns.x),
                 ("y", ns.y),
                 ("text", ns.text),
@@ -800,9 +871,18 @@ def main(argv: list[str] | None = None) -> int:
                 ("expression", ns.expression),
                 ("output", ns.output),
                 ("find", ns.find),
+                ("since", ns.since),
             ):
                 if v is not None:
                     args[k] = v
+            if ns.attrs:
+                args["attrs"] = [x.strip() for x in ns.attrs.split(",") if x.strip()]
+            if ns.styles:
+                args["styles"] = [x.strip() for x in ns.styles.split(",") if x.strip()]
+            if ns.max_nodes is not None:
+                args["maxNodes"] = ns.max_nodes
+            if ns.interactive_only:
+                args["interactiveOnly"] = True
             if ns.target is not None:
                 if act in ("navigate", "open", "start") and "url" not in args:
                     args["url"] = ns.target

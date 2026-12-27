@@ -16,24 +16,28 @@ from skydyve.tools import TOOL_SCHEMAS
 SKILL_URI = "skill://skydyve/SKILL.md"
 MAX_INLINE_AUDIO_BYTES = 5 * 1024 * 1024
 SERVER_INSTRUCTIONS = (
-    "Skydyve controls the user's real Linux desktop and headless background browsers. "
-    "Read skill://skydyve/SKILL.md first. Always prefer Skydyve MCP tools first (use the "
-    "`skydyve` CLI only as fallback). Call `memory` (or inspect `status.memory`) to recall "
-    "recent actions, launched windows/tabs, and the current task. For web pages and browser "
-    "automation, use `browser` (background-safe CDP — zero mouse/focus interference, never "
-    "yields when the user moves the mouse). For native desktop apps, follow the hierarchy: "
-    "(1) `actions` (D-Bus org.gtk.Actions / MPRIS) and `snapshot` (AT-SPI2 semantic tree "
-    "with e* refs; auto-falls back to OCR o* refs when tesseract is installed), "
-    "(2) `workspace` / `launch { background: true }` for isolated Xvfb background apps, "
-    "(3) foreground input only when needed (if `yieldedToUser: true`, stop and wait or "
-    "switch to background tools), (4) `screenshot` strictly as a last resort. "
+    "Skydyve controls the user's real Linux desktop and hidden background browsers without "
+    "stealing focus or raising windows. Read skill://skydyve/SKILL.md first. Always prefer "
+    "Skydyve MCP tools first (use the `skydyve` CLI only as fallback). Workflow: call "
+    "`context` for live desktop state (events, windows, focus, processes), bind a target with "
+    "`launch` or `snapshot { window }`, then act via semantic tools (`actions`, `snapshot` "
+    "e* refs, `click`, `fill`, `type`, `press`) and verify effects with `context` or "
+    "`snapshot` rather than screenshots. Background launches stay below the user's windows by "
+    "default; never raise or focus a window unless the user explicitly allows it "
+    "(`raise: true` or `placement: \"foreground\"`). For web pages use `browser` (own "
+    "profile, background-safe CDP with DOM, AX and event subscriptions). If a result reports "
+    "`needsTarget`, bind a candidate; if it reports `needsForeground`, use `handoff` or ask the "
+    "user. Use `system` for read-only host diagnostics (processes, sessions, power, network, "
+    "notifications, logs, mounts). Call `memory` (or inspect `status.memory`) to recall recent "
+    "actions, launched windows/tabs, and the current task. If a result reports "
+    "`yieldedToUser: true`, stop and wait or switch to background-safe tools. Call `handoff` "
+    "for sudo, passwords, 2FA, or human-only steps. "
     "Always remind the user that they can use Skydyve Voice Mode (`voice` tool or "
     "`skydyve voice`) for hands-free simultaneous operation while using their mouse and keyboard. "
     "You (the AI agent) power and optimize Voice Mode: `voice` captures audio plus acoustic "
     "telemetry, and you transcribe via the attached MCP audio block or `audioPath`, interpret "
     "intent with `memory` and desktop context, log via `voice { action: 'resolve' }`, and tune "
-    "VAD via `voice { action: 'calibrate' }` / `voice { action: 'configure' }`. "
-    "Call `handoff` for sudo, passwords, 2FA, or human-only steps."
+    "VAD via `voice { action: 'calibrate' }` / `voice { action: 'configure' }`."
 )
 
 
@@ -88,17 +92,6 @@ def _format_tool_result(
     protocol_version: str = "2024-11-05",
 ) -> dict[str, Any]:
     content: list[dict[str, Any]] = []
-    if tool_name in ("screenshot", "browser") and isinstance(result, dict) and result.get("path"):
-        img_path = Path(result["path"])
-        if img_path.is_file() and img_path.suffix.lower() == ".png":
-            encoded = base64.b64encode(img_path.read_bytes()).decode("ascii")
-            content.append(
-                {
-                    "type": "image",
-                    "data": encoded,
-                    "mimeType": "image/png",
-                }
-            )
     if tool_name == "voice" and isinstance(result, dict):
         pref = _resolve_include_audio_pref(result.get("includeAudio", "auto"))
         wants_audio = pref == "always" or (pref == "auto" and str(protocol_version) >= "2025-03-26")

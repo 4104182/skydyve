@@ -1,11 +1,13 @@
 ---
 name: skydyve
-description: "See, understand, and navigate a real Linux desktop (Wayland, X11, and isolated background workspaces) using Skydyve. Prefer MCP tools first, zero-cursor OS IPC (D-Bus actions and AT-SPI2) second, background workspace third, foreground input fourth, and screenshots strictly as a last resort."
+description: "See, understand, and navigate a real Linux desktop (Wayland, X11, and hidden background workspaces) using Skydyve. Prefer MCP tools first; work context -> semantic action -> effect check without raising or stealing focus; use a bound target, background-safe OS IPC, and explicit foreground handoff only when needed."
 ---
 
 # Skydyve — Universal Linux Desktop Control
 
 **Skydyve** (`skydyve`) lets you inspect, understand, and operate Linux desktop apps across distributions and desktop managers through a local daemon — including **background control while the user keeps using their mouse and keyboard**.
+
+Skydyve never raises or focuses windows unless the user explicitly permits it (`raise: true` or `placement: "foreground"`). It works without image capture: use live context, semantic accessibility trees, DOM/accessibility trees in the browser, and effect checks instead.
 
 ## Step 0: MCP Setup & Load Gate (Mandatory)
 
@@ -18,109 +20,126 @@ Before automating anything with Skydyve, check whether `skydyve` MCP tools are a
      - Ask the user to **reload/restart their AI client (or refresh MCP servers)** so `skydyve` MCP tools load into this session (you cannot restart your own host client).
      - If `skydyve` is not installed or you lack write/shell access, provide the exact one-line install/setup command or `mcpServers` JSON snippet.
      - If foreground OS permissions are missing (`needsPairing: true` or `uinputAccessible: false`), prompt the user to run `skydyve pair` or approve the OS prompt.
+     - On GNOME Wayland, if `status`/`doctor` reports `needsRelogin: true` or `needsExtension: true`, ask the user to log out and back in once so the Skydyve Bridge extension loads.
    - Only continue via the slower CLI fallback if the user explicitly asks to proceed without reloading MCP (or in a CLI-only environment without MCP support).
 
 ## Interface Priority: MCP First, CLI Fallback
 
-1. **Prefer Skydyve MCP tools first.** When the `skydyve` MCP server is connected, always call its MCP tools directly (`status`, `memory`, `browser`, `voice`, `windows`, `actions`, `snapshot`, `click`, `fill`, `select`, `set_value`, `workspace`, etc.) — persistent keep-alive IPC, typed schemas, and native PNG image blocks when screenshots are genuinely needed.
-2. **Fall back to the `skydyve` CLI** only when MCP tools are unavailable after Step 0 or in shell-only environments (`skydyve status`, `skydyve memory`, `skydyve browser navigate --url https://example.com`, `skydyve voice status`, `skydyve windows`, `skydyve actions`, `skydyve snapshot --window w2`, etc.). Every CLI tool accepts `--json '<object>'` and `--json-out`.
+1. **Prefer Skydyve MCP tools first.** When the `skydyve` MCP server is connected, always call its MCP tools directly (`status`, `context`, `memory`, `browser`, `system`, `voice`, `windows`, `launch`, `actions`, `snapshot`, `click`, `fill`, `select`, `set_value`, `workspace`, etc.) — persistent keep-alive IPC, typed schemas, structured target echoes, and `zOrder`/effect measurements.
+2. **Fall back to the `skydyve` CLI** only when MCP tools are unavailable after Step 0 or in shell-only environments (`skydyve status`, `skydyve context`, `skydyve memory`, `skydyve browser navigate --url https://example.com`, `skydyve system power`, `skydyve voice status`, `skydyve windows`, `skydyve actions`, `skydyve snapshot --window w2`, etc.). Every CLI tool accepts `--json '<object>'` and `--json-out`.
 
 ## Simultaneous Voice Mode & User Reminder
 
 **Always remind the user** (briefly, whenever operating Skydyve on their machine) that they can use **Skydyve Voice Mode** (`voice` MCP tool or `skydyve voice`) to speak instructions hands-free while continuing to use their mouse and keyboard simultaneously.
 
-- **Opt-in microphone only:** Never call `voice { action: "start" }` or open the microphone unless the user asks for voice input. Skydyve never launches an audio screen reader (`ScreenReaderEnabled` is never toggled).
+- **Opt-in microphone only:** Never call `voice { action: "start" }` or open the microphone unless the user asks for voice input. Skydyve never launches an audio screen reader and never toggles `ScreenReaderEnabled`.
 - **Zero interference:** All `voice` calls return `backgroundSafe: true` and never yield on mouse/keyboard activity.
 - **Agent-Powered & Agent-Optimized Voice Loop (default `mode: "agent"`):**
   Skydyve is the thin, zero-dependency, background-safe capture layer (`pw-record`/`arecord`/`ffmpeg` + RMS VAD + acoustic telemetry). **You (the AI agent) power and optimize Voice Mode:**
   1. When the user opts in, run `voice { action: "calibrate", apply: true }` if needed to match their microphone and room noise, or tune parameters with `voice { action: "configure", mode, energyThreshold, silenceSeconds, wakeWord, sttCommand, includeAudio, persist }`.
   2. Capture speech with `voice { action: "listen" }` (push-to-talk) or `voice { action: "start" }` + `voice { action: "poll" }`.
-  3. Transcribe and understand the audio directly via the inline MCP `audio` block (`audio/wav` on MCP `2025-03-26+`) or by reading `audioPath` (or configuring a local/API STT via `voice configure`). Interpret natural language with `memory` + current desktop/browser state, execute background-first Skydyve tools, and log the resolution with `voice { action: "resolve", id, transcript, intent }` (add `tool`, `args`, `execute: true` when dispatching through Skydyve).
+  3. Transcribe and understand the audio directly via the inline MCP `audio` block (`audio/wav` on MCP `2025-03-26+`) or by reading `audioPath` (or configuring a local/API STT via `voice configure`). Interpret natural language with `memory` + `context`/browser state, execute context-first Skydyve tools, and log the resolution with `voice { action: "resolve", id, transcript, intent }` (add `tool`, `args`, `execute: true` when dispatching through Skydyve).
   4. Watch `acoustic` and `agentHandoff.optimizationHints` (clipping, noise floor vs threshold) and proactively adjust VAD settings via `voice configure`.
 
-## Background-First & Screenshot-Last Hierarchy
+## Context-First & Background-First Hierarchy
 
-**Do NOT use screenshots to navigate web pages, normal apps, or switch windows.** Always start at the highest layer that works:
+**Workflow is always: `context` (state + event deltas) → semantic action (`actions`, `snapshot` AT-SPI, browser DOM/AX) → effect check (`context`/`snapshot`/`wait_for`).** Never ask for or rely on image capture; narrate changes from structured results.
 
-0. **Tier 0 — Direct CDP Background Browser (`browser` tool):**
-   - For **all web pages and browser workflows**, use `browser` (`start`, `navigate`, `snapshot`, `click`, `fill`, `press`, `scroll`, `text`, `eval`, `tabs`, `screenshot`).
-   - Runs headless (`--headless=new`, port `9225`, persistent profile) with `backgroundSafe: true` — **never moves the user's mouse, steals focus, or yields when the user is working**.
-1. **Tier 1 — Zero-cursor OS IPC (Background-safe, never moves the user's mouse):**
+0. **Tier 0 — Live Context (`context` tool):**
+   - Call `context` for the warm world model: focused window, stack order with occlusion, bound target, dialogs, busy processes, browser state/events, system flags, recent sequenced events, and source health.
+   - Pass the returned `cursor` as `since` to fetch only deltas (p95 < 15 ms warm). `wait_for` is event-driven and wakes on context events; keep using it for text/window/dialog/ref conditions.
+   - The model reports `world`, `target`, `stack`, `focus`, `dialogs`, `busy`, `system`, `browser`, `events`, and `health`. If a source is degraded, `health` says so; fall back to `snapshot`/`windows`/`dom`.
+1. **Tier 1 — Direct CDP background browser (`browser` tool):**
+   - Use `browser` for all web pages and browser workflows: `start`, `navigate`, `snapshot`, `dom` (shadow/iframe piercing, selectors/xpath, attrs/styles/rects), `ax` (accessibility tree), `events` (console/network/navigation/DOM), `click`, `fill`, `press`, `scroll`, `text`, `eval`, `tabs`.
+   - Runs headless (`--headless=new`, port `9225`, persistent profile) with `backgroundSafe: true`; page events feed `context`. Never calls `Page.bringToFront` or activates a target; never moves the user's mouse or steals focus.
+2. **Tier 2 — Zero-cursor OS IPC (background-safe, never moves the user's mouse):**
    - `actions`: list/invoke `org.gtk.Actions` (app & window actions) and `org.mpris.MediaPlayer2` media controls.
-   - `snapshot` (`e*` refs): compact AT-SPI2 tree (only `showing` widgets, semantic depth so GTK4/libadwaita and Electron trees are intact).
-   - `click` (`e*` → AT-SPI2 `Action`), `fill` (`EditableText`), `select` (`Selection`), `set_value` (`Value`), and `scroll { ref, dx: 0, dy: 0 }` (`scroll_to`) all run with `backgroundSafe: true` — even while the user is actively moving the mouse.
-2. **Tier 2 — Isolated background workspace (`workspace`, `launch --background`):**
-   - When an app needs real mouse/keyboard/clipboard input while the user is working, launch it with `launch { target: "...", background: true }` (or CLI `skydyve launch --background <app>`).
-   - Skydyve runs it inside an isolated `Xvfb` (+ optional `openbox`) virtual display with its own pointer, keyboard, clipboard, and EWMH window focus — your real desktop is 100% untouched.
-3. **Tier 3 — Foreground visible desktop input (`/dev/uinput` or Wayland Portal / X11):**
-   - Used only for user-visible windows when no background API exists.
-   - Never click an occluded/inactive window by raw coordinates; `click` guards against clicking through onto the foreground window.
-   - Respects `userPriority` (yields automatically with `yieldedToUser: true`).
-4. **Tier 4 — Local OCR (`o*` refs):**
-   - Runs automatically (`ocr: "auto"`) only when AT-SPI2 returns fewer than 3 interactive controls and `tesseract` is installed. Check `ocrTargetOccluded: true` warnings before trusting OCR coordinates.
-5. **Tier 5 — Screenshot (`screenshot`) *(STRICT LAST RESORT)*:**
-   - Only for custom canvases (games, GIMP, Blender, charts) or explicit visual verification requested by the user. Always prefer `grid: true` when estimating coordinates.
+   - `snapshot` (`e*` refs): compact AT-SPI2 tree (only `showing` widgets, semantic depth so GTK4/libadwaita and Electron trees remain intact). When `window` is omitted, snapshot operates on the session-bound target.
+   - `click` (`e*` → AT-SPI2 action), `fill` (`EditableText`), `select` (`Selection`), `set_value` (`Value`), and `scroll { ref, dx: 0, dy: 0 }` (`scroll_to`) all run with `backgroundSafe: true` — even while the user is actively moving the mouse.
+3. **Tier 3 — Background placement below user windows (`launch`, default `placement: "below"`):**
+   - `launch { target: "...", placement: "below" }` (or CLI `skydyve launch <app>`) opens on the real desktop **under** the user's windows with activation tokens stripped, verifies the stack/focus with `ZOrderMeter`, binds the new window as the target, and returns `placement` + `zOrder`. `background: true` is an alias for `below`.
+   - For an isolated, invisible Xvfb desktop use `placement: "hidden"` (or `workspace: true`) — existing `workspace` behavior with its own pointer, keyboard, clipboard, and EWMH focus.
+   - On GNOME Wayland, native placement/stacking uses the **Skydyve Bridge** extension over `org.skydyve.Shell` (one logout/login after install). Without it, X11/XWayland stack control still works and native Wayland reports `stackKnown: false` / `needsExtension` while semantic control continues.
+4. **Tier 4 — Input ladder for unfocused/occluded targets:**
+   - AT-SPI actions / EditableText / Selection / Value / `scroll_to` → D-Bus `org.gtk.Actions`/MPRIS → browser CDP DOM events → X11/XWayland `XSendEvent` to the target window only → idle-gated keyboard focus lease (only when the provider supports `focus_no_raise`, the user is idle, and within `focusLeaseMaxMs`; aborts immediately on user input with `yieldedToUser`) → hidden Xvfb workspace → structured `needsForeground` with `hint: "use handoff or pass raise:true with user permission"`.
+   - Never move the real pointer onto an occluded window, never click through onto the user's foreground window, and never silently focus or raise it. `needsForeground: true` means stop and use `handoff` or ask the user.
+5. **Tier 5 — Local OCR (`o*` refs):**
+   - Optional and internal: only for visible/active or workspace targets when AT-SPI2 returns fewer than 3 interactive controls and `tesseract` is installed. Occluded targets are never captured; results report `ocrSkipped: "occluded"`. Prefer context/DOM/AX/AT-SPI over OCR.
+
+## Targets, Placement, and Refusals
+
+- **Bound target:** `launch`, the first successful `snapshot` with `window`, `windows { action: "target", window }`, and `memory { action: "set_target", window }` bind a target. Omitting `window` acts on the bound target — Skydyve never falls back to the currently active window.
+- **Window echo:** every window result includes `{id, app, title, focusedByUser, stackIndex, occluded}`; closed targets return `gone: true` with `lastKnown`; unbound actions return `needsTarget: true` with `candidates`.
+- **Policy:** under `zOrderPolicy: "background"`, focus/raise/maximize paths return `{ok: false, refused: "zOrderPolicy=background", needsForeground: true, window, hint}` unless the caller passes `raise: true` (or `placement: "foreground"` on `launch`) with explicit user permission. Every mutating tool attaches measured `zOrder: {raised, focusChanged, targetStackIndex, focusedByUser, focusWindow, stackKnown}`; unexpected raises set `policyViolation: true`.
+- **Effect checks:** `snapshot { diff: true }`, `context { since }`, or `wait_for --event <type>` confirm the result. Do not assume an action succeeded.
 
 ## Standard Workflow
 
 1. **Step 0:** Confirm `skydyve` MCP tools are loaded (if not, run `skydyve mcp-setup` and ask the user to reload their client).
-2. Call `status` (once per session) and `memory { action: "summary" }` (or inspect `status.memory`) to recall recent actions, launched windows/tabs, and the current task. Use `memory { action: "set_task", task: "..." }` on multi-step tasks.
-3. For **web pages**, use `browser` directly in the background (no physical mouse/focus impact).
-4. For **native apps**, list `windows` (`w1`, `w2`, ...), check `actions { action: "list", window: "wX" }` for direct background D-Bus commands, then call `snapshot { window: "wX", interactive: true }` (cached via `Atspi.Cache.ALL`; use `find` / `within` / `diff` to stay compact).
-5. Act with `browser`, `actions`, `click`, `fill`, `select`, or `set_value`. For interactive GUI apps that shouldn't disturb the user, prefer `launch { target: "...", background: true }`.
-6. Verify with `browser snapshot` / `browser text`, `snapshot { diff: true }`, or `wait_for` — not screenshots.
-7. Include a brief reminder that the user can use **Voice Mode** (`voice` / `skydyve voice`) to give hands-free instructions while working simultaneously.
+2. Call `status` (once per session) and `memory { action: "summary" }` (or inspect `status.memory`) to recall recent actions, launched windows/tabs, and the current task. Use `memory { action: "set_task", task: "..." }` on multi-step tasks. Check `status.wm`, `status.context`, and `status.target`.
+3. Call `context` to see the live stack/focus/dialogs/events and use `wait_for` for changes.
+4. For **web pages**, use `browser` directly (`dom`/`ax`/`events`) — no physical mouse/focus impact.
+5. For **native apps**, use the bound target or `windows { action: "list" }`, check `actions { action: "list", window: "wX" }`, then `snapshot { window: "wX", interactive: true }` (use `find` / `within` / `diff` to stay compact).
+6. Act with `browser`, `actions`, `click`, `fill`, `select`, or `set_value`. To open an app without disturbing the user, use `launch { target: "...", placement: "below" }`.
+7. Verify with `context { since }`, `snapshot { diff: true }`, or `wait_for` (event-driven), and narrate what changed from those results.
+8. Include a brief reminder that the user can use **Voice Mode** (`voice` / `skydyve voice`) to give hands-free instructions while working simultaneously.
 
 ## Tool Reference
 
 | MCP Tool | Key Arguments | CLI Equivalent | Purpose |
 | --- | --- | --- | --- |
-| `status` | — | `skydyve status` | Session, `mcp` setup, `memory`, `browser`, `voice`, `inputBackend`, workspace, AT-SPI2, OCR |
-| `memory` | `action` (`summary`\|`list`\|`set_task`\|`clear`), `limit`, `tool`, `window`, `task`, `note` | `skydyve memory [action]` (`history` alias) | Persistent session memory & redacted 500-event action journal |
-| `browser` | `action`, `url`, `ref`, `selector`, `text`, `key`, `tabId`, `headed`, `port` | `skydyve browser <action>` | Headless/background Chromium CDP control (`backgroundSafe: true`) |
+| `status` | — | `skydyve status` | Session, daemon, `wm`/bridge, `target`, `context`, `mcp` setup, `memory`, `browser`, `voice`, workspace, AT-SPI2, OCR |
+| `context` | `since`, `include` (`stack`/`events`/`dialogs`/`busy`/`system`/`browser`/`focus`), `maxEvents`, `window` | `skydyve context [--since N]` | Live world model + event deltas + source health |
+| `system` | `action` (`processes`\|`sessions`\|`power`\|`network`\|`notifications`\|`logs`\|`mounts`\|`all`), `pid`, `filter`, `limit`, `unit`, `lines`, `priority` | `skydyve system [action]` | Read-only OS state, bounded output, no shell |
+| `memory` | `action` (`summary`\|`list`\|`set_task`\|`clear`\|`target`\|`set_target`\|`clear_target`), `limit`, `tool`, `window`, `task`, `note` | `skydyve memory [action]` (`history` alias) | Persistent session memory, target binding, redacted action journal |
+| `browser` | `action` (`status`\|`start`\|`navigate`\|`snapshot`\|`dom`\|`ax`\|`events`\|`click`\|`fill`\|`press`\|`scroll`\|`text`\|`eval`\|`tabs`\|`stop`), `url`, `ref`, `selector`, `xpath`, `attrs`, `styles`, `since` | `skydyve browser <action>` | Background Chromium CDP control incl. DOM/AX/events (`backgroundSafe: true`) |
 | `voice` | `action` (`status`\|`listen`\|`start`\|`stop`\|`poll`\|`command`\|`calibrate`\|`configure`\|`resolve`), `mode`, `id`, `transcript`, `intent`, `tool`, `args`, `includeAudio`, `energyThreshold`, `persist` | `skydyve voice [action]` | Agent-powered opt-in voice input, telemetry, calibration & routing |
-| `windows` | `action`, `window`, `workspace` | `skydyve windows [action] [window]` | List windows (`/proc` + `inWorkspace`), or focus/close/minimize/maximize |
-| `launch` | `target`, `args`, `background` | `skydyve launch [--background] <target>` | Launch app with a11y flags (optionally in isolated Xvfb workspace) |
+| `windows` | `action` (`list`\|`target`\|`focus`\|`close`\|`minimize`\|`maximize`), `window`, `workspace`, `raise`, `force` | `skydyve windows [action] [window] [--raise]` | List windows/stack/occlusion, bind target, or control windows (focus gated) |
+| `launch` | `target`, `args`, `placement` (`below`\|`hidden`\|`foreground`), `background`, `workspace`, `raise` | `skydyve launch [--placement below\|hidden\|foreground] <target>` | Launch below user windows by default; hidden Xvfb via `hidden`/`--workspace`; binds target |
 | `actions` | `action` (`list`\|`invoke`\|`mpris`), `window`, `name`, `scope`, `param` | `skydyve actions [list\|invoke\|mpris]` | Background-safe D-Bus `org.gtk.Actions` & `MPRIS` control |
-| `snapshot` | `window`, `interactive`, `find`, `diff`, `delta`, `within`, `depth`, `ocr` | `skydyve snapshot [flags]` | Compact semantic UI outline (`e*`) + auto/forced OCR (`o*`) |
-| `click` | `ref` or `x`/`y`, `button`, `double`, `pointer`, `workspace` | `skydyve click <ref\|--x --y>` | AT-SPI2 action (background-safe) → pointer → focus+Enter |
+| `snapshot` | `window`, `interactive`, `find`, `diff`, `delta`, `within`, `depth`, `ocr` | `skydyve snapshot [flags]` | Compact semantic UI outline (`e*`), target-bound by default; OCR only visible/workspace |
+| `click` | `ref` or `x`/`y`, `button`, `double`, `pointer`, `workspace`, `raise` | `skydyve click <ref\|--x --y> [--raise]` | Input ladder: AT-SPI2/XSendEvent/lease → `needsForeground`; explicit `raise` gated |
 | `select` | `ref`, `index`, `window` | `skydyve select <ref> [--index N]` | AT-SPI2 Selection (background-safe) |
 | `set_value` | `ref`, `value`, `window` | `skydyve set-value <ref> <val>` | AT-SPI2 Value (background-safe) |
 | `move` | `x`/`y`, `dx`/`dy`, `ref`, `smooth`, `workspace` | `skydyve move [flags]` | Absolute, relative, or smooth pointer glide |
 | `mouse_button` | `action` (`down`\|`up`), `button`, `x`/`y`, `workspace` | `skydyve mouse-button <down\|up>` | Hold or release a mouse button |
-| `fill` | `ref`, `text`, `paste`, `clear`, `workspace` | `skydyve fill <ref> <text>` | EditableText (background-safe) → focus + Ctrl+A + type/paste |
-| `type` | `text`, `ref`, `paste`, `workspace` | `skydyve type <text>` | Type literal text (or clipboard-preserving paste) |
-| `press` | `combo`, `ref`, `workspace` | `skydyve press <combo>` | Press key or shortcut (`Return`, `Control+S`, `Alt+Tab`) |
-| `hover` | `ref` or `x`/`y`, `workspace` | `skydyve hover <ref\|--x --y>` | Move pointer without clicking |
+| `fill` | `ref`, `text`, `paste`, `clear`, `workspace`, `raise` | `skydyve fill <ref> <text> [--raise]` | EditableText → CDP/XSendEvent/lease → `needsForeground` |
+| `type` | `text`, `ref`, `paste`, `workspace`, `raise` | `skydyve type <text> [--raise]` | Type literal text (or clipboard-preserving paste) via ladder |
+| `press` | `combo`, `ref`, `workspace`, `raise` | `skydyve press <combo> [--raise]` | Press key or shortcut via AT-SPI2/lease/`needsForeground` |
+| `hover` | `ref` or `x`/`y`, `workspace` | `skydyve hover <ref\|--x --y>` | Move pointer without clicking (occluded → `needsForeground`) |
 | `drag` | `fromRef`/`x1,y1`, `toRef`/`x2,y2`, `workspace` | `skydyve drag [flags]` | Drag and drop |
 | `scroll` | `dx`, `dy`, `ref` or `x`/`y`, `workspace` | `skydyve scroll [--ref \| --dy]` | AT-SPI2 `scroll_to` (when `dx=dy=0`) or wheel scroll |
-| `workspace` | `action` (`status`\|`start`\|`stop`), `width`, `height` | `skydyve workspace [status\|start\|stop]` | Manage isolated Xvfb background desktop |
-| `screenshot` | `output`, `region`, `maxWidth`, `grid`, `labels`, `workspace` | `skydyve screenshot [--grid]` | Last-resort PNG capture |
-| `screenshot_diff` | `baseline`, `region`, `threshold` | `skydyve screenshot-diff <baseline>` | Compare fresh screenshot vs baseline |
-| `wait_for` | `text`, `textGone`, `window`, `app`, `ref`, `timeout`, `ocr` | `skydyve wait-for [flags]` | Poll until UI condition holds |
+| `workspace` | `action` (`status`\|`start`\|`stop`), `width`, `height` | `skydyve workspace [status\|start\|stop]` | Manage isolated hidden Xvfb background desktop |
+| `wait_for` | `text`, `textGone`, `window`, `app`, `ref`, `timeout`, `ocr`, `since`, `event` | `skydyve wait-for [flags]` | Event-driven wait (context cursor + event prefix) or stateless condition polling |
 | `clipboard` | `action` (`get`\|`set`\|`copy_focused`), `text`, `workspace` | `skydyve clipboard [action] [text]` | Read, write, or copy focused selection |
 | `handoff` | `message`, `timeout` | `skydyve handoff "<message>"` | Notify user (`Continue` / `skydyve resume`) and wait |
 | `run_steps` | `steps: [{tool, args}, ...]` | `skydyve run-steps '<json>'` | Run ordered steps sequentially |
+
+Human-only diagnostics (not available to MCP/agents): `skydyve doctor` and `skydyve debug`.
 
 ## Self-Healing & Auto-Restart
 
 Skydyve automatically recovers if its built-in display or remote access session is closed:
 
-- **Built-in background display (`workspace` / `Xvfb`):** Automatically restarts if closed or killed unexpectedly while active (`workspace.autoRestart`, `workspace.restartCount`). Only an explicit `workspace { action: "stop" }` or daemon shutdown stops it permanently.
+- **Built-in hidden display (`workspace` / `Xvfb`):** Automatically restarts if closed or killed unexpectedly while active (`workspace.autoRestart`, `workspace.restartCount`). Only an explicit `workspace { action: "stop" }` or daemon shutdown stops it permanently.
 - **On-Demand Wayland Remote Access (`remoteAccessOnDemand: true`):** Skydyve closes the Wayland `RemoteDesktop` / `ScreenCast` session **immediately** when no longer in use (entering `backend.standby: true` with your saved `restore-token` and no persistent sharing indicator) and resumes silently on demand when an operation needs it. If the session drops *mid-operation*, Skydyve auto-reconnects unless you explicitly cancelled (`backend.userCancelled: true`, `backend.restartCount`).
-- **One-step install:** `install.sh` / `skydyve install` automatically checks and installs missing desktop dependencies (including optional `xvfb`/`openbox` workspace packages and `tesseract-ocr`), sets up the `/dev/uinput` `uaccess` udev rule, installs global `SKILL.md` files, and registers `skydyve mcp` in detected agents.
+- **One-step install:** `install.sh` / `skydyve install` automatically checks and installs missing desktop dependencies (including optional `xvfb`/`openbox` workspace packages and `tesseract-ocr`), sets up the `/dev/uinput` `uaccess` udev rule, installs the Skydyve Bridge GNOME extension (unless `--no-extension`), installs global `SKILL.md` files, and registers `skydyve mcp` in detected agents.
 
 ## User Input Priority & Safety
 
-- **User input/output always comes first.** Skydyve keeps the screen silently readable without launching an audio screen reader (`ScreenReaderEnabled` is never toggled).
-- **Use `backgroundSafe: true` tools when the user is busy.** Calls that do not touch the real pointer/keyboard bypass `yieldedToUser`. For foreground input, if any call returns `yieldedToUser: true`, stop and wait or switch to `actions` / `workspace` — never retry in a loop or pass `force: true` unless explicitly permitted.
+- **User input/output always comes first.** Skydyve keeps the screen silently readable without launching an audio screen reader and never toggles `ScreenReaderEnabled`.
+- **Use `backgroundSafe: true` tools when the user is busy.** Calls that do not touch the real pointer/keyboard bypass `yieldedToUser`. For foreground input, if any call returns `yieldedToUser: true`, stop and wait or switch to `actions` / `context` / `browser` / `workspace` — never retry in a loop or pass `force: true` unless explicitly permitted.
+- **Never raise, focus, or steal focus unless the user allows it.** Keep `zOrderPolicy: "background"`; only pass `raise: true` / `placement: "foreground"` when the user has explicitly asked for that window to come forward. If a result says `needsForeground: true` or `refused: "zOrderPolicy=background"`, use `handoff` or ask the user.
 - **Never guess credentials or bypass security prompts.** Use `handoff` for `sudo` passwords, logins/2FA, passkeys, payments, or visual challenges.
 - **Confirm destructive actions.** Ask the user before deleting files, closing unsaved windows, sending messages, or changing critical system settings.
+- **`system` is read-only.** It validates arguments, bounds output to 50 KB, and never runs a shell or root command.
 
 ## Troubleshooting
 
-- **`backend.userCancelled: true`:** The user explicitly cancelled the Wayland Remote Desktop prompt. Do **not** retry in a loop; inform the user and wait until they run `skydyve pair` (or rely on `backgroundSafe: true` `actions`/AT-SPI2 tools).
-- **`needsPairing: true` on Wayland:** Ask the user to run `skydyve pair` once (or enable `/dev/uinput` via `skydyve install`) for foreground input/screenshots. Do not loop.
-- **Check live health fields:** `skydyve status` reports `backend.inputBackend` (`uinput`/`portal`/`x11`), `backend.uinputAvailable`, `backend.connected`, `backend.userCancelled`, `backend.restartCount`, `workspace.running`, and `workspace.restartCount`.
-- **Occluded window click error:** Either run `windows focus <id>`, use `actions` for background D-Bus control, or launch with `launch --background`.
+- **`backend.userCancelled: true`:** The user explicitly cancelled the Wayland Remote Desktop prompt. Do **not** retry in a loop; inform the user and wait until they run `skydyve pair` (or rely on `backgroundSafe: true` `actions`/AT-SPI2/`browser` tools).
+- **`needsPairing: true` on Wayland:** Ask the user to run `skydyve pair` once (or enable `/dev/uinput` via `skydyve install`) for foreground input. Do not loop.
+- **`needsTarget: true`:** Bind a candidate from `candidates` via `windows { action: "target", window: "wX" }`, `snapshot { window: "wX" }`, or `memory { action: "set_target", window: "wX" }`. If the result says `gone: true`, the old target closed — bind a new target.
+- **`needsForeground: true` / `refused: "zOrderPolicy=background"`:** The target is occluded/unfocused and no background-safe input path succeeded. Use `actions`/`context`/`browser`, or ask the user to bring the window forward; `handoff` when a human step is needed.
+- **`needsExtension` / `needsRelogin` on GNOME Wayland:** The Skydyve Bridge extension is not connected. Install with `skydyve install` and ask the user to log out and back in once (extension installs do not take effect until the shell reloads). Until then native Wayland runs in degraded semantic mode while X11/XWayland stack control still works.
+- **`status` / `doctor` health fields:** Check `wm.provider`, `wm.capabilities`, `wm.bridge.connected`, `wm.bridge.needsRelogin`, `context.health`/`lagMs`, `backend.inputBackend`, `backend.connected`, `workspace.running`.
 - **Stale ref error:** Re-run `snapshot` on the target window to refresh `e*`/`o*` refs.

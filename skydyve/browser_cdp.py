@@ -462,6 +462,7 @@ class BrowserManager:
         self._binary: str | None = None
         self._active_tab_id: str | None = None
         self._ws_pool: dict[str, Any] = {}
+        self._event_client: BrowserEventClient | None = None
 
     def _base_url(self, port: int | None = None) -> str:
         p = port if port is not None else (self._port or self.default_port)
@@ -1068,3 +1069,815 @@ class BrowserManager:
                 }
 
             return self._with_page_ws(tab_id, _do)
+
+
+# ---------------------------------------------------------------------------
+# Event-capable CDP connection, browser event client, DOM/AX helpers
+# ---------------------------------------------------------------------------
+
+_DOM_QUERY_JS = r"""
+((selector, xpath, pierce, attrs, styles, maxNodes, visibleOnly) => {
+  const out = [];
+  const errors = [];
+  let truncated = false;
+  const roots = [];
+  const collectRoots = (root, path) => {
+    roots.push({root, path});
+    if (!pierce) return;
+    let nodes;
+    try { nodes = root.querySelectorAll('*'); } catch (e) { return; }
+    for (const el of nodes) {
+      if (el.shadowRoot) collectRoots(el.shadowRoot, `${path} >> shadow(${el.tagName.toLowerCase()})`);
+      const tag = el.tagName.toLowerCase();
+      if (tag === 'iframe' || tag === 'frame') {
+        try {
+          if (el.contentDocument) collectRoots(el.contentDocument, `${path} >> iframe(${el.name || el.id || '?'})`);
+        } catch (e) { errors.push('cross-origin-iframe'); }
+      }
+    }
+  };
+  collectRoots(document, 'document');
+  const isVisible = (el) => {
+    if (!el || el.nodeType !== 1) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width >= 1 && r.height >= 1;
+  };
+  const safeText = (el) => {
+    const tag = el.tagName.toLowerCase();
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    if (tag === 'input' && type === 'password') return '<redacted>';
+    if (el.getAttribute && el.getAttribute('data-skydyve-password') === '1') return '<redacted>';
+    let t = el.innerText || el.textContent || '';
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+      const v = el.value || '';
+      t = type === 'password' ? '<redacted>' : v;
+    }
+    return String(t || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+  };
+  let idx = 0;
+  for (const {root, path} of roots) {
+    let found = [];
+    try {
+      if (xpath) {
+        const res = root.ownerDocument ? root.ownerDocument.evaluate(xpath, root, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null)
+          : document.evaluate(xpath, root, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+        for (let i = 0; i < res.snapshotLength; i++) found.push(res.snapshotItem(i));
+      } else if (selector) {
+        found = Array.from(root.querySelectorAll(selector));
+      }
+    } catch (e) { errors.push(String(e).slice(0, 120)); continue; }
+    for (const el of found) {
+      if (out.length >= maxNodes) { truncated = true; break; }
+      if (!el || el.nodeType !== 1) continue;
+      const visible = isVisible(el);
+      if (visibleOnly && !visible) continue;
+      const rect = el.getBoundingClientRect();
+      const attrObj = {};
+      if (attrs && attrs.length) {
+        for (const name of attrs) {
+          if (name.toLowerCase() === 'value' && (el.type || '').toLowerCase() === 'password') { attrObj[name] = '<redacted>'; continue; }
+          const v = el.getAttribute(name);
+          if (v !== null) attrObj[name] = String(v).slice(0, 200);
+        }
+      } else {
+        for (const a of Array.from(el.attributes || []).slice(0, 20)) {
+          if (a.name === 'value' && (el.type || '').toLowerCase() === 'password') { attrObj[a.name] = '<redacted>'; continue; }
+          attrObj[a.name] = String(a.value).slice(0, 160);
+        }
+      }
+      const styleObj = {};
+      if (styles && styles.length) {
+        const cs = window.getComputedStyle(el);
+        for (const sn of styles) styleObj[sn] = String(cs.getPropertyValue(sn) || '').slice(0, 120);
+      }
+      const tag = el.tagName.toLowerCase();
+      out.push({
+        ref: `dom${++idx}`,
+        tag,
+        role: (el.getAttribute('role') || tag).toLowerCase(),
+        id: el.id || '',
+        text: safeText(el),
+        attrs: attrObj,
+        styles: styleObj,
+        rect: {x: Math.round(rect.x), y: Math.round(rect.y), w: Math.round(rect.width), h: Math.round(rect.height)},
+        path: path,
+        visible,
+      });
+    }
+    if (truncated) break;
+  }
+  return {ok: true, matches: out, count: out.length, truncated, errors: Array.from(new Set(errors)).slice(0, 5)};
+})
+"""
+
+_MUTATION_OBSERVER_JS = r"""
+(() => {
+  if (window.__skydyveMutationInstalled) return true;
+  window.__skydyveMutationInstalled = true;
+  let pending = 0;
+  let added = 0;
+  let removed = 0;
+  let attrs = 0;
+  let timer = null;
+  const flush = () => {
+    timer = null;
+    try {
+      if (typeof window.__skydyveMutation === 'function') {
+        window.__skydyveMutation(JSON.stringify({path: location.href, added: added, removed: removed, attrs: attrs}));
+      }
+    } catch (e) {}
+    added = 0; removed = 0; attrs = 0; pending = 0;
+  };
+  const schedule = () => {
+    if (timer === null) timer = setTimeout(flush, 40);
+  };
+  try {
+    const obs = new MutationObserver((records) => {
+      for (const r of records.slice(0, 100)) {
+        if (r.type === 'childList') {
+          added += r.addedNodes ? r.addedNodes.length : 0;
+          removed += r.removedNodes ? r.removedNodes.length : 0;
+        } else if (r.type === 'attributes') {
+          attrs += 1;
+        }
+        pending += 1;
+      }
+      schedule();
+    });
+    obs.observe(document.documentElement || document, {subtree: true, childList: true, attributes: true, characterData: false});
+  } catch (e) {}
+  return true;
+})()
+"""
+
+
+class _CDPEventConnection:
+    """Threaded CDP WebSocket: routes command responses by id, dispatches events."""
+
+    def __init__(
+        self,
+        ws_url: str,
+        *,
+        on_event: Callable[[str, dict[str, Any], str | None], None] | None = None,
+        label: str | None = None,
+        timeout: float = 10.0,
+    ) -> None:
+        import socket
+
+        self.ws_url = ws_url
+        self.label = label
+        self._on_event = on_event
+        self._timeout = timeout
+        self._sock: socket.socket | None = None
+        self._conn: _CDPWebSocket | None = None
+        self._buf = bytearray()
+        self._send_lock = threading.Lock()
+        self._pending: dict[int, tuple[threading.Event, dict[str, Any]]] = {}
+        self._pending_lock = threading.Lock()
+        self._next_id = 1
+        self._closed = False
+        self._reader: threading.Thread | None = None
+
+    def connect(self) -> None:
+        self._conn = _CDPWebSocket(self.ws_url, timeout=self._timeout)
+        self._conn._connect(self.ws_url, self._timeout)
+        self._sock = self._conn._sock
+        self._reader = threading.Thread(target=self._read_loop, name=f"cdp-events-{self.label or 'conn'}", daemon=True)
+        self._reader.start()
+
+    def _recv_message(self) -> str:
+        assert self._sock is not None
+        buf = bytearray()
+        while True:
+            while True:
+                if len(buf) >= 2:
+                    b0, b1 = buf[0], buf[1]
+                    opcode = b0 & 0x0F
+                    fin = bool(b0 & 0x80)
+                    masked = bool(b1 & 0x80)
+                    ln = b1 & 0x7F
+                    off = 2
+                    if ln == 126:
+                        if len(buf) < 4:
+                            break
+                        ln = int.from_bytes(buf[2:4], "big")
+                        off = 4
+                    elif ln == 127:
+                        if len(buf) < 10:
+                            break
+                        ln = int.from_bytes(buf[2:10], "big")
+                        off = 10
+                    mask = b""
+                    if masked:
+                        if len(buf) < off + 4:
+                            break
+                        mask = bytes(buf[off : off + 4])
+                        off += 4
+                    if len(buf) < off + ln:
+                        break
+                    payload = bytes(buf[off : off + ln])
+                    del buf[: off + ln]
+                    if masked:
+                        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+                    if opcode == 0x8:
+                        raise CDPError("CDP event connection closed by browser")
+                    if opcode == 0x9:
+                        try:
+                            self._sock.sendall(encode_ws_frame(payload, opcode=0xA))
+                        except OSError:
+                            pass
+                        continue
+                    if opcode == 0xA:
+                        continue
+                    return payload.decode("utf-8", errors="replace")
+                break
+            chunk = self._sock.recv(65536)
+            if not chunk:
+                raise CDPError("CDP event connection socket closed")
+            buf.extend(chunk)
+
+    def _recv_some(self) -> bytes:
+        assert self._sock is not None
+        data = self._sock.recv(65536)
+        if not data:
+            raise CDPError("CDP event connection socket closed")
+        return data
+
+    def _read_loop(self) -> None:
+        while not self._closed:
+            try:
+                raw = self._recv_message()
+            except Exception:
+                break
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if "id" in msg:
+                mid = msg.get("id")
+                with self._pending_lock:
+                    item = self._pending.pop(mid, None)
+                if item is not None:
+                    ev, box = item
+                    box["msg"] = msg
+                    ev.set()
+            elif "method" in msg:
+                method = str(msg.get("method") or "")
+                params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+                if self._on_event is not None:
+                    try:
+                        self._on_event(method, params, self.label)
+                    except Exception:
+                        pass
+        self._closed = True
+        with self._pending_lock:
+            for ev, box in self._pending.values():
+                box["error"] = CDPError("CDP connection closed")
+                ev.set()
+            self._pending.clear()
+
+    def send(self, method: str, params: dict[str, Any] | None = None, timeout: float | None = None) -> dict[str, Any]:
+        if self._closed or self._sock is None:
+            raise CDPError("CDP event connection is not connected")
+        with self._send_lock:
+            mid = self._next_id
+            self._next_id += 1
+            ev = threading.Event()
+            box: dict[str, Any] = {}
+            with self._pending_lock:
+                self._pending[mid] = (ev, box)
+            payload = {"id": mid, "method": method, "params": params or {}}
+            try:
+                self._sock.sendall(encode_ws_frame(json.dumps(payload), opcode=0x1))
+            except OSError as exc:
+                with self._pending_lock:
+                    self._pending.pop(mid, None)
+                raise CDPError(f"CDP {method} send failed: {exc}") from exc
+        if not ev.wait(timeout if timeout is not None else self._timeout):
+            with self._pending_lock:
+                self._pending.pop(mid, None)
+            raise CDPError(f"CDP {method} timed out")
+        if "error" in box:
+            raise box["error"]
+        msg = box.get("msg") or {}
+        if "error" in msg:
+            err = msg["error"]
+            detail = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+            raise CDPError(f"CDP {method} failed: {detail}")
+        result = msg.get("result")
+        return result if isinstance(result, dict) else {}
+
+    def close(self) -> None:
+        self._closed = True
+        sock = self._sock
+        self._sock = None
+        if sock is not None:
+            try:
+                sock.sendall(encode_ws_frame(b"", opcode=0x8))
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+class BrowserEventClient:
+    """Persistent CDP event client (separate sockets from sync command pool).
+
+    Never calls Page.bringToFront or Target.activateTarget.
+    """
+
+    FORBIDDEN_METHODS = ("Page.bringToFront", "Target.activateTarget")
+
+    def __init__(
+        self,
+        manager: "BrowserManager",
+        *,
+        callback: Callable[[dict[str, Any]], None] | None = None,
+        max_events: int = 500,
+        poll_interval: float = 0.6,
+    ) -> None:
+        self.manager = manager
+        self._callback = callback
+        self.max_events = max(20, int(max_events))
+        self.poll_interval = max(0.1, float(poll_interval))
+        self._lock = threading.RLock()
+        self._events: list[dict[str, Any]] = []
+        self._browser_conn: _CDPEventConnection | None = None
+        self._page_conns: dict[str, _CDPEventConnection] = {}
+        self._inflight: dict[str, int] = {}
+        self._port: int | None = None
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._methods_sent: list[str] = []
+
+    # ------------------------------------------------------------ lifecycle
+    def set_callback(self, callback: Callable[[dict[str, Any]], None] | None) -> None:
+        with self._lock:
+            self._callback = callback
+
+    def start(self) -> bool:
+        try:
+            port = self.manager._ensure_connected()
+        except Exception:
+            return False
+        self._port = port
+        self._connect_browser(port)
+        self._discover_pages(port)
+        self._stop.clear()
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(target=self._poll_loop, name="cdp-event-poller", daemon=True)
+            self._thread.start()
+        return bool(self._browser_conn or self._page_conns)
+
+    def _poll_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                port = self._port or self.manager._port or self.manager.default_port
+                if not self.manager._is_cdp_alive(port):
+                    self._close_connections()
+                    self._stop.wait(min(2.0, self.poll_interval * 3))
+                    continue
+                self._discover_pages(port)
+            except Exception:
+                pass
+            self._stop.wait(self.poll_interval)
+
+    def _connect_browser(self, port: int) -> None:
+        if self._browser_conn is not None:
+            return
+        try:
+            ver = self.manager._http_json(f"http://127.0.0.1:{port}/json/version", timeout=3.0)
+            ws_url = ver.get("webSocketDebuggerUrl") if isinstance(ver, dict) else None
+            if not ws_url:
+                return
+            conn = _CDPEventConnection(
+                ws_url,
+                on_event=lambda m, p, label: self._dispatch(m, p, label),
+                label="browser",
+            )
+            conn.connect()
+            try:
+                self._send(conn, "Target.setDiscoverTargets", {"discover": True})
+                self._send(conn, "Browser.setDownloadBehavior", {"behavior": "default"})
+            except Exception:
+                pass
+            with self._lock:
+                self._browser_conn = conn
+        except Exception:
+            self._browser_conn = None
+
+    def _discover_pages(self, port: int) -> None:
+        pages = self.manager._raw_pages()
+        live_ids = {str(p.get("id")) for p in pages if p.get("id")}
+        with self._lock:
+            for tid in list(self._page_conns):
+                if tid not in live_ids:
+                    try:
+                        self._page_conns[tid].close()
+                    except Exception:
+                        pass
+                    self._page_conns.pop(tid, None)
+                    self._emit({"type": "tabClosed", "tabId": tid, "summary": f"tab closed {tid}"})
+        for p in pages:
+            tid = str(p.get("id") or "")
+            if not tid or tid in self._page_conns:
+                continue
+            ws_url = p.get("webSocketDebuggerUrl")
+            if not ws_url:
+                continue
+            try:
+                conn = _CDPEventConnection(
+                    ws_url,
+                    on_event=lambda m, pr, label, _tid=tid: self._dispatch(m, pr, _tid),
+                    label=tid,
+                )
+                conn.connect()
+                self._setup_page(conn, p)
+                with self._lock:
+                    self._page_conns[tid] = conn
+                    self._emit(
+                        {
+                            "type": "tabCreated",
+                            "tabId": tid,
+                            "tab": {"id": tid, "title": p.get("title", ""), "url": p.get("url", "")},
+                            "summary": f"tab attached {p.get('title', '')}",
+                        }
+                    )
+            except Exception:
+                continue
+
+    def _setup_page(self, conn: _CDPEventConnection, page: dict[str, Any]) -> None:
+        for method, params in (
+            ("Page.enable", {}),
+            ("Runtime.enable", {}),
+            ("Log.enable", {}),
+            ("Network.enable", {}),
+            ("DOM.enable", {}),
+            ("Accessibility.enable", {}),
+        ):
+            try:
+                self._send(conn, method, params)
+            except Exception:
+                pass
+        try:
+            self._send(conn, "Runtime.addBinding", {"name": "__skydyveMutation"})
+        except Exception:
+            pass
+        try:
+            self._send(
+                conn,
+                "Page.addScriptToEvaluateOnNewDocument",
+                {"source": _MUTATION_OBSERVER_JS},
+            )
+            self._send(
+                conn,
+                "Runtime.evaluate",
+                {"expression": _MUTATION_OBSERVER_JS, "returnByValue": True},
+            )
+        except Exception:
+            pass
+
+    def _send(self, conn: _CDPEventConnection, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        if method in self.FORBIDDEN_METHODS:
+            raise CDPError(f"Refusing forbidden CDP method: {method}")
+        self._methods_sent.append(method)
+        return conn.send(method, params)
+
+    def methods_sent(self) -> list[str]:
+        return list(self._methods_sent)
+
+    def _close_connections(self) -> None:
+        with self._lock:
+            b = self._browser_conn
+            self._browser_conn = None
+            pages = list(self._page_conns.values())
+            self._page_conns.clear()
+        for c in [b, *pages]:
+            if c is not None:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+
+    def close(self) -> None:
+        self._stop.set()
+        self._close_connections()
+
+    def stop(self) -> None:
+        self.close()
+
+    # ------------------------------------------------------------ events
+    def _emit(self, ev: dict[str, Any]) -> None:
+        ev.setdefault("ts", time.time())
+        with self._lock:
+            self._events.append(ev)
+            if len(self._events) > self.max_events:
+                del self._events[: len(self._events) - self.max_events]
+            cb = self._callback
+        if cb is not None:
+            try:
+                cb(ev)
+            except Exception:
+                pass
+
+    def _dispatch(self, method: str, params: dict[str, Any], tab_id: str | None) -> None:
+        tid = tab_id if tab_id and tab_id != "browser" else None
+        ev: dict[str, Any] | None = None
+        if method == "Page.frameNavigated":
+            frame = params.get("frame") or {}
+            if not frame.get("parentId"):
+                url = str(frame.get("url") or "")[:300]
+                ev = {"type": "navigation", "tabId": tid, "url": url, "summary": f"navigated {url[:80]}"}
+        elif method == "Runtime.bindingCalled":
+            if params.get("name") == "__skydyveMutation":
+                payload_raw = str(params.get("payload") or "{}")
+                try:
+                    data = json.loads(payload_raw)
+                except json.JSONDecodeError:
+                    data = {}
+                ev = {
+                    "type": "mutation",
+                    "tabId": tid,
+                    "url": str(data.get("path") or "")[:200],
+                    "added": int(data.get("added") or 0),
+                    "removed": int(data.get("removed") or 0),
+                    "attrs": int(data.get("attrs") or 0),
+                    "summary": f"dom mutation +{int(data.get('added') or 0)}/-{int(data.get('removed') or 0)}",
+                }
+        elif method == "Runtime.consoleAPICalled":
+            if str(params.get("type") or "").lower() == "error":
+                args = params.get("args") or []
+                text = " ".join(str(a.get("value", a.get("description", ""))) for a in args if isinstance(a, dict))[:200]
+                ev = {"type": "consoleError", "tabId": tid, "message": text, "summary": f"console error: {text[:80]}"}
+        elif method == "Runtime.exceptionThrown":
+            details = params.get("exceptionDetails") or {}
+            text = str(details.get("text") or (details.get("exception") or {}).get("description") or "exception")[:200]
+            ev = {"type": "exception", "tabId": tid, "message": text, "summary": f"exception: {text[:80]}"}
+        elif method == "Log.entryAdded":
+            entry = params.get("entry") or {}
+            if str(entry.get("level") or "").lower() in ("error", "warning"):
+                text = str(entry.get("text") or "")[:200]
+                ev = {"type": "consoleError", "tabId": tid, "level": entry.get("level"), "message": text, "summary": f"log {entry.get('level')}: {text[:80]}"}
+        elif method == "Network.requestWillBeSent":
+            with self._lock:
+                self._inflight[tid or "?"] = self._inflight.get(tid or "?", 0) + 1
+        elif method == "Network.loadingFinished":
+            key = tid or "?"
+            with self._lock:
+                self._inflight[key] = max(0, self._inflight.get(key, 1) - 1)
+                if self._inflight[key] == 0:
+                    ev = {"type": "networkIdle", "tabId": tid, "summary": "network idle"}
+        elif method == "Network.loadingFailed":
+            key = tid or "?"
+            with self._lock:
+                self._inflight[key] = max(0, self._inflight.get(key, 1) - 1)
+            ev = {
+                "type": "requestFailed",
+                "tabId": tid,
+                "requestId": params.get("requestId"),
+                "errorText": str(params.get("errorText") or "")[:160],
+                "summary": f"request failed: {str(params.get('errorText') or '')[:80]}",
+            }
+        elif method == "Network.requestWillBeSentExtraInfo":
+            return  # headers dropped by design
+        elif method == "Network.responseReceived":
+            resp = params.get("response") or {}
+            try:
+                status = int(resp.get("status") or 0)
+            except (TypeError, ValueError):
+                status = 0
+            if status >= 400:
+                url = str(resp.get("url") or "")[:300]
+                ev = {
+                    "type": "responseError",
+                    "tabId": tid,
+                    "status": status,
+                    "url": url,
+                    "summary": f"HTTP {status} {url[:80]}",
+                }
+        elif method == "Page.javascriptDialogOpening":
+            ev = {
+                "type": "dialog",
+                "tabId": tid,
+                "dialogType": str(params.get("type") or "")[:40],
+                "message": str(params.get("message") or "")[:200],
+                "summary": f"js dialog {params.get('type')}: {str(params.get('message') or '')[:80]}",
+            }
+        elif method == "Browser.downloadWillBegin":
+            suggested = str(params.get("suggestedFilename") or "")[:160]
+            ev = {"type": "download", "tabId": tid, "filename": suggested, "summary": f"download {suggested}"}
+        elif method == "Target.targetCreated":
+            info = params.get("targetInfo") or {}
+            if info.get("type") == "page":
+                ev = {"type": "tabCreated", "tabId": info.get("targetId"), "tab": {"id": info.get("targetId"), "title": info.get("title", ""), "url": info.get("url", "")}, "summary": "tab created"}
+        elif method == "Target.targetDestroyed":
+            ev = {"type": "tabClosed", "tabId": params.get("targetId"), "summary": "tab closed"}
+        if ev is not None:
+            if tid and "tabId" not in ev:
+                ev["tabId"] = tid
+            self._emit(ev)
+
+    def drain_events(self, *, since: float | None = None, clear: bool = False) -> list[dict[str, Any]]:
+        with self._lock:
+            items = [
+                dict(e)
+                for e in self._events
+                if since is None or float(e.get("ts", 0.0)) > float(since)
+            ]
+            if clear:
+                self._events.clear()
+        return items
+
+
+class _BrowserDomAxMixin:
+    """DOM/AX/events methods mixed into BrowserManager (defined below for clarity)."""
+
+    _event_client: BrowserEventClient | None
+
+    @property
+    def event_client(self) -> BrowserEventClient:
+        with self._lock:
+            if getattr(self, "_event_client", None) is None:
+                self._event_client = BrowserEventClient(self)
+            return self._event_client
+
+    def dom(
+        self,
+        *,
+        tab_id: str | None = None,
+        selector: str | None = None,
+        xpath: str | None = None,
+        pierce: bool = True,
+        attrs: list[str] | None = None,
+        styles: list[str] | None = None,
+        max_nodes: int = 50,
+        visible_only: bool = True,
+    ) -> dict[str, Any]:
+        if not selector and not xpath:
+            raise ValueError("Provide `selector` or `xpath` for browser dom.")
+        max_nodes = max(1, min(200, int(max_nodes or 50)))
+        expr = _DOM_QUERY_JS + (
+            f"({json.dumps(selector or '')}, {json.dumps(xpath or '')}, {json.dumps(bool(pierce))}, "
+            f"{json.dumps(list(attrs or []))}, {json.dumps(list(styles or []))}, {max_nodes}, {json.dumps(bool(visible_only))})"
+        )
+        with self._lock:
+            def _do(ws: Any, page: dict[str, Any]) -> dict[str, Any]:
+                data = self._eval_value(ws, expr)
+                if not isinstance(data, dict):
+                    raise CDPError("Unexpected DOM query result from CDP")
+                matches = data.get("matches") or []
+                return {
+                    "ok": True,
+                    "backgroundSafe": True,
+                    "tab": self._compact_tab(page),
+                    "count": int(data.get("count", len(matches))),
+                    "truncated": bool(data.get("truncated", False)),
+                    "matches": matches[:max_nodes],
+                    "errors": data.get("errors") or [],
+                }
+
+            return self._with_page_ws(tab_id, _do)
+
+    def ax(
+        self,
+        *,
+        tab_id: str | None = None,
+        max_nodes: int = 200,
+        interactive_only: bool = False,
+        find: str | None = None,
+    ) -> dict[str, Any]:
+        max_nodes = max(1, min(1000, int(max_nodes or 200)))
+        needle = (find or "").strip().lower()
+
+        def _do(ws: Any, page: dict[str, Any]) -> dict[str, Any]:
+            ws.send_command("Accessibility.enable")
+            res = ws.send_command("Accessibility.getFullAXTree", {})
+            raw_nodes = res.get("nodes") if isinstance(res, dict) else []
+            raw_nodes = raw_nodes if isinstance(raw_nodes, list) else []
+            by_id: dict[str, dict[str, Any]] = {}
+            children_map: dict[str, list[str]] = {}
+            order: list[str] = []
+            for node in raw_nodes:
+                if not isinstance(node, dict):
+                    continue
+                nid = str(node.get("nodeId") or node.get("backendDOMNodeId") or len(order))
+                role = ((node.get("role") or {}).get("value") if isinstance(node.get("role"), dict) else node.get("role")) or ""
+                name = ((node.get("name") or {}).get("value") if isinstance(node.get("name"), dict) else node.get("name")) or ""
+                val_raw = node.get("value")
+                val = (val_raw.get("value") if isinstance(val_raw, dict) else val_raw)
+                props: dict[str, Any] = {}
+                for p in node.get("properties") or []:
+                    if isinstance(p, dict) and p.get("name"):
+                        pv = p.get("value") or {}
+                        props[str(p["name"])] = pv.get("value") if isinstance(pv, dict) else pv
+                role_s = str(role)
+                if role_s.lower() in ("password", "textbox") and (props.get("protected") or role_s.lower() == "password"):
+                    if val is not None:
+                        val = "<redacted>"
+                name_s = str(name or "").strip()
+                role_low = role_s.lower()
+                interactive_roles = {
+                    "button", "link", "textbox", "checkbox", "radio", "combobox", "listbox",
+                    "menuitem", "tab", "slider", "switch", "spinbutton", "searchbox", "option",
+                }
+                if interactive_only and role_low not in interactive_roles and not props.get("focusable"):
+                    continue
+                if needle and needle not in name_s.lower() and needle not in role_low:
+                    continue
+                if len(by_id) >= max_nodes:
+                    break
+                compact: dict[str, Any] = {
+                    "nodeId": nid,
+                    "role": role_s,
+                    "name": name_s[:200],
+                }
+                if val not in (None, ""):
+                    compact["value"] = str(val)[:200]
+                for key in ("checked", "disabled", "focused", "selected", "expanded", "required", "invalid"):
+                    if key in props and props[key] not in (None, False):
+                        compact[key] = props[key] if not isinstance(props[key], (dict, list)) else str(props[key])[:80]
+                bounds = None
+                try:
+                    if node.get("backendDOMNodeId") is not None:
+                        box = ws.send_command("DOM.getBoxModel", {"backendNodeId": node["backendDOMNodeId"]})
+                        content = (box.get("model") or {}).get("content") if isinstance(box, dict) else None
+                        if isinstance(content, list) and len(content) >= 8:
+                            xs = content[0::2]
+                            ys = content[1::2]
+                            bounds = {
+                                "x": round(min(xs)),
+                                "y": round(min(ys)),
+                                "w": round(max(xs) - min(xs)),
+                                "h": round(max(ys) - min(ys)),
+                            }
+                except Exception:
+                    bounds = None
+                if bounds is not None:
+                    compact["bounds"] = bounds
+                by_id[nid] = compact
+                order.append(nid)
+                for cid in node.get("childIds") or []:
+                    children_map.setdefault(nid, []).append(str(cid))
+                # Also infer parent links when childIds absent
+            # Build tree from roots (nodes not referenced as children), fallback to flat list.
+            child_ids = {c for cs in children_map.values() for c in cs}
+            roots = [nid for nid in order if nid not in child_ids and by_id.get(nid, {}).get("role") not in ("none", "ignored")]
+
+            def build(nid: str, depth: int = 0) -> dict[str, Any] | None:
+                node = by_id.get(nid)
+                if node is None or depth > 60:
+                    return None
+                out = dict(node)
+                kids = [build(cid, depth + 1) for cid in children_map.get(nid, []) if cid in by_id]
+                kids = [k for k in kids if k is not None]
+                if kids:
+                    out["children"] = kids
+                return out
+
+            tree = [t for t in (build(r) for r in roots[:50]) if t is not None]
+            if not tree:
+                tree = [dict(by_id[nid]) for nid in order[:max_nodes]]
+            return {
+                "ok": True,
+                "backgroundSafe": True,
+                "tab": self._compact_tab(page),
+                "count": len(by_id),
+                "truncated": len(raw_nodes) > max_nodes,
+                "nodes": tree[:max_nodes],
+            }
+
+        with self._lock:
+            return self._with_page_ws(tab_id, _do)
+
+    def events(
+        self,
+        *,
+        since: float | None = None,
+        clear: bool = False,
+        ensure_started: bool = True,
+    ) -> dict[str, Any]:
+        client = self.event_client
+        if ensure_started:
+            try:
+                client.start()
+            except Exception:
+                pass
+        items = client.drain_events(since=since, clear=clear)
+        return {
+            "ok": True,
+            "backgroundSafe": True,
+            "count": len(items),
+            "events": items,
+            "methodsSent": client.methods_sent()[-40:],
+        }
+
+
+# Attach DOM/AX/events methods to BrowserManager (defined above).
+BrowserManager.event_client = _BrowserDomAxMixin.event_client  # type: ignore[attr-defined]
+BrowserManager.dom = _BrowserDomAxMixin.dom  # type: ignore[attr-defined]
+BrowserManager.ax = _BrowserDomAxMixin.ax  # type: ignore[attr-defined]
+BrowserManager.events = _BrowserDomAxMixin.events  # type: ignore[attr-defined]

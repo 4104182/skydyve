@@ -61,6 +61,7 @@ RESTORE_TOKEN_PATH: Path = DATA_DIR / "restore-token"
 LOG_PATH: Path = DATA_DIR / "daemon.log"
 HISTORY_PATH: Path = DATA_DIR / "history.jsonl"
 SESSION_PATH: Path = DATA_DIR / "session.json"
+WINDOW_REGISTRY_PATH: Path = DATA_DIR / "window-registry.json"
 BROWSER_PROFILE_DIR: Path = DATA_DIR / "browser-profile"
 
 SOCKET_PATH: Path = RUNTIME_DIR / "skydyve.sock"
@@ -98,6 +99,15 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "voiceMaxDurationSeconds": 15.0,
     "voiceAutoDispatch": False,
     "voiceSttCommand": None,
+    "zOrderPolicy": "background",
+    "backgroundPlacement": "below",
+    "focusLeaseIdleMs": 1500,
+    "focusLeaseMaxMs": 3000,
+    "keepBelowWatch": True,
+    "zOrderSettleMs": 200,
+    "contextMaxEvents": 1000,
+    "contextReconcileMs": 1000,
+    "contextProcsIntervalMs": 500,
 }
 
 

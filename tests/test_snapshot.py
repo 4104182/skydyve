@@ -233,16 +233,39 @@ class TestSnapshot(unittest.TestCase):
         self.assertEqual(auto_snap["ocrCount"], 0)
         self.assertEqual(auto_snap["source"], "atspi")
 
-        # ocr="always" still captures and emits the occlusion warning
+        # ocr="always" on an occluded target is refused (never captures the hidden window)
         snap = mgr.snapshot_window(
             win,
             ocr="always",
             ocr_available=True,
             ocr_runner=lambda: fake_ocr,
         )
-        self.assertTrue(snap["ocrTargetOccluded"])
-        self.assertIn("target window is not active; OCR captured the visible screen", snap["text"])
-        self.assertFalse(mgr.lookup_ref("o1", "w13").window_active)
+        self.assertEqual(snap["ocrCount"], 0)
+        self.assertEqual(snap["source"], "atspi")
+        self.assertEqual(snap["ocrSkipped"], "occluded")
+        self.assertFalse(snap["ocrTargetOccluded"])
+        self.assertNotIn("OtherWindow", snap["text"])
+        self.assertIsNone(mgr.lookup_ref("o1", "w13"))
+        # Workspace targets are still allowed to OCR
+        ws_id = "w14"
+        ws_win = WindowInfo(
+            id=ws_id,
+            app="baobab",
+            title="Devices & Locations",
+            pid=111,
+            role="frame",
+            active=False,
+            accessible=sparse_root,
+        )
+        ws_snap = mgr.snapshot_window(
+            ws_win,
+            ocr="always",
+            ocr_available=True,
+            ocr_runner=lambda: fake_ocr,
+            workspace=True,
+        )
+        self.assertEqual(ws_snap["ocrCount"], 1)
+        self.assertIsNone(ws_snap["ocrSkipped"])
 
 
 if __name__ == "__main__":

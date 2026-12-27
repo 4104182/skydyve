@@ -1,10 +1,14 @@
 # Skydyve
 
-**Skydyve** is a lightweight Linux desktop automation CLI, background daemon, and MCP server that lets AI agents **see, understand, and navigate** a real Linux/Ubuntu desktop on **Wayland** and **X11** — with zero external pip dependencies.
+> Current release: **v0.2.0**.
+
+**Skydyve** (`skydyve`) is a lightweight Linux desktop automation CLI, background daemon, and MCP server that lets AI agents **understand and operate** a real Linux desktop on **Wayland** and **X11** — without stealing focus, raising windows, or interrupting your mouse and keyboard.
+
+Background work is now the default: launches stay **below** your windows, actions target a **bound window**, `context` provides a live world model, and results report measured `zOrder`/effects. No image capture is needed or exposed to agents.
 
 ## Install
 
-Run the one-line installer. It checks the target machine and installs **only missing** prerequisites (`git`, `python3`, desktop packages, and optional OCR), installs `~/.local/bin/skydyve`, adds global `SKILL.md` files, configures detected MCP agents, enables silent session accessibility, and pairs the Wayland portal once:
+Run the one-line installer. It checks the target machine and installs **only missing** prerequisites (`git`, `python3`, desktop packages, and optional OCR), installs `~/.local/bin/skydyve`, adds global `SKILL.md` files, configures detected MCP agents, enables silent session accessibility, installs the **Skydyve Bridge** GNOME Shell extension (one logout/login to activate), and pairs the Wayland portal once:
 
 ```bash
 # Interactive install (humans — prompts via /dev/tty even when piped)
@@ -27,6 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/MO3-Labs/skydyve/main/install.sh | 
 | `--no-pair`            | Skip interactive Wayland portal pairing during install (run `skydyve pair` later).                                      |
 | `--no-skills`          | Skip installing global `SKILL.md` files.                                                                               |
 | `--no-uinput`          | Skip installing `/etc/udev/rules.d/80-skydyve-uinput.rules` (`TAG+="uaccess"`).                                         |
+| `--no-extension`       | Skip installing the Skydyve Bridge GNOME Shell extension.                                                              |
 | `--no-modify-path`     | Do not append `~/.local/bin` to shell profiles (`~/.bashrc`, `~/.zshrc`, `~/.profile`).                                |
 | `-a`, `--agent <name>` | Configure only the named agent(s) (repeatable: `gemini`, `claude`, `cursor`, `opencode`, `codex`).                     |
 | `--dir <path>`         | Custom checkout directory for remote installs (default: `${XDG_DATA_HOME:-~/.local/share}/skydyve/app`).                |
@@ -35,36 +40,45 @@ curl -fsSL https://raw.githubusercontent.com/MO3-Labs/skydyve/main/install.sh | 
 
 > When `git` is missing and cannot be bootstrapped, `install.sh` falls back to downloading the archive tarball via `curl` + `tar`.
 
-## Universal 3-Pillar OS Architecture
+## Architecture
 
-Skydyve works across Linux distributions and desktop managers (GNOME, KDE Plasma, Sway, Hyprland, XFCE, X11, Wayland, headless) with **zero GNOME Shell extensions** and **zero external pip dependencies**:
+Skydyve works across Linux distributions and desktop managers (GNOME, KDE Plasma, Sway, Hyprland, XFCE, X11, Wayland, headless) with zero external pip dependencies:
 
-1. **Zero-Cursor OS IPC (Background-Safe on Any DE):**
-   - Fast lazy **AT-SPI2** semantic tree (`e1`, `e2` refs): checks `showing` first (skipping hidden/collapsed subtrees and skipping redundant D-Bus calls on layout containers), tracks semantic depth so GTK4/libadwaita & Electron trees stay intact, and exposes background `Action`, `EditableText`, `Selection`, `Value`, and `scroll_to`.
-   - Universal **D-Bus** control (`actions` tool): `org.gtk.Actions` (app & window actions), `org.mpris.MediaPlayer2` media control, and `org.freedesktop.Application.Activate` window focus.
-   - Silent upfront accessibility: sets `org.a11y.Status.IsEnabled = true`, `gsettings toolkit-accessibility true`, and `~/.config/environment.d/90-skydyve-a11y.conf` — **never toggles `ScreenReaderEnabled` or launches an audio screen reader**.
-2. **Isolated Background Workspace (`Xvfb` + optional `openbox`):**
-   - `skydyve launch --background <app>` (or `workspace` tool) runs interactive GUI apps inside a private virtual X11 display with its own independent pointer, keyboard, clipboard, and EWMH window focus — your real mouse, keyboard, and visible desktop stay 100% untouched.
-3. **Kernel `/dev/uinput` Virtual HID + Hardened Portal / X11 Fallback:**
-   - Pure-stdlib Linux kernel `/dev/uinput` virtual keyboard & pointer (`<0.5 ms` latency, zero portal session drops, works across Wayland & X11). `skydyve install` sets up a 1-line `TAG+="uaccess"` udev rule (`/etc/udev/rules.d/80-skydyve-uinput.rules`, no root daemon, no re-login).
-   - When `/dev/uinput` is unavailable or for Wayland screenshots, falls back to a hardened `RemoteDesktop` v2 + `ScreenCast` v5 portal (with `Session.Closed` handling, PipeWire EOS detection, and silent `restore-token` auto-reconnect), `grim` on wlroots, or `X11Backend` (`xdotool`/`wmctrl`/`xclip`/`import`).
-   - Local OCR (`o1`, `o2` refs via optional `tesseract-ocr`) and `screenshot` (`--grid` / `--labels`) remain available strictly as last-resort fallbacks for custom canvases.
+1. **Live Context Engine (`context`):**
+   - A background world model tracks focused window, stack order with occlusion, bound target, dialogs, busy processes, browser events, and system flags.
+   - Events are sequenced and coalesced; `context { since }` returns only deltas, and `wait_for` wakes on events instead of polling.
+   - Sensitive fields (passwords, tokens, cookies, clipboard contents, network headers) are redacted before events enter the model.
+2. **Z-order-Safe Background Control:**
+   - **Placement policy:** `zOrderPolicy: "background"` by default. `launch` opens apps **below** your windows (`placement: "below"`), strips activation tokens, arms the compositor to keep them lowered, verifies focus/stack with `ZOrderMeter`, and binds the new window as the target. `placement: "hidden"` (or `workspace: true`) uses an isolated Xvfb desktop; `placement: "foreground"`/`raise: true` requires explicit user permission.
+   - **Bound target:** `launch`, the first `snapshot { window }`, `windows { action: "target" }`, and `memory { action: "set_target" }` bind a target. Calls that omit `window` operate only on the bound target — Skydyve never falls back to the currently active window. Every window echo carries `{id, app, title, focusedByUser, stackIndex, occluded}`; closed targets return `gone: true`; unbound calls return `needsTarget: true` with `candidates`.
+   - **Window-manager providers:** a GNOME Shell bridge extension (`org.skydyve.Shell`) for native Wayland stacking/lowering/no-raise focus; EWMH via `xprop`/`xdotool`/`wmctrl`/`xwininfo` for X11/XWayland; plus Sway, Hyprland, and KDE providers. If a bridge is unavailable, native Wayland degrades to `stackKnown: false`/`needsExtension` while semantic control continues.
+3. **Input Ladder (never fights the user):**
+   - AT-SPI2 actions, `EditableText`, `Selection`, `Value`, `scroll_to` → D-Bus `org.gtk.Actions`/MPRIS → browser CDP DOM events → X11/XWayland `XSendEvent` to the target window only → idle-gated keyboard focus lease (only when `focus_no_raise` is supported, the user is idle, and within `focusLeaseMaxMs`; aborts immediately on user input with `yieldedToUser`) → hidden Xvfb workspace → structured `needsForeground` with a `handoff` hint.
+   - If you are actively interacting, foreground input yields with `{"ok": false, "yieldedToUser": true}` instead of fighting your cursor or keyboard.
+4. **Full Browser Control (`browser` via CDP):**
+   - Own headless Chromium profile over Chrome DevTools Protocol: `start`, `navigate`, `snapshot`, `dom` (shadow-root/iframe piercing, selectors/xpath, attrs/styles/rects), `ax` (accessibility tree), `events`, `click`, `fill`, `press`, `scroll`, `text`, `eval`, `tabs`, `stop`.
+   - Always `backgroundSafe: true`: never calls `Page.bringToFront` or `Target.activateTarget`, never moves your mouse or steals focus. Page navigation/console/network/dialog/DOM events feed `context`.
+5. **Zero-Cursor OS IPC & Accessibility:**
+   - Fast lazy **AT-SPI2** semantic tree (`e*` refs) with `showing` filtering, semantic depth for GTK4/libadwaita and Electron, and background `Action`/`EditableText`/`Selection`/`Value`/`scroll_to`.
+   - Universal **D-Bus** control (`actions`): `org.gtk.Actions` and `org.mpris.MediaPlayer2`.
+   - Silent upfront accessibility (`org.a11y.Status.IsEnabled`, `gsettings toolkit-accessibility`, `environment.d`) — never toggles `ScreenReaderEnabled` and never launches an audio screen reader.
+6. **Hidden Workspace (`Xvfb` + optional `openbox`):**
+   - `workspace` (or `launch --placement hidden`) runs GUI apps on a private virtual X11 display with its own pointer, keyboard, clipboard, and EWMH focus.
+7. **Read-only System Inspection (`system`):**
+   - Validated, shell-free access to `processes`, `sessions`, `power`, `network`, `notifications`, `logs`, and `mounts` with output bounded to 50 KB. Never runs root commands.
+8. **Optional Internal OCR:**
+   - Local OCR (`o*` refs via `tesseract`) is used only when AT-SPI2 returns sparse controls for a **visible/active or workspace** target. Occluded windows are never captured and report `ocrSkipped: "occluded"`.
 
 ## User Input Priority & Safety
 
 Your input and output always come first:
 
-- **Automatic yielding:** Skydyve checks hardware idle time via `org.gnome.Mutter.IdleMonitor` (or `xprintidle` on X11) before any pointer, keyboard, focus, or clipboard-write action. If you are actively interacting (default idle `< 2000ms`), Skydyve waits briefly (`3s`) and returns `{"ok": false, "yieldedToUser": true, "userIdleMs": ...}` instead of fighting your cursor or keyboard.
+- **Never raise or focus silently:** Focus/raise paths return `{ok: false, refused: "zOrderPolicy=background", needsForeground: true, hint}` unless the caller passes `raise: true` (or `placement: "foreground"` on `launch`) with explicit user permission. Every mutating tool measures and returns `zOrder: {raised, focusChanged, targetStackIndex, focusedByUser, focusWindow, stackKnown}` and sets `policyViolation: true` on unexpected raises.
+- **Automatic yielding:** Skydyve checks hardware idle time before any foreground pointer, keyboard, focus, or clipboard-write action. If you are actively interacting, it yields with `{"ok": false, "yieldedToUser": true, "userIdleMs": ...}`.
 - **Explicit override only:** Pass `--force` (CLI) or `force: true` (MCP) only when you explicitly permit interrupting active input.
-- **Non-invasive defaults:** Read-only calls (`status`, `windows list`, `snapshot`, `screenshot`) and direct AT-SPI2 widget actions (`Action.do_action`, `EditableText`) never block or grab your mouse.
-- **Clipboard preservation:** Paste-based `fill` / `type` saves and restores your previous clipboard contents automatically.
-- **Human handoffs:** `handoff` sends a desktop notification with a **Continue** button (or resume via `skydyve resume`) for `sudo` passwords, 2FA, passkeys, payments, or visual challenges.
-
-## Wayland vs X11
-
-- **Wayland (Ubuntu GNOME / KDE / Sway / Hyprland):** Uses Linux kernel `/dev/uinput` for fast foreground input when accessible (no portal session drops), with automatic fallback to a hardened `org.freedesktop.portal.RemoteDesktop` v2 + `org.freedesktop.portal.ScreenCast` v5 session (`persist_mode = 2`, rotating `restore-token`, `Session.Closed` handling, PipeWire EOS guard, and silent auto-reconnect). On wlroots compositors, `grim` is also supported for zero-popup capture.
-  - Because native Wayland windows often report `(0, 0)` frame origins, ref clicks always prefer AT-SPI2 actions first and guard against clicking occluded windows via raw coordinates.
-- **X11 fallback:** Automatically switches to `xdotool`, `wmctrl`, `xclip`, and `import` (or `gnome-screenshot`) with zero portal prompts.
+- **Background-safe by default:** `context`, `snapshot`, `actions`, browser DOM/AX/events, `system`, and direct AT-SPI2 widgets never grab your mouse or move focus.
+- **Clipboard preservation:** Paste-based `fill`/`type` saves and restores your previous clipboard.
+- **Human handoffs:** `handoff` sends a desktop notification with a **Continue** button (or resume via `skydyve resume`) for `sudo` passwords, 2FA, passkeys, payments, or visual challenges. When a target reports `needsForeground`, use `handoff` or ask the user.
 
 ## MCP & Global Skills (MCP First, CLI Fallback)
 
@@ -82,7 +96,7 @@ Your input and output always come first:
 
    Run `skydyve mcp-setup --check` to inspect or `skydyve mcp-setup` to register `skydyve mcp` and refresh global `SKILL.md` files anytime. When MCP tools are not yet loaded, agents following `SKILL.md` automatically register what they can and prompt you to reload/restart your AI client (or approve OS pairing).
 
-   MCP gives agents typed tool schemas, persistent low-latency IPC, native PNG image blocks from `screenshot` and `browser screenshot`, and the `skill://skydyve/SKILL.md` resource.
+   MCP gives agents typed tool schemas, persistent low-latency IPC, structured context/effect results, inline `audio/wav` blocks for opt-in Voice Mode, and the `skill://skydyve/SKILL.md` resource.
 
 2. **Global skill files (CLI fallback & skill discovery):** Installs [SKILL.md](SKILL.md) to `~/.agents/skills/skydyve/SKILL.md` and every detected agent's global skills directory (`~/.gemini/skills/`, `~/.claude/skills/`, `~/.codex/skills/`, `~/.cursor/skills/`, `~/.config/opencode/skills/`).
 
@@ -99,13 +113,16 @@ Manual MCP entry:
 }
 ```
 
-## Session Memory, Background Browser & Voice Mode
+## Session Memory, Context, Browser & Voice Mode
 
 ### Persistent Session Memory (`memory` / `history`)
-Skydyve automatically records a rolling 500-event redacted journal (`~/.local/share/skydyve/history.jsonl`) and active working state (`~/.local/share/skydyve/session.json`, `0600` permissions) shared across MCP, CLI, and daemon restarts. Sensitive keys (`password`, `secret`, `token`, `cookie`) and long payloads (`>120` chars) are redacted automatically.
+Skydyve records a rolling 500-event redacted journal (`~/.local/share/skydyve/history.jsonl`) and active working state (`~/.local/share/skydyve/session.json`, `0600` permissions) shared across MCP, CLI, and daemon restarts. It stores the bound target (`memory target` / `memory set-target` / `memory clear-target`), task notes, and launched windows/tabs. Sensitive keys (`password`, `secret`, `token`, `cookie`) and long payloads (`>120` chars) are redacted automatically.
+
+### Live Context (`context`)
+`context` returns the warm world model: `target`, `stack` (with `stackIndex`, `focused`, `occluded`), `focused`, `dialogs`, `busy`, `browser`, `system`, sequenced `events`, `cursor`, and `health` (per-source health, WM provider/connection/stack status, lag). Pass the previous `cursor` as `since` for deltas only. `wait_for` accepts `since` and `event` for event-driven waits.
 
 ### Uninterrupted Background Browser (`browser` via CDP)
-Control Chromium-based browsers (Chrome, Brave, Chromium) directly over Chrome DevTools Protocol using a pure-stdlib RFC 6455 WebSocket client with pooled tab connections. Defaults to `--headless=new` on port `9225` with a persistent profile (`~/.local/share/skydyve/browser-profile`). Always `backgroundSafe: true` — never moves your mouse, steals focus, or yields when you use the machine.
+Control Chromium-based browsers (Chrome, Brave, Chromium) over Chrome DevTools Protocol using a pure-stdlib RFC 6455 WebSocket client with pooled tab connections. Defaults to `--headless=new` on port `9225` with a persistent profile (`~/.local/share/skydyve/browser-profile`). `dom`, `ax`, and `events` expose page structure and runtime events without visual capture; a dedicated event connection ingests navigation, console errors, failed requests, dialogs, downloads, and DOM mutations into `context`.
 
 ### Simultaneous Voice Input & Control (`voice`)
 Speak instructions hands-free while keeping your hands on the mouse and keyboard. Skydyve captures 16 kHz mono audio via native PipeWire (`pw-record`), ALSA (`arecord`), or `ffmpeg` with pure-stdlib RMS Voice Activity Detection and live acoustic telemetry — and **the AI agent using Skydyve powers and optimizes Voice Mode** (default `mode: "agent"`).
@@ -114,105 +131,10 @@ Speak instructions hands-free while keeping your hands on the mouse and keyboard
 - **Privacy first (opt-in only):** Skydyve never opens your microphone automatically and never launches an audio screen reader (`ScreenReaderEnabled` is never toggled). Use push-to-talk (`skydyve voice listen`) or explicitly start continuous listening (`skydyve voice start --wake-word skydyve`).
 - **Agents always remind you:** `SKILL.md` and MCP `SERVER_INSTRUCTIONS` direct agents to remind you that Voice Mode is available for simultaneous hands-free operation.
 
-## Performance Highlights
+## Wayland vs X11
 
-- **`Atspi.Cache.ALL` batching + lazy `extents`:** Cuts large GTK4 window snapshots (e.g. `Resources`, 663 nodes) from ~709 ms down to ~5–15 ms.
-- **Occluded auto-OCR skip + in-memory grayscale BMP `stdin`:** Avoids 3.5–4.2 s stalls on occluded windows and cuts active OCR overhead.
-- **Fast CLI startup & keep-alive IPC:** Skips `gi`/`GLib` import in short CLI commands, pre-compiles `.pyc` bytecode during install, caches D-Bus PID service names for 5 s, pools CDP WebSockets, and uses a persistent keep-alive socket in `skydyve mcp`.
-- **Fast lossless PNGs:** Uses `compress_level=1` for screenshots.
-
-## CLI Usage
-
-```bash
-# Check / configure MCP registration
-skydyve mcp-setup --check
-skydyve mcp-setup
-
-# Inspect state, memory, windows, and semantic UI tree
-skydyve status
-skydyve memory
-skydyve memory set-task --task "Organize project files" --note "Started scan"
-skydyve doctor
-skydyve windows
-skydyve snapshot
-skydyve snapshot --window w2 --interactive --find "Save"
-skydyve snapshot --window w2 --diff
-skydyve snapshot --ocr always
-
-# Background browser control (CDP, never interrupts your mouse/focus)
-skydyve browser start
-skydyve browser navigate https://example.com
-skydyve browser snapshot
-skydyve browser click b1
-skydyve browser text
-skydyve browser stop
-
-# Opt-in agent-powered hands-free voice mode (simultaneous operation)
-skydyve voice status
-skydyve voice calibrate --duration 2.0 --persist
-skydyve voice configure --mode agent --include-audio auto --persist
-skydyve voice listen
-skydyve voice start --wake-word skydyve --auto-dispatch
-skydyve voice resolve --transcript "check skydyve status" --intent "verify daemon" --tool status --execute
-skydyve voice command "what did you do"
-skydyve voice stop
-
-# Interact using e* (AT-SPI2) or o* (OCR) refs, or explicit coordinates
-skydyve click e3
-skydyve click --x 960 --y 540
-skydyve fill e4 "hello world"
-skydyve type "text" --paste
-skydyve press "Control+s"
-skydyve launch code
-
-# Visual inspection and diffs
-skydyve screenshot --grid --output /tmp/screen.png
-skydyve screenshot --labels --output /tmp/labeled.png
-skydyve screenshot-diff /tmp/screen.png
-
-# Wait, clipboard, handoff, and batched steps
-skydyve wait-for --text "Done" --timeout 15
-skydyve clipboard copy_focused
-skydyve handoff "Please enter your sudo password, then click Continue."
-skydyve run-steps '[{"tool":"click","args":{"ref":"e1"}},{"tool":"press","args":{"combo":"Return"}}]'
-```
-
-Every tool subcommand also accepts `--json '<object>'` and `--json-out`.
-
-### Tool Reference
-
-| Tool              | Purpose                                                                                                     |
-| ----------------- | ----------------------------------------------------------------------------------------------------------- |
-| `status`          | Session, `mcp` setup, `memory`, `browser`, `voice`, `inputBackend`, workspace, AT-SPI2, OCR, user idle      |
-| `memory`          | Persistent session memory & redacted 500-event action journal (`summary`/`list`/`set_task`/`clear`)         |
-| `browser`         | Background Chromium CDP control (tabs, navigate, snapshot, click, fill, press, scroll, text, eval, PNG)     |
-| `voice`           | Agent-powered opt-in voice input, acoustic telemetry, `calibrate`, `configure`, `resolve` & safe routing  |
-| `windows`         | List windows (`w1`, `w2`, ...) with `/proc/<pid>` & `inWorkspace`, or `focus`/`close`/`minimize`/`maximize` |
-| `launch`          | Launch `.desktop` app, command, file, or URL (supports `--background` isolated workspace)                   |
-| `actions`         | List/invoke background-safe D-Bus `org.gtk.Actions` and `org.mpris.MediaPlayer2` controls                   |
-| `select`          | Select a list/tab/menu item via AT-SPI2 `Selection` (background-safe)                                       |
-| `set_value`       | Set a slider/spinbutton value via AT-SPI2 `Value` (background-safe)                                         |
-| `workspace`       | Manage isolated `Xvfb` (+ optional `openbox`) background desktop (`status`/`start`/`stop`)                  |
-| `snapshot`        | Compact semantic UI outline (`e*`) with auto Chromium wake-up and auto/forced OCR (`o*`)                    |
-| `click`           | Click `e*` ref (AT-SPI2 → occluded guard → pointer → focus+Enter), `o*` OCR ref, or `(x, y)`                |
-| `move`            | Move pointer to `(x, y)`, ref, or relative `(dx, dy)` with optional smooth glide                            |
-| `mouse_button`    | Press (`down`) or release (`up`) a mouse button                                                             |
-| `fill`            | Fill an input ref (`EditableText` → focus + `Ctrl+A` + type or clipboard-safe paste)                        |
-| `type`            | Type literal text (or paste with previous clipboard preserved)                                              |
-| `press`           | Press a key or shortcut (`Return`, `Escape`, `Control+S`, `Alt+Tab`, `Super`)                               |
-| `hover`           | Move pointer to a coordinate-valid ref or `(x, y)`                                                          |
-| `drag`            | Drag and drop between refs or coordinates                                                                   |
-| `scroll`          | Scroll horizontally/vertically at optional ref or `(x, y)`                                                  |
-| `screenshot`      | Capture PNG with optional `--region`, `--max-width`, `--grid`, `--labels`                                   |
-| `screenshot_diff` | Compare fresh capture against a baseline PNG                                                                |
-| `wait_for`        | Stateless polling for `text`, `textGone`, `window`, `app`, or `ref`                                         |
-| `clipboard`       | `get`, `set`, or `copy_focused` (`Ctrl+C` + read)                                                           |
-| `handoff`         | Notify user (`Continue` button / `skydyve resume`) and wait                                                  |
-| `run_steps`       | Execute ordered `{tool, args}` steps sequentially, stopping on error or user yield                          |
-
-### Lifecycle Commands
-
-`skydyve install` · `skydyve mcp-setup` · `skydyve pair` · `skydyve doctor` · `skydyve status` · `skydyve memory` · `skydyve browser` · `skydyve voice` · `skydyve serve` · `skydyve restart` · `skydyve stop` · `skydyve resume` · `skydyve mcp` · `skydyve tools` · `skydyve uninstall` · `skydyve version`
+- **Wayland (Ubuntu GNOME / KDE / Sway / Hyprland):** Uses Linux kernel `/dev/uinput` for foreground input when accessible, with automatic fallback to a hardened `org.freedesktop.portal.RemoteDesktop` v2 + `org.freedesktop.portal.ScreenCast` v5 session (`restore-token`, `Session.Closed` handling, silent auto-reconnect) when needed for pointer/input. Native window stack control and placement use the compositor provider (Skydyve Bridge extension on GNOME with one logout/login after install; Sway/Hyprland/KDE native protocols otherwise). Without a native provider, stack knowledge is reported as degraded and semantic control continues.
+- **X11 / XWayland:** Automatically uses `xprop`, `xdotool`, `wmctrl`, `xwininfo`, and `xclip` for EWMH stacking/lowering/no-raise focus and clipboard.
 
 ## Configuration & Dependencies
 
@@ -232,6 +154,15 @@ Settings live in `~/.config/skydyve/settings.json` (defaults applied automatical
   "userPriority": true,
   "userIdleThresholdMs": 2000,
   "yieldWaitSeconds": 0.8,
+  "zOrderPolicy": "background",
+  "backgroundPlacement": "below",
+  "focusLeaseIdleMs": 1500,
+  "focusLeaseMaxMs": 3000,
+  "keepBelowWatch": true,
+  "zOrderSettleMs": 200,
+  "contextMaxEvents": 1000,
+  "contextReconcileMs": 1000,
+  "contextProcsIntervalMs": 500,
   "voiceReminderEnabled": true,
   "voiceMode": "agent",
   "voiceIncludeAudio": "auto",
@@ -244,9 +175,109 @@ Settings live in `~/.config/skydyve/settings.json` (defaults applied automatical
 }
 ```
 
-Set `SKYDYVE_BACKEND=wayland` or `SKYDYVE_BACKEND=x11` to override session auto-detection.
+Set `SKYDYVE_BACKEND=wayland` or `SKYDYVE_BACKEND=x11` to override session auto-detection. Supported package managers for automatic missing-dependency installation: `apt-get` (Ubuntu/Debian), `dnf` (Fedora/RHEL), and `pacman` (Arch). Check status anytime with `skydyve doctor` or `skydyve status`.
 
-Supported package managers for automatic missing-dependency installation: `apt-get` (Ubuntu/Debian), `dnf` (Fedora/RHEL), and `pacman` (Arch). If every required (and optional OCR) package is already present, the package manager is not invoked. Check status anytime with `skydyve doctor`.
+## CLI Usage
+
+```bash
+# Check / configure MCP registration
+skydyve mcp-setup --check
+skydyve mcp-setup
+
+# Inspect state, context, memory, windows, and semantic UI tree
+skydyve status
+skydyve context
+skydyve context --since 42 --include stack,events,dialogs
+skydyve memory
+skydyve memory target
+skydyve memory set-task --task "Organize project files" --note "Started scan"
+skydyve system power
+skydyve system logs --unit skydyve --lines 40
+skydyve doctor
+skydyve windows
+skydyve windows target w2
+skydyve snapshot
+skydyve snapshot --window w2 --interactive --find "Save"
+skydyve snapshot --window w2 --diff
+skydyve snapshot --ocr auto
+
+# Background launch (below user windows) and explicit foreground when permitted
+skydyve launch gedit
+skydyve launch gedit --placement hidden
+skydyve windows focus w2 --raise
+
+# Background browser control (CDP, never interrupts your mouse/focus)
+skydyve browser start
+skydyve browser navigate https://example.com
+skydyve browser snapshot
+skydyve browser dom --selector "#main" --attrs id,class
+skydyve browser ax --interactive-only
+skydyve browser events
+skydyve browser click b1
+skydyve browser text
+skydyve browser stop
+
+# Opt-in agent-powered hands-free voice mode (simultaneous operation)
+skydyve voice status
+skydyve voice calibrate --duration 2.0 --persist
+skydyve voice configure --mode agent --include-audio auto --persist
+skydyve voice listen
+skydyve voice start --wake-word skydyve --auto-dispatch
+skydyve voice resolve --transcript "check skydyve status" --intent "verify daemon" --tool status --execute
+skydyve voice command "what did you do"
+skydyve voice stop
+
+# Interact using e* (AT-SPI2) or o* (internal OCR) refs, or explicit coordinates
+skydyve click e3
+skydyve click --x 960 --y 540
+skydyve fill e4 "hello world"
+skydyve type "text" --paste
+skydyve press "Control+s"
+
+# Event-driven wait, clipboard, handoff, and batched steps
+skydyve wait-for --since 42 --event browser.dialog --timeout 15
+skydyve wait-for --text "Done" --timeout 15
+skydyve clipboard copy_focused
+skydyve handoff "Please enter your sudo password, then click Continue."
+skydyve run-steps '[{"tool":"click","args":{"ref":"e1"}},{"tool":"press","args":{"combo":"Return"}}]'
+```
+
+Every tool subcommand also accepts `--json '<object>'` and `--json-out`.
+
+### Tool Reference
+
+| Tool | Purpose |
+| --- | --- |
+| `status` | Session, `wm`/bridge, `target`, `context` health, `mcp`, `memory`, `browser`, `voice`, input backend, workspace, AT-SPI2, OCR |
+| `context` | Live world model + event deltas (`since`), `include` sections, `maxEvents`, `window` filter |
+| `system` | Read-only OS state: `processes`, `sessions`, `power`, `network`, `notifications`, `logs`, `mounts`, `all` (bounded, no shell) |
+| `memory` | Persistent session memory (`summary`/`list`/`set_task`/`clear`) plus target binding (`target`/`set_target`/`clear_target`) |
+| `browser` | Background Chromium CDP: `status`/`start`/`navigate`/`snapshot`/`dom`/`ax`/`events`/`click`/`fill`/`press`/`scroll`/`text`/`eval`/`tabs`/`stop` |
+| `voice` | Agent-powered opt-in voice input, acoustic telemetry, `calibrate`, `configure`, `resolve`, safe routing |
+| `windows` | List windows (`w1`, `w2`, ...) with stack/occlusion, bind `target`, or `focus`/`close`/`minimize`/`maximize` (focus gated) |
+| `launch` | Launch an app `below` user windows by default, `hidden` (Xvfb) or `foreground` (explicit); auto-binds target; returns `placement` + `zOrder` |
+| `actions` | List/invoke background-safe D-Bus `org.gtk.Actions` and `org.mpris.MediaPlayer2` controls |
+| `select` | Select a list/tab/menu item via AT-SPI2 `Selection` (background-safe) |
+| `set_value` | Set a slider/spinbutton value via AT-SPI2 `Value` (background-safe) |
+| `workspace` | Manage isolated `Xvfb` (+ optional `openbox`) background desktop (`status`/`start`/`stop`) |
+| `snapshot` | Compact semantic UI outline (`e*`) of the bound/explicit target; optional internal OCR for visible/workspace targets |
+| `click` | Act on an `e*` ref, internal OCR ref, or coordinates through the input ladder; returns `needsForeground` when unsafe |
+| `move` | Move pointer to `(x, y)`, ref, or relative `(dx, dy)` |
+| `mouse_button` | Press (`down`) or release (`up`) a mouse button |
+| `fill` | Fill an input ref (`EditableText` → ladder/lease → `needsForeground`) |
+| `type` | Type literal text (or clipboard-preserving paste) |
+| `press` | Press a key or shortcut via AT-SPI2/lease/`needsForeground` |
+| `hover` | Move pointer to a coordinate-valid ref or `(x, y)`; occluded refs return `needsForeground` |
+| `drag` | Drag and drop between refs or coordinates; occluded refs return `needsForeground` |
+| `scroll` | AT-SPI2 `scroll_to` when `dx=dy=0`, else wheel scroll through the ladder |
+| `wait_for` | Event-driven wait (`since`/`event`) and text/window/app/ref condition polling |
+| `clipboard` | `get`, `set`, or `copy_focused` |
+| `handoff` | Notify user (`Continue` button / `skydyve resume`) and wait |
+| `run_steps` | Execute ordered `{tool, args}` steps sequentially, stopping on error or user yield |
+
+### Lifecycle Commands
+
+`skydyve install` · `skydyve uninstall` · `skydyve mcp-setup` · `skydyve pair` · `skydyve doctor` · `skydyve status` · `skydyve context` · `skydyve system` · `skydyve memory` · `skydyve browser` · `skydyve voice` · `skydyve serve` · `skydyve restart` · `skydyve stop` · `skydyve resume` · `skydyve mcp` · `skydyve tools` · `skydyve version`
 
 ## Uninstall
 
@@ -254,7 +285,15 @@ Supported package managers for automatic missing-dependency installation: `apt-g
 skydyve uninstall
 ```
 
-Removes Skydyve MCP entries, global `SKILL.md` files, `~/.local/bin/skydyve`, `~/.config/environment.d/90-skydyve-a11y.conf`, reverts `gsettings toolkit-accessibility` and `org.a11y.Status.IsEnabled`, stops the daemon, and deletes Skydyve config/data/runtime files (including `restore-token`).
+Disables and removes the Skydyve Bridge GNOME extension, removes Skydyve MCP entries, global `SKILL.md` files, `~/.local/bin/skydyve`, `~/.config/environment.d/90-skydyve-a11y.conf`, reverts `gsettings toolkit-accessibility` and `org.a11y.Status.IsEnabled`, stops the daemon, and deletes Skydyve config/data/runtime files (including `restore-token`).
+
+## Troubleshooting
+
+- **`needsRelogin` / `needsExtension` on GNOME Wayland:** Install with `skydyve install` (or `skydyve install --no-extension` to skip) and log out/in once so the Bridge extension loads. Until then native Wayland runs in degraded semantic mode while X11/XWayland stack control still works.
+- **`needsTarget: true`:** Bind a candidate from `candidates` via `windows { action: "target", window: "wX" }`, `snapshot { window: "wX" }`, or `memory { action: "set_target", window: "wX" }`.
+- **`gone: true`:** The bound window closed; bind a new target.
+- **`needsForeground: true` / `refused: "zOrderPolicy=background"`:** The target is occluded/unfocused and no background-safe input path succeeded. Use `actions`/`context`/`browser`, ask the user to bring the window forward, or use `handoff`.
+- **`yieldedToUser: true`:** The user is active; wait or switch to background-safe tools.
 
 ## Running Tests
 

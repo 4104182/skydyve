@@ -220,9 +220,11 @@ class TestAuditFixes(unittest.TestCase):
         engine.snapshots.refs["w16"] = {"e1": occluded_entry}
         engine.snapshots.last_window_id = "w16"
 
-        with self.assertRaises(ValueError) as ctx:
-            engine.dispatch("click", {"ref": "e1"})
-        self.assertIn("not active (occluded)", str(ctx.exception))
+        res = engine.dispatch("click", {"ref": "e1"})
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["needsForeground"])
+        self.assertIn("occluded", res["reason"])
+        self.assertEqual(res["window"]["id"], "w16")
 
 
 if __name__ == "__main__":
