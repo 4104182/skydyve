@@ -144,6 +144,58 @@ class TestExtensionContract(unittest.TestCase):
             self.assertFalse(res_no_cli["needsRelogin"])
             self.assertIn("gnome-extensions", res_no_cli["error"])
 
+    def test_installer_gsettings_fallback_before_shell_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            state = {
+                "enabled-extensions": ["other@ext"],
+                "disabled-extensions": [BRIDGE_UUID],
+            }
+
+            def fake_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                if cmd[:2] == ["gnome-extensions", "enable"]:
+                    return _cp(1, stderr=f"Extension “{BRIDGE_UUID}” does not exist")
+                if cmd[:2] == ["gnome-extensions", "disable"]:
+                    return _cp(1, stderr=f"Extension “{BRIDGE_UUID}” does not exist")
+                if cmd[:3] == ["gsettings", "get", "org.gnome.shell"]:
+                    key = cmd[3]
+                    values = "".join(f"'{item}', " for item in state[key])
+                    return _cp(0, stdout=f"[{values.rstrip(', ')}]\n")
+                if cmd[:3] == ["gsettings", "set", "org.gnome.shell"]:
+                    key, raw = cmd[3], cmd[4]
+                    state[key] = installer._parse_gsettings_strv(raw)
+                    return _cp(0)
+                return _cp(1)
+
+            def fake_which(name: str) -> str | None:
+                if name in ("gnome-extensions", "gsettings"):
+                    return f"/usr/bin/{name}"
+                return None
+
+            with patch.object(installer, "dbus_bridge_connected", return_value=False), patch.object(
+                installer, "gnome_shell_version", return_value="50"
+            ):
+                res = installer.install_gnome_extension(
+                    home_dir=home,
+                    source_dir=self.ext_dir,
+                    which=fake_which,
+                    runner=fake_runner,
+                )
+            self.assertTrue(res["installed"])
+            self.assertTrue(res["enabled"])
+            self.assertTrue(res["needsRelogin"])
+            self.assertNotIn("error", res)
+            self.assertIn(BRIDGE_UUID, state["enabled-extensions"])
+            self.assertNotIn(BRIDGE_UUID, state["disabled-extensions"])
+
+            res_un = installer.uninstall_gnome_extension(
+                home_dir=home,
+                which=fake_which,
+                runner=fake_runner,
+            )
+            self.assertTrue(res_un["removed"])
+            self.assertNotIn(BRIDGE_UUID, state["enabled-extensions"])
+
     def test_installer_uninstall_removes_extension(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)

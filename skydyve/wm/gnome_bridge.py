@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -50,6 +51,94 @@ def parse_shell_version(text: str) -> str | None:
         if tok and tok[0].isdigit():
             return tok.rstrip(",")
     return None
+
+
+def _parse_gsettings_strv(text: str) -> list[str]:
+    return re.findall(r"'([^']+)'", text or "")
+
+
+def _gvariant_strv(items: list[str]) -> str:
+    escaped = [item.replace("'", "") for item in items]
+    return "[" + ", ".join(f"'{item}'" for item in escaped) + "]"
+
+
+def _gsettings_read_extensions(
+    key: str,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> list[str] | None:
+    try:
+        proc = runner(
+            ["gsettings", "get", "org.gnome.shell", key],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        if int(getattr(proc, "returncode", 1)) != 0:
+            return None
+        return _parse_gsettings_strv(getattr(proc, "stdout", "") or "")
+    except Exception:
+        return None
+
+
+def gsettings_extension_enabled(
+    uuid: str = BRIDGE_UUID,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    which: Callable[[str], str | None] = shutil.which,
+) -> bool:
+    """Return whether GNOME Shell is configured to load ``uuid`` on next login."""
+    if not which("gsettings"):
+        return False
+    enabled = _gsettings_read_extensions("enabled-extensions", runner=runner)
+    if not enabled or uuid not in enabled:
+        return False
+    disabled = _gsettings_read_extensions("disabled-extensions", runner=runner)
+    if disabled and uuid in disabled:
+        return False
+    return True
+
+
+def set_gsettings_extension_enabled(
+    uuid: str = BRIDGE_UUID,
+    enabled: bool = True,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    which: Callable[[str], str | None] = shutil.which,
+) -> bool:
+    """Enable/disable an extension in GNOME Shell settings (takes effect at next login)."""
+    if not which("gsettings"):
+        return False
+    enabled_list = _gsettings_read_extensions("enabled-extensions", runner=runner)
+    disabled_list = _gsettings_read_extensions("disabled-extensions", runner=runner)
+    if enabled_list is None or disabled_list is None:
+        return False
+    if enabled:
+        if uuid not in enabled_list:
+            enabled_list.append(uuid)
+        if uuid in disabled_list:
+            disabled_list.remove(uuid)
+    else:
+        if uuid in enabled_list:
+            enabled_list.remove(uuid)
+        if uuid in disabled_list:
+            disabled_list.remove(uuid)
+    try:
+        for key, items in (
+            ("enabled-extensions", enabled_list),
+            ("disabled-extensions", disabled_list),
+        ):
+            proc = runner(
+                ["gsettings", "set", "org.gnome.shell", key, _gvariant_strv(items)],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+            )
+            if int(getattr(proc, "returncode", 1)) != 0:
+                return False
+        return True
+    except Exception:
+        return False
 
 
 class GnomeBridgeProvider(WindowManagerProvider):
@@ -133,6 +222,11 @@ class GnomeBridgeProvider(WindowManagerProvider):
                 ok = "Enabled: Yes" in out or "State: ENABLED" in out or "enabled" in out.lower() and "disabled" not in out.lower()
             except Exception:
                 ok = False
+        if not ok and self._runner is subprocess.run:
+            # A freshly installed extension is not visible to the running shell
+            # until the next login, so gnome-extensions info may still report it
+            # as unknown while enabled-extensions already lists it.
+            ok = gsettings_extension_enabled(BRIDGE_UUID)
         with self._lock:
             self._enabled_cache = (time.monotonic(), ok)
         return ok

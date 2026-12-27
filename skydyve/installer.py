@@ -28,6 +28,11 @@ from skydyve.config import (
     load_restore_token,
 )
 from skydyve.protocol import send_request, stop_daemon
+from skydyve.wm.gnome_bridge import (
+    _parse_gsettings_strv,
+    gsettings_extension_enabled,
+    set_gsettings_extension_enabled,
+)
 
 
 UDEV_UINPUT_RULE_PATH = Path("/etc/udev/rules.d/80-skydyve-uinput.rules")
@@ -123,6 +128,15 @@ def install_gnome_extension(
             enable_error = str(exc)
     else:
         enable_error = "gnome-extensions CLI not found"
+    if not enabled:
+        # The running GNOME Shell only scans the extension directory at login, so
+        # `gnome-extensions enable` can fail right after a fresh copy even though
+        # the files are present. Persist the setting so the next login loads it.
+        if set_gsettings_extension_enabled(EXTENSION_UUID, True, runner=runner, which=which):
+            enabled = True
+            enable_error = None
+        elif enable_error is None:
+            enable_error = "could not enable GNOME extension"
     connected = dbus_bridge_connected()
     return {
         "installed": True,
@@ -160,6 +174,8 @@ def uninstall_gnome_extension(
     if dest.exists():
         shutil.rmtree(dest, ignore_errors=True)
         removed = True
+    if which("gsettings"):
+        set_gsettings_extension_enabled(EXTENSION_UUID, False, runner=runner, which=which)
     return {
         "removed": removed,
         "disabled": disabled,
@@ -591,6 +607,8 @@ def check_dependencies() -> dict[str, Any]:
                 ext_enabled = EXTENSION_UUID in (proc.stdout or "")
             except Exception:
                 ext_enabled = False
+        if not ext_enabled:
+            ext_enabled = gsettings_extension_enabled(EXTENSION_UUID)
     bridge_connected = bool(isinstance(bridge, dict) and bridge.get("connected")) or dbus_bridge_connected()
     needs_relogin = bool(ext_installed and ext_enabled and not bridge_connected)
     needs_extension = bool(
