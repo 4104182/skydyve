@@ -13,6 +13,7 @@ from typing import Any
 from skydyve.backends.base import BackendError
 from skydyve.backends.x11 import X11Backend
 from skydyve.config import DEFAULT_A11Y_ENV, load_settings
+from skydyve.wm.x11_ewmh import X11EwmhProvider
 
 
 def _is_display_free(num: int) -> bool:
@@ -66,6 +67,7 @@ class WorkspaceManager:
         self.display: str | None = None
         self.size: tuple[int, int] | None = None
         self.backend: X11Backend | None = None
+        self.wm_provider: X11EwmhProvider | None = None
         self._tracked_pids: set[int] = set()
         self._auto_restart = (
             bool(load_settings().get("autoRestartWorkspace", True))
@@ -103,6 +105,7 @@ class WorkspaceManager:
             self.display = None
             self.size = None
             self.backend = None
+            self.wm_provider = None
             target_size = self._desired_size
 
         if self._restart_delay > 0:
@@ -216,6 +219,7 @@ class WorkspaceManager:
             self._desired_size = (w, h)
             self._want_running = True
             self.backend = X11Backend(display=disp)
+            self.wm_provider = X11EwmhProvider(display=disp)
             if self._auto_restart:
                 threading.Thread(target=self._watch_xvfb, args=(xvfb_proc,), daemon=True).start()
             return self.status()
@@ -239,6 +243,7 @@ class WorkspaceManager:
             self.display = None
             self.size = None
             self.backend = None
+            self.wm_provider = None
             self._tracked_pids.clear()
             return self.status()
 
@@ -248,6 +253,13 @@ class WorkspaceManager:
                 self.start()
             assert self.backend is not None
             return self.backend
+
+    def provider(self) -> X11EwmhProvider | None:
+        """EWMH provider bound to the workspace display while it is running."""
+        with self._lock:
+            if not self.is_running():
+                return None
+            return self.wm_provider
 
     def isolated_env(self, base_env: dict[str, str] | None = None) -> dict[str, str]:
         with self._lock:

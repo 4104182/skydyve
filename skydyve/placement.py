@@ -119,6 +119,8 @@ class ZOrderMeter:
                     "stackIndex": getattr(w, "stack_index", None),
                     "focused": bool(getattr(w, "focused", False)),
                     "minimized": bool(getattr(w, "minimized", False)),
+                    "below": bool(getattr(w, "below", False)),
+                    "above": bool(getattr(w, "above", False)),
                 }
                 for w in wins
             },

@@ -219,6 +219,14 @@ class TestTargetBinding(unittest.TestCase):
 
         res_explicit = self._dispatch("windows", {"action": "target", "window": "w1"})
         self.assertTrue(res_explicit["gone"])
+        # Querying the bound target after it closed reports gone instead of a stale live echo.
+        res_bound = self._dispatch("windows", {"action": "target"})
+        self.assertFalse(res_bound["ok"])
+        self.assertTrue(res_bound["gone"])
+        self.assertTrue(res_bound["window"]["gone"])
+        mem_bound = self._dispatch("memory", {"action": "target"})
+        self.assertFalse(mem_bound["ok"])
+        self.assertTrue(mem_bound["gone"])
 
         # Unknown window never binds and returns candidates
         unknown = self._dispatch("windows", {"action": "target", "window": "does-not-exist"})

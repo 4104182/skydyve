@@ -373,6 +373,34 @@ class TestEnginePlacement(unittest.TestCase):
         # Background launch did not focus/raise via provider
         self.assertEqual(self.provider.focus_calls, [])
 
+    def test_launch_reports_degraded_when_focus_unobservable_but_below_state_known(self) -> None:
+        # GNOME Wayland without the native bridge: EWMH sees _NET_WM_STATE_BELOW but no focused window.
+        self.provider.windows = [WmWindow(wm_id="0x1", pid=10, app="code", title="Editor", stack_index=0, focused=False)]
+        new_win = _win("w1", "0x2", focused=False, stack=0)
+        new_win.wm_provider = "fake"
+
+        def fake_popen(cmd, env=None, **kwargs):
+            self.provider.windows = [
+                WmWindow(wm_id="0x2", pid=4242, app="gedit", title="Notes", stack_index=0, focused=False, below=True),
+                WmWindow(wm_id="0x1", pid=10, app="code", title="Editor", stack_index=1, focused=False),
+            ]
+            return _FakeProc(4242)
+
+        with patch("skydyve.tools.subprocess.Popen", side_effect=fake_popen), patch.object(
+            self.engine, "_detect_new_window", return_value=new_win
+        ), patch("skydyve.tools.list_windows_and_app_count", return_value=([], 0)), patch(
+            "skydyve.tools.prepare_launch_spec",
+            return_value={"cmd": ["/usr/bin/gedit"], "env": {"PATH": "/usr/bin"}, "kind": "command", "a11yFlagAdded": False},
+        ), patch("skydyve.tools.shutil.which", return_value="/usr/bin/gedit"):
+            res = self.engine.dispatch("launch", {"target": "gedit", "waitSeconds": 0.2})
+        placement = res["placement"]
+        self.assertFalse(placement["verified"])
+        self.assertTrue(placement["degraded"])
+        self.assertTrue(placement["focusPreserved"])
+        self.assertEqual(placement.get("evidence"), {"belowState": True})
+        self.assertIn("_NET_WM_STATE_BELOW", placement.get("warning", ""))
+        self.assertFalse(res["zOrder"]["raised"])
+
     def test_launch_degraded_when_stack_unknown(self) -> None:
         class _NoStackProvider(_DynamicProvider):
             def capabilities(self) -> dict[str, bool]:

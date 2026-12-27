@@ -16,6 +16,7 @@ from typing import Any
 from skydyve.a11y import ocr as ocr_mod
 from skydyve.a11y.snapshot import RefEntry, SnapshotManager
 from skydyve.a11y.tree import (
+    WindowInfo,
     focus_window,
     get_dbus_a11y_status,
     grab_node_focus,
@@ -1116,6 +1117,11 @@ class SkydyveEngine:
         else:
             wins, apps_count = list(raw or []), 0
         wins = list(wins or [])
+        if self.workspace.is_running():
+            try:
+                wins.extend(self._workspace_window_infos())
+            except Exception:
+                pass
         current: set[str] = set()
         for w in wins:
             wid = getattr(w, "id", None)
@@ -1138,6 +1144,61 @@ class SkydyveEngine:
     def _list_windows(self) -> list[Any]:
         wins, _ = self._enumerate_windows()
         return wins
+
+    def _wm_window_to_info(self, wm_w: Any, *, provider: str | None = None) -> WindowInfo | None:
+        wid = str(getattr(wm_w, "wm_id", "") or "")
+        if not wid:
+            return None
+        prov = provider or str(getattr(wm_w, "provider", "") or "") or None
+        rec = None
+        if self.registry is not None:
+            try:
+                rec = self.registry.resolve_or_create(
+                    provider=prov,
+                    wm_id=wid,
+                    stable_seq=getattr(wm_w, "stable_seq", None),
+                    pid=int(getattr(wm_w, "pid", 0) or 0),
+                    app=str(getattr(wm_w, "app", "") or ""),
+                    title=str(getattr(wm_w, "title", "") or ""),
+                )
+            except Exception:
+                rec = None
+        return WindowInfo(
+            id=rec.id if rec is not None else "",
+            app=str(getattr(wm_w, "app", "") or ""),
+            title=str(getattr(wm_w, "title", "") or ""),
+            pid=int(getattr(wm_w, "pid", 0) or 0),
+            role="window",
+            active=bool(getattr(wm_w, "focused", False)),
+            extents=getattr(wm_w, "rect", None),
+            stack_index=getattr(wm_w, "stack_index", None),
+            occluded=False,
+            focused=bool(getattr(wm_w, "focused", False)),
+            minimized=bool(getattr(wm_w, "minimized", False)),
+            workspace=getattr(wm_w, "workspace", None),
+            wm_id=wid,
+            wm_provider=prov,
+            stack_known=getattr(wm_w, "stack_index", None) is not None,
+            stable_seq=getattr(wm_w, "stable_seq", None),
+        )
+
+    def _workspace_window_infos(self) -> list[WindowInfo]:
+        prov = self.workspace.provider()
+        if prov is None:
+            return []
+        try:
+            if not prov.available():
+                return []
+            raw = list(prov.list_windows())
+        except Exception:
+            return []
+        out: list[WindowInfo] = []
+        for wm_w in raw:
+            # Namespace provider so workspace wm_ids never collide with host ids in the registry.
+            win = self._wm_window_to_info(wm_w, provider="workspace:x11_ewmh")
+            if win is not None:
+                out.append(win)
+        return out
 
     @staticmethod
     def _win_threshold(window: Any) -> dict[str, Any]:
@@ -1585,7 +1646,10 @@ class SkydyveEngine:
             if not query:
                 tgt = self.memory.get_target()
                 if tgt:
-                    echo = self._window_echo(tgt)
+                    live = resolve_window(str(tgt.get("id")), wins)
+                    if live is None:
+                        return self._gone_result(tgt)
+                    echo = self._window_echo(live)
                     return {"ok": True, "action": "target", "target": echo, "window": echo, "boundBy": tgt.get("boundBy")}
                 return self._needs_target(wins)
             win = resolve_window(str(query), wins)
@@ -1693,58 +1757,40 @@ class SkydyveEngine:
         before_ids: set[tuple[int, str]],
         before_wm_ids: set[str],
         deadline: float,
+        *,
+        use_ws: bool = False,
     ) -> Any | None:
         needle = Path(target).stem.lower()
         while time.monotonic() < deadline:
-            wins = self._list_windows()
-            for w in wins:
-                if (w.pid, w.title) not in before_ids:
+            if use_ws:
+                for w in self._workspace_window_infos():
+                    if w.wm_id and w.wm_id in before_wm_ids:
+                        continue
                     if w.pid == proc_pid or needle in w.app.lower() or needle in w.title.lower():
                         return w
-            # Fallback to raw WM windows (apps without AT-SPI frames)
-            try:
-                if self.wm is not None and self.wm.available():
-                    for wm_w in self.wm.list_windows():
-                        wid = str(getattr(wm_w, "wm_id", "") or "")
-                        if not wid or wid in before_wm_ids:
-                            continue
-                        if int(getattr(wm_w, "pid", 0) or 0) == proc_pid:
-                            rec = None
-                            if self.registry is not None:
-                                try:
-                                    rec = self.registry.resolve_or_create(
-                                        provider=getattr(wm_w, "provider", None) or getattr(self.wm, "name", "wm"),
-                                        wm_id=wid,
-                                        stable_seq=getattr(wm_w, "stable_seq", None),
-                                        pid=int(getattr(wm_w, "pid", 0) or 0),
-                                        app=str(getattr(wm_w, "app", "") or ""),
-                                        title=str(getattr(wm_w, "title", "") or ""),
-                                    )
-                                except Exception:
-                                    rec = None
-                            from skydyve.a11y.tree import WindowInfo
-
-                            win = WindowInfo(
-                                id=rec.id if rec is not None else "",
-                                app=str(getattr(wm_w, "app", "") or ""),
-                                title=str(getattr(wm_w, "title", "") or ""),
-                                pid=int(getattr(wm_w, "pid", 0) or 0),
-                                role="window",
-                                active=bool(getattr(wm_w, "focused", False)),
-                                extents=getattr(wm_w, "rect", None),
-                                stack_index=getattr(wm_w, "stack_index", None),
-                                occluded=False,
-                                focused=bool(getattr(wm_w, "focused", False)),
-                                minimized=bool(getattr(wm_w, "minimized", False)),
-                                workspace=getattr(wm_w, "workspace", None),
-                                wm_id=wid,
-                                wm_provider=getattr(wm_w, "provider", None) or getattr(self.wm, "name", None),
-                                stack_known=getattr(wm_w, "stack_index", None) is not None,
-                                stable_seq=getattr(wm_w, "stable_seq", None),
-                            )
-                            return win
-            except Exception:
-                pass
+            else:
+                wins = self._list_windows()
+                for w in wins:
+                    if (w.pid, w.title) not in before_ids:
+                        if w.pid == proc_pid or needle in w.app.lower() or needle in w.title.lower():
+                            return w
+                # Fallback to raw WM windows (apps without AT-SPI frames)
+                try:
+                    if self.wm is not None and self.wm.available():
+                        prov_name = getattr(self.wm, "name", "wm")
+                        for wm_w in self.wm.list_windows():
+                            wid = str(getattr(wm_w, "wm_id", "") or "")
+                            if not wid or wid in before_wm_ids:
+                                continue
+                            if int(getattr(wm_w, "pid", 0) or 0) == proc_pid:
+                                win = self._wm_window_to_info(
+                                    wm_w,
+                                    provider=str(getattr(wm_w, "provider", None) or prov_name),
+                                )
+                                if win is not None:
+                                    return win
+                except Exception:
+                    pass
             time.sleep(0.2)
         return None
 
@@ -1803,6 +1849,10 @@ class SkydyveEngine:
             provider_name = st.get("provider")
         except Exception:
             provider_name = None
+        target_below = False
+        if wm_id:
+            win_meta = ((after.get("windows") or {}).get(str(wm_id)) or {})
+            target_below = bool(win_meta.get("below"))
         out: dict[str, Any] = {
             "mode": mode,
             "provider": provider_name,
@@ -1811,12 +1861,22 @@ class SkydyveEngine:
             "verified": bool(verified),
             "degraded": bool(degraded),
         }
+        if target_below:
+            out["evidence"] = {"belowState": True}
         if mode == "below" and not verified:
-            out["warning"] = (
-                "placement could not be verified (stack unknown or target not below focus); never raised the target"
-                if degraded
-                else "target could not be verified below the focused user window"
-            )
+            if not stack_known or after_focus is None:
+                degraded = True
+                out["degraded"] = True
+            if target_below and stack_known and after_focus is None:
+                out["warning"] = (
+                    "native focused-window stack is unavailable while the bridge is disconnected or "
+                    "the focused window is native Wayland; target reports _NET_WM_STATE_BELOW but placement "
+                    "relative to native windows could not be verified"
+                )
+            elif degraded:
+                out["warning"] = "placement could not be verified (stack unknown or target not below focus); never raised the target"
+            else:
+                out["warning"] = "target could not be verified below the focused user window"
         return out
 
     def _tool_launch(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1831,7 +1891,10 @@ class SkydyveEngine:
         before_wins = self._list_windows()
         before_ids = {(w.pid, w.title) for w in before_wins}
         before = self.meter.snapshot(self.wm, None)
-        before_wm_ids = set(str(x) for x in (before.get("windows") or {}).keys())
+        if use_ws:
+            before_wm_ids = {str(w.wm_id) for w in self._workspace_window_infos() if w.wm_id}
+        else:
+            before_wm_ids = set(str(x) for x in (before.get("windows") or {}).keys())
         restore_focus_id = before.get("focused")
 
         base_env = self.workspace.isolated_env() if use_ws else None
@@ -1884,6 +1947,7 @@ class SkydyveEngine:
                 before_ids,
                 before_wm_ids,
                 time.monotonic() + wait_seconds,
+                use_ws=use_ws,
             )
 
         if new_win is not None:
@@ -3048,7 +3112,10 @@ class SkydyveEngine:
             tgt = self.memory.get_target()
             if not tgt:
                 return {"ok": True, "target": None, "window": None}
-            echo = self._window_echo(tgt)
+            live = resolve_window(str(tgt.get("id")), self._list_windows())
+            if live is None:
+                return self._gone_result(tgt)
+            echo = self._window_echo(live)
             return {"ok": True, "action": "target", "target": echo, "window": echo, "boundBy": tgt.get("boundBy")}
         if action == "set_target":
             query = args.get("window")
