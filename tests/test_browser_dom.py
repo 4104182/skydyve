@@ -208,10 +208,14 @@ class TestBrowserDom(unittest.TestCase):
 
     def test_event_connection_preserves_coalesced_and_fragmented_frames(self) -> None:
         class _Sock:
-            def __init__(self, payload: bytes) -> None:
+            def __init__(self, payload: bytes, *, timeouts: int = 0) -> None:
                 self.data = bytearray(payload)
+                self.timeouts = timeouts
 
             def recv(self, n: int) -> bytes:
+                if self.timeouts > 0:
+                    self.timeouts -= 1
+                    raise TimeoutError("idle")
                 if not self.data:
                     return b""
                 out = bytes(self.data[:n])
@@ -226,7 +230,7 @@ class TestBrowserDom(unittest.TestCase):
         conn._closed = False
         frame1 = encode_ws_frame(b'{"id":1,"result":{}}')
         frame2 = encode_ws_frame(b'{"method":"Network.responseReceived","params":{"response":{"status":404}}}')
-        conn._sock = _Sock(frame1 + frame2)
+        conn._sock = _Sock(frame1 + frame2, timeouts=3)
         self.assertIn('"id":1', conn._recv_message())
         self.assertIn("Network.responseReceived", conn._recv_message())
 
@@ -289,6 +293,16 @@ class TestBrowserDom(unittest.TestCase):
             client._dispatch("Page.frameNavigated", {"frame": {"url": "https://x"}}, "tab-1")
             self.assertEqual(client.methods_sent(), [m for m in client.methods_sent()])
             self.assertNotIn("Page.bringToFront", client.methods_sent())
+
+            # A dead page event connection is pruned and reattached on the next discovery pass.
+            page_conn = next(c for c in _FakeConn.created if c.label not in ("browser", None))
+            page_conn.closed = True
+            created_before = len(_FakeConn.created)
+            client._discover_pages(9225)
+            self.assertEqual(len(_FakeConn.created), created_before + 1)
+            replacement = _FakeConn.created[-1]
+            self.assertIs(client._page_conns[page_conn.label], replacement)
+            self.assertIn("Page.enable", [m for m, _ in replacement.sent])
 
             # drain/clear semantics
             drained = client.drain_events()

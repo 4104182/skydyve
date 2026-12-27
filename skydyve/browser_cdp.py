@@ -1263,10 +1263,21 @@ class _CDPEventConnection:
         self._reader = threading.Thread(target=self._read_loop, name=f"cdp-events-{self.label or 'conn'}", daemon=True)
         self._reader.start()
 
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
     def _recv_exact(self, n: int) -> bytes:
         assert self._sock is not None
         while len(self._buf) < n:
-            chunk = self._sock.recv(65536)
+            if self._closed:
+                raise CDPError("CDP event connection closed")
+            try:
+                chunk = self._sock.recv(65536)
+            except TimeoutError:
+                # The underlying socket inherits the short connect timeout. An idle CDP
+                # event stream is normal; keep waiting until data arrives or close().
+                continue
             if not chunk:
                 raise CDPError("CDP event connection socket closed")
             self._buf.extend(chunk)
@@ -1393,6 +1404,7 @@ class BrowserEventClient:
         self.max_events = max(20, int(max_events))
         self.poll_interval = max(0.1, float(poll_interval))
         self._lock = threading.RLock()
+        self._manage_lock = threading.RLock()
         self._events: list[dict[str, Any]] = []
         self._browser_conn: _CDPEventConnection | None = None
         self._page_conns: dict[str, _CDPEventConnection] = {}
@@ -1435,68 +1447,85 @@ class BrowserEventClient:
             self._stop.wait(self.poll_interval)
 
     def _connect_browser(self, port: int) -> None:
-        if self._browser_conn is not None:
-            return
-        try:
-            ver = self.manager._http_json(f"http://127.0.0.1:{port}/json/version", timeout=3.0)
-            ws_url = ver.get("webSocketDebuggerUrl") if isinstance(ver, dict) else None
-            if not ws_url:
+        with self._manage_lock:
+            existing = self._browser_conn
+            if existing is not None and not existing.closed:
                 return
-            conn = _CDPEventConnection(
-                ws_url,
-                on_event=lambda m, p, label: self._dispatch(m, p, label),
-                label="browser",
-            )
-            conn.connect()
+            if existing is not None:
+                try:
+                    existing.close()
+                except Exception:
+                    pass
+                self._browser_conn = None
             try:
-                self._send(conn, "Target.setDiscoverTargets", {"discover": True})
-                self._send(conn, "Browser.setDownloadBehavior", {"behavior": "default"})
+                ver = self.manager._http_json(f"http://127.0.0.1:{port}/json/version", timeout=3.0)
+                ws_url = ver.get("webSocketDebuggerUrl") if isinstance(ver, dict) else None
+                if not ws_url:
+                    return
+                conn = _CDPEventConnection(
+                    ws_url,
+                    on_event=lambda m, p, label: self._dispatch(m, p, label),
+                    label="browser",
+                )
+                conn.connect()
+                try:
+                    self._send(conn, "Target.setDiscoverTargets", {"discover": True})
+                    self._send(conn, "Browser.setDownloadBehavior", {"behavior": "default"})
+                except Exception:
+                    pass
+                with self._lock:
+                    self._browser_conn = conn
             except Exception:
-                pass
-            with self._lock:
-                self._browser_conn = conn
-        except Exception:
-            self._browser_conn = None
+                self._browser_conn = None
 
     def _discover_pages(self, port: int) -> None:
-        pages = self.manager._raw_pages()
-        live_ids = {str(p.get("id")) for p in pages if p.get("id")}
-        with self._lock:
-            for tid in list(self._page_conns):
-                if tid not in live_ids:
+        with self._manage_lock:
+            pages = self.manager._raw_pages()
+            live_ids = {str(p.get("id")) for p in pages if p.get("id")}
+            with self._lock:
+                for tid in list(self._page_conns):
+                    conn = self._page_conns[tid]
+                    stale = tid not in live_ids or bool(getattr(conn, "closed", False))
+                    if not stale:
+                        continue
                     try:
-                        self._page_conns[tid].close()
+                        conn.close()
                     except Exception:
                         pass
                     self._page_conns.pop(tid, None)
-                    self._emit({"type": "tabClosed", "tabId": tid, "summary": f"tab closed {tid}"})
-        for p in pages:
-            tid = str(p.get("id") or "")
-            if not tid or tid in self._page_conns:
-                continue
-            ws_url = p.get("webSocketDebuggerUrl")
-            if not ws_url:
-                continue
-            try:
-                conn = _CDPEventConnection(
-                    ws_url,
-                    on_event=lambda m, pr, label, _tid=tid: self._dispatch(m, pr, _tid),
-                    label=tid,
-                )
-                conn.connect()
-                self._setup_page(conn, p)
+                    if tid not in live_ids:
+                        self._emit({"type": "tabClosed", "tabId": tid, "summary": f"tab closed {tid}"})
+            for p in pages:
+                tid = str(p.get("id") or "")
+                if not tid:
+                    continue
                 with self._lock:
-                    self._page_conns[tid] = conn
-                    self._emit(
-                        {
-                            "type": "tabCreated",
-                            "tabId": tid,
-                            "tab": {"id": tid, "title": p.get("title", ""), "url": p.get("url", "")},
-                            "summary": f"tab attached {p.get('title', '')}",
-                        }
+                    current = self._page_conns.get(tid)
+                    if current is not None and not bool(getattr(current, "closed", False)):
+                        continue
+                ws_url = p.get("webSocketDebuggerUrl")
+                if not ws_url:
+                    continue
+                try:
+                    conn = _CDPEventConnection(
+                        ws_url,
+                        on_event=lambda m, pr, label, _tid=tid: self._dispatch(m, pr, _tid),
+                        label=tid,
                     )
-            except Exception:
-                continue
+                    conn.connect()
+                    self._setup_page(conn, p)
+                    with self._lock:
+                        self._page_conns[tid] = conn
+                        self._emit(
+                            {
+                                "type": "tabCreated",
+                                "tabId": tid,
+                                "tab": {"id": tid, "title": p.get("title", ""), "url": p.get("url", "")},
+                                "summary": f"tab attached {p.get('title', '')}",
+                            }
+                        )
+                except Exception:
+                    continue
 
     def _setup_page(self, conn: _CDPEventConnection, page: dict[str, Any]) -> None:
         for method, params in (
