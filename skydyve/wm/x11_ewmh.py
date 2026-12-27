@@ -309,12 +309,17 @@ class X11EwmhProvider(WindowManagerProvider):
         return False
 
     def focus(self, wm_id: str) -> bool:
+        # Explicit raise/focus path (policy-gated in tools.py): clear background below state,
+        # raise, and activate so a previously lowered target really comes to the front.
         if self._has("wmctrl"):
-            res = self._run(["wmctrl", "-i", "-a", wm_id], timeout=2.0)
+            self._run(["wmctrl", "-i", "-r", wm_id, "-b", "remove,below"], timeout=2.0)
+        if self._has("xdotool"):
+            self._run(["xdotool", "windowraise", wm_id], timeout=2.0)
+            res = self._run(["xdotool", "windowactivate", "--sync", wm_id], timeout=2.0)
             if res is not None and res.returncode == 0:
                 return True
-        if self._has("xdotool"):
-            res = self._run(["xdotool", "windowactivate", "--sync", wm_id], timeout=2.0)
+        if self._has("wmctrl"):
+            res = self._run(["wmctrl", "-i", "-a", wm_id], timeout=2.0)
             return bool(res is not None and res.returncode == 0)
         return False
 

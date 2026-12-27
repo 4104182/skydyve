@@ -860,6 +860,7 @@ class SkydyveEngine:
         self._window_cache: dict[str, Any] = {}
         self._known_window_ids: set[str] = set()
         self._watch_tokens: list[str] = []
+        self._watch_targets: dict[str, str] = {}
         self._effect_target_wm_id: str | None = None
         # Keep the context engine's target mirror in sync with persisted session state.
         try:
@@ -887,6 +888,7 @@ class SkydyveEngine:
             except Exception:
                 pass
         self._watch_tokens.clear()
+        self._watch_targets.clear()
         for obj in (self.context, self.voice, self.browser, self.workspace):
             stopper = getattr(obj, "stop", None)
             if callable(stopper):
@@ -1036,7 +1038,14 @@ class SkydyveEngine:
                     if final_target is None:
                         final_target = self._bound_wm_id()
                     try:
-                        eff = self.effect_recorder.finish(before_eff, self.wm, final_target, res)
+                        raised_override = True if res.get("explicitRaise") and res.get("ok") is not False else None
+                        eff = self.effect_recorder.finish(
+                            before_eff,
+                            self.wm,
+                            final_target,
+                            res,
+                            raised_override=raised_override,
+                        )
                         res["effect"] = eff
                         res.setdefault("zOrder", eff.get("zOrder"))
                         if eff.get("policyViolation"):
@@ -1463,8 +1472,28 @@ class SkydyveEngine:
             ok = window_action(win, "focus", session_type=self.backend.session_type, allow_raise=True)
         if not ok:
             return self._needs_foreground(action, echo, "could not raise/focus target explicitly", extra={"focusFailed": True})
+        if wm_id:
+            self._release_watches_for(str(wm_id))
         self._mark_if_foreground(False)
         return None
+
+    def _release_watches_for(self, wm_id: str | None) -> None:
+        """Stop keep-below watches for a target when the user explicitly raises it."""
+        if not wm_id:
+            return
+        key = str(wm_id)
+        for token, target in list(self._watch_targets.items()):
+            if target != key:
+                continue
+            try:
+                self.wm.release_below(token)
+            except Exception:
+                pass
+            self._watch_targets.pop(token, None)
+            try:
+                self._watch_tokens.remove(token)
+            except ValueError:
+                pass
 
     # ------------------------------------------------------------------ status / windows
     def _tool_status(self, _args: dict[str, Any]) -> dict[str, Any]:
@@ -1605,6 +1634,8 @@ class SkydyveEngine:
                 )
             else:
                 wm_id = getattr(win, "wm_id", None)
+                if wm_id:
+                    self._release_watches_for(str(wm_id))
                 if wm_id and self._provider_caps().get("focus"):
                     try:
                         ok = bool(self.wm.focus(str(wm_id)))
@@ -1627,6 +1658,9 @@ class SkydyveEngine:
             refusal = self.policy.gate_raise("maximize", args, echo)
             if refusal is not None:
                 return {**refusal, "window": echo}
+            wm_id = getattr(win, "wm_id", None)
+            if wm_id:
+                self._release_watches_for(str(wm_id))
         if action not in ("close", "minimize", "maximize"):
             raise ValueError(f"Unknown windows action: {action!r}")
 
@@ -1873,6 +1907,7 @@ class SkydyveEngine:
                 watch_token = self.wm.watch_below([str(new_win.wm_id)], ttl_ms=3600_000)
                 if watch_token:
                     self._watch_tokens.append(watch_token)
+                    self._watch_targets[watch_token] = str(new_win.wm_id)
             except Exception:
                 watch_token = None
 

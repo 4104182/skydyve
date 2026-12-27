@@ -34,6 +34,7 @@ class _DynamicProvider:
         self.windows: list[WmWindow] = []
         self.focus_calls: list[str] = []
         self.lower_calls: list[str] = []
+        self.released: list[str] = []
         self.tokens: list[str] = []
 
     def available(self) -> bool:
@@ -85,6 +86,7 @@ class _DynamicProvider:
         return tok
 
     def release_below(self, token: str) -> bool:
+        self.released.append(token)
         return True
 
 
@@ -420,6 +422,30 @@ class TestEnginePlacement(unittest.TestCase):
             self.assertTrue(allowed["explicitRaise"])
             self.assertEqual(self.provider.focus_calls, ["0x2"])
             self.assertNotIn("policyViolation", allowed)
+            self.assertTrue(allowed["zOrder"]["raised"])
+
+    def test_explicit_raise_releases_keep_below_watch(self) -> None:
+        self.provider.windows = [
+            WmWindow(wm_id="0x1", pid=10, app="code", title="Editor", stack_index=0, focused=True),
+            WmWindow(wm_id="0x2", pid=20, app="gedit", title="Notes", stack_index=1, focused=False),
+        ]
+        token = self.provider.watch_below(["0x2"], ttl_ms=60000)
+        self.assertIsNotNone(token)
+        self.engine._watch_tokens.append(token)
+        self.engine._watch_targets[token] = "0x2"
+        wins = [
+            _win("w1", "0x1", focused=True, stack=0),
+            _win("w2", "0x2", focused=False, stack=1),
+        ]
+        with patch("skydyve.tools.list_windows_and_app_count", return_value=(wins, 2)):
+            refused = self.engine.dispatch("windows", {"action": "focus", "window": "w2"})
+            self.assertFalse(refused["ok"])
+            self.assertIn(token, self.engine._watch_tokens)
+            allowed = self.engine.dispatch("windows", {"action": "focus", "window": "w2", "raise": True})
+            self.assertTrue(allowed["ok"])
+            self.assertEqual(self.provider.released, [token])
+            self.assertNotIn(token, self.engine._watch_tokens)
+            self.assertNotIn(token, self.engine._watch_targets)
 
     def test_dispatch_effect_recorder_flags_unexpected_raise(self) -> None:
         self.provider.windows = [
