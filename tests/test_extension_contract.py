@@ -36,7 +36,7 @@ class TestExtensionContract(unittest.TestCase):
             self.assertIn(v, versions)
         self.assertEqual(self.metadata["session-modes"], ["user"])
         self.assertTrue(self.metadata["description"])
-        self.assertGreaterEqual(int(self.metadata["version"]), 2)
+        self.assertGreaterEqual(int(self.metadata["version"]), 3)
 
     def test_dbus_interface_surface_present(self) -> None:
         for method in (
@@ -88,7 +88,28 @@ class TestExtensionContract(unittest.TestCase):
         hud_core_uri = (self.ext_dir / "hud_core.js").resolve().as_uri()
         script = (
             f"import * as H from '{hud_core_uri}';\n"
-            "if (H.HUD_WIDTH !== 456 || H.STEM_WIDTH !== 192 || H.BAY_WIDTH !== 232) throw new Error('dims');\n"
+            "if (H.DEFAULT_HUD_OPACITY !== 0.5) throw new Error('opacity');\n"
+            "if (H.MARGIN_TOP !== 0 || H.MARGIN_RIGHT !== 0) throw new Error('margins');\n"
+            "const hexes = H.getHexLayout(H.HUD_WIDTH);\n"
+            "if (hexes.length !== 8) throw new Error('expected 8 hexagons, got ' + hexes.length);\n"
+            "const idHex = hexes.find((h) => h.id === 'identity');\n"
+            "if (!idHex) throw new Error('missing identity hex');\n"
+            "if (Math.abs((idHex.cy - idHex.r) - 1) > 0.5) throw new Error('not flush top');\n"
+            "if (Math.abs((idHex.cx + H.HEX_HALF_W) - (H.HUD_WIDTH - 1)) > 0.5) throw new Error('not flush right');\n"
+            "// Collapse/expand animation & hit-test checks\n"
+            "if (!H.pointInHex(idHex.cx, idHex.cy, idHex.cx, idHex.cy, idHex.r)) throw new Error('center miss');\n"
+            "if (H.pointInHex(idHex.cx + idHex.r * 2, idHex.cy, idHex.cx, idHex.cy, idHex.r)) throw new Error('outside hit');\n"
+            "if (H.easeInOutCubic(0) !== 0 || H.easeInOutCubic(1) !== 1) throw new Error('easing bounds');\n"
+            "const fMid = H.interpolateHexFrame(hexes, 0.5, 0.5);\n"
+            "const fCol = H.interpolateHexFrame(hexes, 1.0, 0.5);\n"
+            "if (fCol.length !== 8) throw new Error('collapsed frame len');\n"
+            "if (fCol[fCol.length - 1].id !== 'identity') throw new Error('anchor not last/top');\n"
+            "if (fCol[fCol.length - 1].cx !== idHex.cx || fCol[fCol.length - 1].cy !== idHex.cy) throw new Error('anchor moved');\n"
+            "const target0 = fCol.find((h) => h.id === 'target');\n"
+            "if (Math.hypot(target0.cx - idHex.cx, target0.cy - idHex.cy) > 30) throw new Error('target not stacked under anchor');\n"
+            "if (fMid.length !== 8) throw new Error('mid frame len');\n"
+            "const st = H.normalizeHudState({}, {recentLogs: ['a', 'b', 'c', 'd', 'e']});\n"
+            "if (st.recentLogs.length !== 4) throw new Error('recentLogs not capped at 4');\n"
             "print('gjs-hud-core-ok');\n"
         )
         with tempfile.NamedTemporaryFile("w", suffix=".mjs", delete=True) as f:

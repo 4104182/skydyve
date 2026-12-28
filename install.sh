@@ -178,32 +178,9 @@ EOF
   }
 
   confirm_install() {
-    if [[ "$YES" -eq 1 || "$NON_INTERACTIVE" -eq 1 ]]; then
-      return 0
-    fi
-    if [[ ! -r /dev/tty ]]; then
-      return 0
-    fi
-    tui_banner
-    printf '%s┌─ INSTALLATION PLAN ────────────────────────────────────────────┐%s\n' "$C_DIM" "$C_RESET" >&2
-    printf '%s│%s  %s1.%s Check & install only missing Linux deps (+ OCR & Xvfb)    %s│%s\n' "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" >&2
-    printf '%s│%s  %s2.%s Install ~/.local/bin/skydyve, B&W logo, SKILL.md & uinput %s│%s\n' "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" >&2
-    printf '%s│%s  %s3.%s Register `skydyve mcp` in detected local AI agents        %s│%s\n' "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" >&2
-    printf '%s│%s  %s4.%s Enable silent session accessibility (no audio reader)     %s│%s\n' "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" >&2
-    printf '%s│%s  %s5.%s Install Skydyve Bridge + sculpted Voice HUD extension     %s│%s\n' "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" >&2
-    printf '%s└────────────────────────────────────────────────────────────────┘%s\n' "$C_DIM" "$C_RESET" >&2
-    local reply=""
-    printf '%s▸ Proceed with Skydyve installation?%s %s[Y/n]%s ' "$C_BOLD$C_AMBER" "$C_RESET" "$C_DIM" "$C_RESET" >/dev/tty
-    IFS= read -r reply </dev/tty || true
-    case "${reply:-Y}" in
-      [Yy]|[Yy][Ee][Ss]|"")
-        return 0
-        ;;
-      *)
-        tui_err "Skydyve installation cancelled."
-        exit 0
-        ;;
-    esac
+    # Interactive runs launch directly into the full-screen mouse-interactive Skydyve TUI,
+    # which handles option toggles and confirmation natively.
+    return 0
   }
 
   fetch_tarball() {

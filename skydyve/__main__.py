@@ -534,6 +534,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_voice.add_argument("--tts-cmd", dest="tts_cmd")
     p_voice.add_argument("--tts-voice", dest="tts_voice")
     p_voice.add_argument("--tts-rate", dest="tts_rate")
+    p_voice.add_argument("--ai-provider", dest="ai_provider", choices=["auto", "gemini", "openai", "elevenlabs", "custom"])
+    p_voice.add_argument("--ai-voice", dest="ai_voice")
+    p_voice.add_argument("--offline-fallback", dest="allow_offline_fallback", action=argparse.BooleanOptionalAction, default=None, help="Allow/forbid local offline TTS fallback when no AI/neural voice is configured.")
     p_voice.add_argument("--audio-path", dest="audio_path")
     p_voice.add_argument("--wait", action="store_true", help="Wait for TTS playback to finish for `voice speak`.")
     p_voice.add_argument("--speak", dest="voice_speak", action=argparse.BooleanOptionalAction, default=None, help="Speak reply aloud during `voice resolve`.")
@@ -646,14 +649,17 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(res, indent=2))
             return 0 if res.get("ok") else 1
         if cmd == "install":
+            from skydyve.config import detect_session_type
             from skydyve.installer import run_install
-            from skydyve.tui import InstallTUI, should_use_tui
+            from skydyve.tui import DEFAULT_AGENTS, InstallApp, InstallOptions, should_use_tui
 
-            use_tui = should_use_tui(json_out=ns.json_out, plain=ns.plain)
+            use_tui = should_use_tui(
+                json_out=ns.json_out,
+                plain=ns.plain,
+                non_interactive=ns.non_interactive,
+            )
             if use_tui:
-                tui = InstallTUI()
-                tui.start()
-                res = run_install(
+                opts = InstallOptions(
                     auto_install_deps=not ns.no_deps,
                     include_ocr=not ns.no_ocr_deps,
                     include_workspace=not ns.no_workspace_deps,
@@ -662,14 +668,33 @@ def main(argv: list[str] | None = None) -> int:
                     no_skills=ns.no_skills,
                     no_uinput=ns.no_uinput,
                     no_extension=ns.no_extension,
-                    yes=ns.yes,
-                    non_interactive=ns.non_interactive,
-                    agents=ns.agent,
-                    progress_callback=tui.update,
-                    pause_ui=tui.pause,
-                    resume_ui=tui.resume,
+                    agents=list(ns.agent) if ns.agent else list(DEFAULT_AGENTS),
                 )
-                tui.render_summary(res)
+                app = InstallApp(options=opts, yes=ns.yes, session_type=detect_session_type())
+
+                def _run(selected: InstallOptions, ui: InstallApp) -> dict[str, Any]:
+                    return run_install(
+                        auto_install_deps=selected.auto_install_deps,
+                        include_ocr=selected.include_ocr,
+                        include_workspace=selected.include_workspace,
+                        no_a11y=selected.no_a11y,
+                        no_pair=selected.no_pair,
+                        no_skills=selected.no_skills,
+                        no_uinput=selected.no_uinput,
+                        no_extension=selected.no_extension,
+                        yes=True,
+                        non_interactive=ns.non_interactive,
+                        agents=selected.agents or None,
+                        progress_callback=ui.update,
+                        pause_ui=ui.pause,
+                        resume_ui=ui.resume,
+                    )
+
+                res = app.run(_run, auto_exit_on_yes=bool(ns.non_interactive))
+                if res.get("cancelled"):
+                    print("Skydyve installation cancelled.")
+                    return 0
+                print(json.dumps(res, indent=2))
             else:
                 res = run_install(
                     auto_install_deps=not ns.no_deps,
@@ -689,36 +714,33 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if dep_res.get("requiredOk", dep_res.get("ok", True)) else 1
         if cmd == "uninstall":
             from skydyve.installer import run_uninstall
-            from skydyve.tui import UninstallTUI, should_use_tui
+            from skydyve.tui import UninstallApp, should_use_tui
 
             use_tui = should_use_tui(json_out=ns.json_out, plain=ns.plain)
-            if not ns.yes:
-                if use_tui:
-                    tui = UninstallTUI()
-                    if not tui.confirm():
-                        return 0
-                else:
-                    if not ns.json_out:
-                        sys.stderr.write("Proceed with Skydyve uninstall? [y/N] ")
-                        sys.stderr.flush()
-                    try:
-                        reply = sys.stdin.readline()
-                    except (OSError, EOFError, KeyboardInterrupt):
-                        reply = ""
-                    if (reply or "").strip().lower() not in ("y", "yes"):
-                        if ns.json_out:
-                            print(json.dumps({"cancelled": True}))
-                        else:
-                            print("Skydyve uninstall cancelled.")
-                        return 0
             if use_tui:
-                tui = UninstallTUI()
-                tui.start()
-                res = run_uninstall(progress_callback=tui.update)
-                tui.render_summary(res)
-            else:
-                res = run_uninstall()
+                app = UninstallApp(yes=ns.yes)
+                res = app.run(lambda ui: run_uninstall(progress_callback=ui.update))
+                if res.get("cancelled"):
+                    print("Skydyve uninstall cancelled.")
+                    return 0
                 print(json.dumps(res, indent=2))
+                return 0
+            if not ns.yes:
+                if not ns.json_out:
+                    sys.stderr.write("Proceed with Skydyve uninstall? [y/N] ")
+                    sys.stderr.flush()
+                try:
+                    reply = sys.stdin.readline()
+                except (OSError, EOFError, KeyboardInterrupt):
+                    reply = ""
+                if (reply or "").strip().lower() not in ("y", "yes"):
+                    if ns.json_out:
+                        print(json.dumps({"cancelled": True}))
+                    else:
+                        print("Skydyve uninstall cancelled.")
+                    return 0
+            res = run_uninstall()
+            print(json.dumps(res, indent=2))
             return 0
         if cmd == "pair":
             res = send_request("pair", {}, timeout=180.0, auto_start=True)
@@ -1229,6 +1251,12 @@ def main(argv: list[str] | None = None) -> int:
                 args["ttsVoice"] = ns.tts_voice
             if ns.tts_rate is not None:
                 args["ttsRate"] = ns.tts_rate
+            if ns.ai_provider is not None:
+                args["aiProvider"] = ns.ai_provider
+            if ns.ai_voice is not None:
+                args["aiVoice"] = ns.ai_voice
+            if ns.allow_offline_fallback is not None:
+                args["allowOfflineFallback"] = bool(ns.allow_offline_fallback)
             if ns.audio_path is not None:
                 args["audioPath"] = ns.audio_path
             if ns.wait:

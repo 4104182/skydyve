@@ -114,25 +114,81 @@ def _which_binary(name: str, which: Callable[[str], str | None] = shutil.which) 
     return None
 
 
+_CLI_PROBE_CACHE: dict[str, bool] = {}
+
+
+def _cli_runnable(path: str, args: tuple[str, ...] = ("--version",), timeout: float = 2.0) -> bool:
+    """Verify a CLI binary actually runs (catches orphaned shims with missing Python modules)."""
+    if path in _CLI_PROBE_CACHE:
+        return _CLI_PROBE_CACHE[path]
+    ok = False
+    try:
+        proc = subprocess.run(
+            [path, *args],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+        )
+        ok = proc.returncode == 0
+    except Exception:
+        ok = False
+    _CLI_PROBE_CACHE[path] = ok
+    return ok
+
+
+def detect_ai_voice_providers() -> list[str]:
+    """Detect directly configured AI/agent voice API providers (keys read strictly from env)."""
+    found: list[str] = []
+    if os.environ.get("SKYDYVE_VOICE_API_URL"):
+        found.append("custom")
+    if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
+        found.append("gemini")
+    if os.environ.get("OPENAI_API_KEY"):
+        found.append("openai")
+    if os.environ.get("ELEVENLABS_API_KEY"):
+        found.append("elevenlabs")
+    return found
+
+
 def detect_tts_backends(
     which: Callable[[str], str | None] = shutil.which,
     *,
     tts_command: str | None = None,
+    ai_provider: str = "auto",
 ) -> dict[str, Any]:
-    """Detect available TTS talk-back engines (custom -> edge-tts -> offline local fallbacks)."""
+    """Detect available voice output engines (AI voice -> custom -> verified edge-tts -> offline fallback)."""
     env_cmd = tts_command or os.environ.get("SKYDYVE_TTS_CMD")
+    ai_avail = detect_ai_voice_providers()
     available: list[str] = []
-    if env_cmd:
+    broken: list[str] = []
+    prov = str(ai_provider or "auto").strip().lower()
+    if prov in ("auto", "gemini", "openai", "elevenlabs", "custom"):
+        for p in ai_avail:
+            if prov == "auto" or prov == p:
+                tag = p if p == "custom" else f"ai-{p}"
+                if tag not in available:
+                    available.append(tag)
+    if env_cmd and "custom" not in available:
         available.append("custom")
     for binary in ("edge-tts", "piper", "espeak-ng", "espeak", "spd-say", "festival", "flite"):
-        if _which_binary(binary, which):
-            available.append(binary)
+        resolved = _which_binary(binary, which)
+        if not resolved:
+            continue
+        # When using the real host shutil.which, verify edge-tts actually imports & runs.
+        if binary == "edge-tts" and which is shutil.which and not _cli_runnable(resolved, ("--version",)):
+            broken.append(binary)
+            continue
+        available.append(binary)
     player = detect_audio_player(which=which)
     return {
         "active": available[0] if available else None,
         "available": available,
+        "aiProviders": ai_avail,
+        "broken": broken,
         "player": player,
         "hasTts": bool(available),
+        "hasAiVoice": bool(ai_avail or env_cmd),
     }
 
 
@@ -247,11 +303,188 @@ def _run_tts_process(
             process_cb(None)
 
 
+def _pcm_to_wav_bytes(pcm: bytes, *, sample_rate: int = 24000, channels: int = 1, sampwidth: int = 2) -> bytes:
+    """Wrap raw PCM bytes in a minimal WAV container using stdlib wave."""
+    import io
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(sampwidth)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm)
+    return buf.getvalue()
+
+
+def _write_temp_audio(raw: bytes, suffix: str = ".wav") -> Path:
+    ensure_dirs()
+    tmp_path = VOICE_DIR / f"ai-reply-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}{suffix}"
+    tmp_path.write_bytes(raw)
+    try:
+        os.chmod(tmp_path, 0o600)
+    except OSError:
+        pass
+    return tmp_path
+
+
+def _synthesize_ai_voice(
+    text: str,
+    *,
+    provider: str = "auto",
+    voice: str = "",
+    which: Callable[[str], str | None] = shutil.which,
+    stop_event: threading.Event | None = None,
+    process_cb: Callable[[subprocess.Popen[Any] | None], None] | None = None,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Call a configured AI voice API (pure stdlib urllib) and play returned native audio."""
+    prov = str(provider or "auto").strip().lower()
+    errors: list[str] = []
+    temp_files: list[Path] = []
+    try:
+        # 1. Custom HTTP voice bridge (SKYDYVE_VOICE_API_URL)
+        bridge_url = os.environ.get("SKYDYVE_VOICE_API_URL")
+        if bridge_url and prov in ("auto", "custom"):
+            try:
+                payload = json.dumps({"text": text, "voice": voice or None}).encode("utf-8")
+                headers = {"Content-Type": "application/json"}
+                token = os.environ.get("SKYDYVE_VOICE_API_KEY")
+                if token:
+                    headers["Authorization"] = f"Bearer {token}"
+                req = urllib.request.Request(bridge_url, data=payload, headers=headers, method="POST")
+                with urllib.request.urlopen(req, timeout=20.0) as resp:
+                    ctype = str(resp.headers.get("Content-Type") or "").lower()
+                    body = resp.read()
+                suffix = ".mp3" if "mpeg" in ctype or "mp3" in ctype else ".wav"
+                if "json" in ctype:
+                    parsed = json.loads(body.decode("utf-8", errors="replace"))
+                    b64 = parsed.get("audioBase64") or parsed.get("audio") or ""
+                    mime = str(parsed.get("mimeType") or "").lower()
+                    if "mp3" in mime or "mpeg" in mime:
+                        suffix = ".mp3"
+                    raw = base64.b64decode(b64)
+                else:
+                    raw = body
+                tmp = _write_temp_audio(raw, suffix)
+                temp_files.append(tmp)
+                ok, err = _play_audio_file(tmp, which=which, stop_event=stop_event, process_cb=process_cb)
+                if ok:
+                    return {"ok": True, "engine": "ai-bridge", "outputMode": "custom", "text": text, "played": True}, errors
+                errors.append(f"ai-bridge: {err}")
+            except Exception as exc:
+                errors.append(f"ai-bridge: {exc}")
+
+        # 2. Gemini native audio (GEMINI_API_KEY / GOOGLE_API_KEY)
+        gemini_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        if gemini_key and prov in ("auto", "gemini"):
+            try:
+                model = os.environ.get("SKYDYVE_GEMINI_TTS_MODEL", "gemini-2.5-flash-preview-tts")
+                vname = voice or os.environ.get("SKYDYVE_GEMINI_VOICE", "Kore")
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
+                body_obj = {
+                    "contents": [{"parts": [{"text": text}]}],
+                    "generationConfig": {
+                        "responseModalities": ["AUDIO"],
+                        "speechConfig": {
+                            "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": vname}}
+                        },
+                    },
+                }
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(body_obj).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=25.0) as resp:
+                    parsed = json.loads(resp.read().decode("utf-8"))
+                part = (
+                    parsed.get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [{}])[0]
+                    .get("inlineData", {})
+                )
+                b64 = part.get("data") or ""
+                mime = str(part.get("mimeType") or "audio/L16;rate=24000").lower()
+                raw = base64.b64decode(b64)
+                if "l16" in mime or "pcm" in mime:
+                    rate_m = re.search(r"rate=(\d+)", mime)
+                    raw = _pcm_to_wav_bytes(raw, sample_rate=int(rate_m.group(1)) if rate_m else 24000)
+                    suffix = ".wav"
+                elif "mp3" in mime or "mpeg" in mime:
+                    suffix = ".mp3"
+                else:
+                    suffix = ".wav"
+                tmp = _write_temp_audio(raw, suffix)
+                temp_files.append(tmp)
+                ok, err = _play_audio_file(tmp, which=which, stop_event=stop_event, process_cb=process_cb)
+                if ok:
+                    return {"ok": True, "engine": "ai-gemini", "outputMode": "ai-gemini", "voice": vname, "text": text, "played": True}, errors
+                errors.append(f"ai-gemini: {err}")
+            except Exception as exc:
+                errors.append(f"ai-gemini: {exc}")
+
+        # 3. OpenAI native speech (OPENAI_API_KEY)
+        openai_key = os.environ.get("OPENAI_API_KEY")
+        if openai_key and prov in ("auto", "openai"):
+            try:
+                model = os.environ.get("SKYDYVE_OPENAI_TTS_MODEL", "gpt-4o-mini-tts")
+                vname = voice or os.environ.get("SKYDYVE_OPENAI_VOICE", "onyx")
+                req = urllib.request.Request(
+                    "https://api.openai.com/v1/audio/speech",
+                    data=json.dumps({"model": model, "voice": vname, "input": text, "response_format": "wav"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {openai_key}"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=25.0) as resp:
+                    raw = resp.read()
+                tmp = _write_temp_audio(raw, ".wav")
+                temp_files.append(tmp)
+                ok, err = _play_audio_file(tmp, which=which, stop_event=stop_event, process_cb=process_cb)
+                if ok:
+                    return {"ok": True, "engine": "ai-openai", "outputMode": "ai-openai", "voice": vname, "text": text, "played": True}, errors
+                errors.append(f"ai-openai: {err}")
+            except Exception as exc:
+                errors.append(f"ai-openai: {exc}")
+
+        # 4. ElevenLabs speech (ELEVENLABS_API_KEY)
+        el_key = os.environ.get("ELEVENLABS_API_KEY")
+        if el_key and prov in ("auto", "elevenlabs"):
+            try:
+                vid = voice or os.environ.get("SKYDYVE_ELEVENLABS_VOICE_ID", "EXAVITQu4vr4xnSDxMaL")
+                req = urllib.request.Request(
+                    f"https://api.elevenlabs.io/v1/text-to-speech/{vid}",
+                    data=json.dumps({"text": text, "model_id": os.environ.get("SKYDYVE_ELEVENLABS_MODEL", "eleven_turbo_v2_5")}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "xi-api-key": el_key, "Accept": "audio/mpeg"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=25.0) as resp:
+                    raw = resp.read()
+                tmp = _write_temp_audio(raw, ".mp3")
+                temp_files.append(tmp)
+                ok, err = _play_audio_file(tmp, which=which, stop_event=stop_event, process_cb=process_cb)
+                if ok:
+                    return {"ok": True, "engine": "ai-elevenlabs", "outputMode": "ai-elevenlabs", "voice": vid, "text": text, "played": True}, errors
+                errors.append(f"ai-elevenlabs: {err}")
+            except Exception as exc:
+                errors.append(f"ai-elevenlabs: {exc}")
+    finally:
+        for tmp in temp_files:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+    return None, errors
+
+
 def synthesize_and_play(
     text: str,
     *,
     audio_path: str | None = None,
     audio_base64: str | None = None,
+    ai_provider: str = "auto",
+    ai_voice: str = "",
+    allow_offline_fallback: bool = True,
     tts_command: str | None = None,
     tts_voice: str = DEFAULT_TTS_VOICE,
     tts_rate: str = DEFAULT_TTS_RATE,
@@ -259,52 +492,61 @@ def synthesize_and_play(
     stop_event: threading.Event | None = None,
     process_cb: Callable[[subprocess.Popen[Any] | None], None] | None = None,
 ) -> dict[str, Any]:
-    """Speak model-supplied reply text/audio aloud using the best available engine."""
+    """Speak reply aloud: MCP agent audio -> AI voice API -> custom cmd -> verified edge-tts -> offline fallback."""
     cleaned = " ".join(str(text or "").split()).strip()
     temp_files: list[Path] = []
     errors: list[str] = []
 
     try:
-        # 1. Model-supplied audio (path or base64) takes top priority.
+        # 1. Model/agent-supplied native audio (path or base64) takes top priority.
         if audio_base64:
             ensure_dirs()
             try:
                 raw = base64.b64decode(str(audio_base64), validate=False)
                 suffix = ".mp3" if raw[:3] == b"ID3" or raw[:2] == b"\xff\xfb" else ".wav"
-                tmp_path = VOICE_DIR / f"reply-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}{suffix}"
-                tmp_path.write_bytes(raw)
-                try:
-                    os.chmod(tmp_path, 0o600)
-                except OSError:
-                    pass
+                tmp_path = _write_temp_audio(raw, suffix)
                 temp_files.append(tmp_path)
                 ok, err = _play_audio_file(tmp_path, which=which, stop_event=stop_event, process_cb=process_cb)
                 if ok:
-                    return {"ok": True, "engine": "model-audio", "text": cleaned, "played": True}
-                errors.append(f"model-audio: {err}")
+                    return {"ok": True, "engine": "mcp-audio", "outputMode": "mcp-audio", "text": cleaned, "played": True}
+                errors.append(f"mcp-audio: {err}")
             except Exception as exc:
-                errors.append(f"model-audio: {exc}")
+                errors.append(f"mcp-audio: {exc}")
 
         if audio_path:
             ap = Path(str(audio_path))
             if ap.is_file():
                 ok, err = _play_audio_file(ap, which=which, stop_event=stop_event, process_cb=process_cb)
                 if ok:
-                    return {"ok": True, "engine": "model-audio", "text": cleaned, "played": True}
-                errors.append(f"model-audio: {err}")
+                    return {"ok": True, "engine": "mcp-audio", "outputMode": "mcp-audio", "text": cleaned, "played": True}
+                errors.append(f"mcp-audio: {err}")
             else:
-                errors.append(f"model-audio: file not found: {ap}")
+                errors.append(f"mcp-audio: file not found: {ap}")
 
         if not cleaned:
             return {
                 "ok": False,
                 "engine": None,
+                "outputMode": "none",
                 "text": "",
                 "played": False,
                 "error": "; ".join(errors) if errors else "Provide non-empty text or audio to speak.",
             }
 
-        # 2. Custom command (SKYDYVE_TTS_CMD / voiceTtsCommand).
+        # 2. Direct AI model voice API plug-in (Gemini / OpenAI / ElevenLabs / custom HTTP bridge).
+        ai_res, ai_errs = _synthesize_ai_voice(
+            cleaned,
+            provider=ai_provider,
+            voice=ai_voice,
+            which=which,
+            stop_event=stop_event,
+            process_cb=process_cb,
+        )
+        errors.extend(ai_errs)
+        if ai_res is not None:
+            return ai_res
+
+        # 3. Custom command (SKYDYVE_TTS_CMD / voiceTtsCommand).
         env_cmd = tts_command or os.environ.get("SKYDYVE_TTS_CMD")
         if env_cmd:
             try:
@@ -317,16 +559,16 @@ def synthesize_and_play(
                     stdin_data = (cleaned + "\n").encode("utf-8")
                 ok, err = _run_tts_process(argv, input_bytes=stdin_data, stop_event=stop_event, process_cb=process_cb)
                 if ok:
-                    return {"ok": True, "engine": "custom", "text": cleaned, "played": True}
+                    return {"ok": True, "engine": "custom", "outputMode": "custom", "text": cleaned, "played": True}
                 if stop_event is not None and stop_event.is_set():
-                    return {"ok": False, "engine": "custom", "text": cleaned, "played": False, "stopped": True, "error": err}
+                    return {"ok": False, "engine": "custom", "outputMode": "custom", "text": cleaned, "played": False, "stopped": True, "error": err}
                 errors.append(f"custom: {err}")
             except Exception as exc:
                 errors.append(f"custom: {exc}")
 
-        # 3. Neural edge-tts (automatically falls through to offline TTS if unavailable/offline).
+        # 4. Verified runnable neural edge-tts (skip broken orphaned shims cleanly).
         edge_bin = _which_binary("edge-tts", which)
-        if edge_bin:
+        if edge_bin and (which is not shutil.which or _cli_runnable(edge_bin, ("--version",))):
             ensure_dirs()
             fd, raw_tmp = tempfile.mkstemp(prefix="skydyve-tts-", suffix=".mp3", dir=str(VOICE_DIR))
             os.close(fd)
@@ -347,16 +589,28 @@ def synthesize_and_play(
             if ok and tmp_mp3.is_file() and tmp_mp3.stat().st_size > 0:
                 play_ok, play_err = _play_audio_file(tmp_mp3, which=which, stop_event=stop_event, process_cb=process_cb)
                 if play_ok:
-                    return {"ok": True, "engine": "edge-tts", "text": cleaned, "played": True, "voice": str(tts_voice or DEFAULT_TTS_VOICE)}
+                    return {"ok": True, "engine": "edge-tts", "outputMode": "edge-tts", "text": cleaned, "played": True, "voice": str(tts_voice or DEFAULT_TTS_VOICE)}
                 if stop_event is not None and stop_event.is_set():
-                    return {"ok": False, "engine": "edge-tts", "text": cleaned, "played": False, "stopped": True, "error": play_err}
+                    return {"ok": False, "engine": "edge-tts", "outputMode": "edge-tts", "text": cleaned, "played": False, "stopped": True, "error": play_err}
                 errors.append(f"edge-tts playback: {play_err}")
             else:
                 if stop_event is not None and stop_event.is_set():
-                    return {"ok": False, "engine": "edge-tts", "text": cleaned, "played": False, "stopped": True, "error": err}
+                    return {"ok": False, "engine": "edge-tts", "outputMode": "edge-tts", "text": cleaned, "played": False, "stopped": True, "error": err}
                 errors.append(f"edge-tts: {err or 'empty output'}")
+        elif edge_bin:
+            errors.append(f"edge-tts: skipped broken shim at {edge_bin}")
 
-        # 4. Offline local fallbacks: piper -> espeak-ng -> espeak -> spd-say -> festival -> flite.
+        if not allow_offline_fallback:
+            return {
+                "ok": False,
+                "engine": None,
+                "outputMode": "none",
+                "text": cleaned,
+                "played": False,
+                "error": "; ".join(errors) if errors else "No AI/agent audio or neural voice configured (offline fallback disabled).",
+            }
+
+        # 5. Honest last-resort offline local fallbacks (explicitly labeled outputMode='offline-fallback').
         if which("piper"):
             model = os.environ.get("SKYDYVE_PIPER_MODEL", "")
             if model and Path(model).is_file():
@@ -374,7 +628,7 @@ def synthesize_and_play(
                 if ok and tmp_wav.is_file() and tmp_wav.stat().st_size > 0:
                     play_ok, play_err = _play_audio_file(tmp_wav, which=which, stop_event=stop_event, process_cb=process_cb)
                     if play_ok:
-                        return {"ok": True, "engine": "piper", "text": cleaned, "played": True}
+                        return {"ok": True, "engine": "piper", "outputMode": "offline-fallback", "text": cleaned, "played": True}
                     errors.append(f"piper playback: {play_err}")
                 else:
                     errors.append(f"piper: {err}")
@@ -387,9 +641,9 @@ def synthesize_and_play(
                     process_cb=process_cb,
                 )
                 if ok:
-                    return {"ok": True, "engine": binary, "text": cleaned, "played": True}
+                    return {"ok": True, "engine": binary, "outputMode": "offline-fallback", "text": cleaned, "played": True}
                 if stop_event is not None and stop_event.is_set():
-                    return {"ok": False, "engine": binary, "text": cleaned, "played": False, "stopped": True, "error": err}
+                    return {"ok": False, "engine": binary, "outputMode": "offline-fallback", "text": cleaned, "played": False, "stopped": True, "error": err}
                 errors.append(f"{binary}: {err}")
 
         if which("spd-say"):
@@ -399,9 +653,9 @@ def synthesize_and_play(
                 process_cb=process_cb,
             )
             if ok:
-                return {"ok": True, "engine": "spd-say", "text": cleaned, "played": True}
+                return {"ok": True, "engine": "spd-say", "outputMode": "offline-fallback", "text": cleaned, "played": True}
             if stop_event is not None and stop_event.is_set():
-                return {"ok": False, "engine": "spd-say", "text": cleaned, "played": False, "stopped": True, "error": err}
+                return {"ok": False, "engine": "spd-say", "outputMode": "offline-fallback", "text": cleaned, "played": False, "stopped": True, "error": err}
             errors.append(f"spd-say: {err}")
 
         if which("festival"):
@@ -412,9 +666,9 @@ def synthesize_and_play(
                 process_cb=process_cb,
             )
             if ok:
-                return {"ok": True, "engine": "festival", "text": cleaned, "played": True}
+                return {"ok": True, "engine": "festival", "outputMode": "offline-fallback", "text": cleaned, "played": True}
             if stop_event is not None and stop_event.is_set():
-                return {"ok": False, "engine": "festival", "text": cleaned, "played": False, "stopped": True, "error": err}
+                return {"ok": False, "engine": "festival", "outputMode": "offline-fallback", "text": cleaned, "played": False, "stopped": True, "error": err}
             errors.append(f"festival: {err}")
 
         if which("flite"):
@@ -424,15 +678,16 @@ def synthesize_and_play(
                 process_cb=process_cb,
             )
             if ok:
-                return {"ok": True, "engine": "flite", "text": cleaned, "played": True}
+                return {"ok": True, "engine": "flite", "outputMode": "offline-fallback", "text": cleaned, "played": True}
             errors.append(f"flite: {err}")
 
         return {
             "ok": False,
             "engine": None,
+            "outputMode": "none",
             "text": cleaned,
             "played": False,
-            "error": "; ".join(errors) if errors else "No TTS engine available (tried edge-tts, piper, espeak-ng, espeak, spd-say, festival, flite).",
+            "error": "; ".join(errors) if errors else "No voice output engine available.",
         }
     finally:
         for tmp in temp_files:
@@ -1170,6 +1425,10 @@ class VoiceManager:
         self._tts_command: str | None = settings.get("voiceTtsCommand")
         self._tts_voice: str = str(settings.get("voiceTtsVoice") or DEFAULT_TTS_VOICE)
         self._tts_rate: str = str(settings.get("voiceTtsRate") or DEFAULT_TTS_RATE)
+        self._ai_provider: str = str(settings.get("voiceAiProvider") or "auto").strip().lower()
+        self._ai_voice: str = str(settings.get("voiceAiVoice") or "").strip()
+        self._allow_offline_fallback: bool = bool(settings.get("voiceAllowOfflineFallback", True))
+        self._last_output_mode: str = "none"
         self._reminder_enabled: bool = bool(settings.get("voiceReminderEnabled", True))
         self._last_error: str | None = None
         self._last_heard: dict[str, Any] | None = None
@@ -1336,7 +1595,11 @@ class VoiceManager:
             except Exception:
                 pass
         with self._lock:
-            tts_info = detect_tts_backends(which=self._which, tts_command=self._tts_command)
+            tts_info = detect_tts_backends(
+                which=self._which,
+                tts_command=self._tts_command,
+                ai_provider=self._ai_provider,
+            )
             return {
                 "ok": True,
                 "backgroundSafe": True,
@@ -1346,6 +1609,10 @@ class VoiceManager:
                 "tts": tts_info,
                 "talkBack": self._talk_back,
                 "speaking": self._speaking,
+                "aiProvider": self._ai_provider,
+                "aiVoice": self._ai_voice,
+                "allowOfflineFallback": self._allow_offline_fallback,
+                "voiceOutputMode": self._last_output_mode,
                 "ttsVoice": self._tts_voice,
                 "ttsRate": self._tts_rate,
                 "ttsCommand": self._tts_command,
@@ -1649,6 +1916,9 @@ class VoiceManager:
         tts_command: Any = _UNSET,
         tts_voice: Any = _UNSET,
         tts_rate: Any = _UNSET,
+        ai_provider: Any = _UNSET,
+        ai_voice: Any = _UNSET,
+        allow_offline_fallback: bool | None = None,
         persist: bool = False,
     ) -> dict[str, Any]:
         """Dynamically tune Voice Mode settings at runtime and optionally persist to settings.json."""
@@ -1717,6 +1987,18 @@ class VoiceManager:
                 cleaned_r = str(tts_rate).strip() if tts_rate is not None else ""
                 self._tts_rate = cleaned_r or DEFAULT_TTS_RATE
                 updates["voiceTtsRate"] = self._tts_rate
+            if ai_provider is not _UNSET:
+                cleaned_p = str(ai_provider or "auto").strip().lower()
+                if cleaned_p not in ("auto", "gemini", "openai", "elevenlabs", "custom"):
+                    raise ValueError(f"Invalid aiProvider {ai_provider!r}.")
+                self._ai_provider = cleaned_p
+                updates["voiceAiProvider"] = self._ai_provider
+            if ai_voice is not _UNSET:
+                self._ai_voice = str(ai_voice or "").strip()
+                updates["voiceAiVoice"] = self._ai_voice
+            if allow_offline_fallback is not None:
+                self._allow_offline_fallback = bool(allow_offline_fallback)
+                updates["voiceAllowOfflineFallback"] = self._allow_offline_fallback
 
         persisted = False
         if persist and updates:
@@ -1809,6 +2091,9 @@ class VoiceManager:
                 kwargs: dict[str, Any] = {
                     "audio_path": audio_path,
                     "audio_base64": audio_base64,
+                    "ai_provider": self._ai_provider,
+                    "ai_voice": voice or self._ai_voice,
+                    "allow_offline_fallback": self._allow_offline_fallback,
                     "tts_command": self._tts_command,
                     "tts_voice": use_voice,
                     "tts_rate": use_rate,
@@ -1820,12 +2105,19 @@ class VoiceManager:
                     result = self._speak_fn(cleaned, **kwargs)
                 except TypeError:
                     result = self._speak_fn(cleaned)
-                if isinstance(result, dict) and result.get("engine"):
-                    with self._lock:
-                        self._last_tts_engine = str(result["engine"])
-                elif isinstance(result, dict) and not result.get("ok") and result.get("error"):
-                    with self._lock:
-                        self._last_error = str(result["error"])
+                if isinstance(result, dict):
+                    if result.get("engine"):
+                        with self._lock:
+                            self._last_tts_engine = str(result["engine"])
+                    if result.get("outputMode"):
+                        with self._lock:
+                            self._last_output_mode = str(result["outputMode"])
+                    elif result.get("engine") in ("espeak", "espeak-ng", "spd-say", "festival", "flite", "piper"):
+                        with self._lock:
+                            self._last_output_mode = "offline-fallback"
+                    if not result.get("ok") and result.get("error"):
+                        with self._lock:
+                            self._last_error = str(result["error"])
             except Exception as exc:
                 result = {"ok": False, "engine": None, "text": cleaned, "played": False, "error": str(exc)}
                 with self._lock:

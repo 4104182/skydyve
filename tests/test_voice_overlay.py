@@ -490,25 +490,26 @@ class TestHudExtensionContract(unittest.TestCase):
         self.assertIn("addTopChrome", self.overlay_js)
         self.assertIn("primaryMonitor", self.overlay_js)
         self.assertIn("getWorkAreaForMonitor", self.overlay_js)
-        self.assertIn("area.width - width - MARGIN", self.overlay_js)
-        self.assertIn("area.y + MARGIN", self.overlay_js)
+        self.assertIn("MARGIN_RIGHT", self.overlay_js)
+        self.assertIn("MARGIN_TOP", self.overlay_js)
         self.assertIn("isLocked", self.overlay_js)
         self.assertIn("unlock-dialog", self.overlay_js)
         self.assertIn("can_focus: false", self.overlay_js)
         self.assertIn("reactive: false", self.overlay_js)
         self.assertIn("_startGreeting", self.overlay_js)
         self.assertIn("_greetingFull.slice(0, this._greetingShown)", self.overlay_js)
-        self.assertIn("voicePoweredBy", self.overlay_js)
         self.assertIn("drawSkydyveLogo", self.overlay_js)
-        self.assertIn("traceHudShape", self.overlay_js)
-        self.assertIn("skydyve-dlg-user", self.overlay_js)
-        self.assertIn("skydyve-dlg-skydyve", self.overlay_js)
-        self.assertIn("skydyve-hud", self.css)
-        self.assertIn("skydyve-hud-greeting", self.css)
-        self.assertIn("skydyve-meter-fill", self.css)
-        self.assertIn("skydyve-dlg-user", self.css)
-        self.assertIn("skydyve-dlg-skydyve", self.css)
-        self.assertIn("border", self.css)
+        self.assertIn("drawHexTile", self.overlay_js)
+        self.assertIn("getHexLayout", self.overlay_js)
+        self.assertIn("_toggleCollapse", self.overlay_js)
+        self.assertIn("interpolateHexFrame", self.overlay_js)
+        self.assertIn("button-press-event", self.overlay_js)
+        self.assertIn("skydyve-hex-hud", self.css)
+        self.assertIn("skydyve-hex-btn", self.css)
+        self.assertIn("skydyve-hex-pill-inv", self.css)
+        self.assertIn("skydyve-hex-logs", self.css)
+        self.assertNotIn("linear-gradient", self.css)
+        self.assertNotIn("radial-gradient", self.css)
 
     def test_gjs_variant_unpack_and_dialogue_normalization(self) -> None:
         gjs = shutil.which("gjs")
@@ -678,11 +679,18 @@ class TestTalkBackDialogueAndVadGuards(unittest.TestCase):
             self.assertTrue(ga["audioExists"])
 
     def test_mcp_voice_inbox_resource_and_sampling_parser(self) -> None:
-        from skydyve.mcp_server import VOICE_INBOX_URI, _parse_sampling_payload, handle_message
+        from skydyve.mcp_server import VOICE_INBOX_URI, _extract_sampling_audio, _parse_sampling_payload, handle_message
 
-        tr, rp = _parse_sampling_payload('```json\n{"transcript":"Check status","reply":"All systems online."}\n```')
+        tr, rp, ab = _parse_sampling_payload(
+            '```json\n{"transcript":"Check status","reply":"All systems online.","audioBase64":"UklGRg=="}\n```'
+        )
         self.assertEqual(tr, "Check status")
         self.assertEqual(rp, "All systems online.")
+        self.assertEqual(ab, "UklGRg==")
+        self.assertEqual(
+            _extract_sampling_audio({"content": [{"type": "audio", "data": "QUJD", "mimeType": "audio/wav"}]}),
+            "QUJD",
+        )
 
         subs: set[str] = set()
         sub_resp = handle_message(
@@ -697,6 +705,46 @@ class TestTalkBackDialogueAndVadGuards(unittest.TestCase):
             dispatcher=lambda tool, args: {"ok": True, "items": [], "count": 0},
         )
         self.assertIn("items", read_resp["result"]["contents"][0]["text"])
+
+    def test_ai_voice_priority_broken_shim_and_offline_policy(self) -> None:
+        from skydyve.voice import detect_tts_backends, synthesize_and_play
+
+        # Broken edge-tts shim is skipped cleanly when using real shutil.which
+        with patch("skydyve.voice._which_binary", side_effect=lambda b, _w=None: "/fake/edge-tts" if b == "edge-tts" else ("/usr/bin/espeak" if b == "espeak" else None)), patch(
+            "skydyve.voice._cli_runnable", return_value=False
+        ):
+            info = detect_tts_backends(which=shutil.which)
+            self.assertIn("edge-tts", info["broken"])
+            self.assertNotIn("edge-tts", info["available"])
+            self.assertEqual(info["active"], "espeak")
+
+        # Model-supplied audioBase64 takes priority #1 -> outputMode='mcp-audio'
+        with patch("skydyve.voice._play_audio_file", return_value=(True, None)):
+            res_mcp = synthesize_and_play("Hi", audio_base64="UklGRg==", which=lambda _b: None)
+        self.assertTrue(res_mcp["ok"])
+        self.assertEqual(res_mcp["outputMode"], "mcp-audio")
+
+        # Offline fallback refused when allow_offline_fallback=False
+        with patch.dict("os.environ", {}, clear=True):
+            res_no_fb = synthesize_and_play(
+                "Hi",
+                allow_offline_fallback=False,
+                which=lambda b: "/usr/bin/espeak" if b == "espeak" else None,
+            )
+        self.assertFalse(res_no_fb["ok"])
+        self.assertEqual(res_no_fb["outputMode"], "none")
+
+        # Offline fallback explicitly labeled outputMode='offline-fallback'
+        with patch.dict("os.environ", {}, clear=True), patch(
+            "skydyve.voice._run_tts_process", return_value=(True, None)
+        ):
+            res_fb = synthesize_and_play(
+                "Hi",
+                allow_offline_fallback=True,
+                which=lambda b: "/usr/bin/espeak" if b == "espeak" else None,
+            )
+        self.assertTrue(res_fb["ok"])
+        self.assertEqual(res_fb["outputMode"], "offline-fallback")
 
     def test_overlay_state_exposes_dialogue_and_client_info(self) -> None:
         eng = _make_engine()

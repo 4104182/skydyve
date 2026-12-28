@@ -1,14 +1,26 @@
-// Pure GJS HUD helpers (zero GNOME Shell resource imports so standalone gjs tests work).
+// Pure GJS honeycomb HUD helpers (zero GNOME Shell resource imports so standalone gjs tests work).
+// Aesthetic: flush top-right floating cluster of 8 separate point-top hexagons at 50% black glass,
+// strictly pure black & white borders/text/pills, zero background colors, zero gradients.
 
-export const HUD_WIDTH = 456;
-export const STEM_WIDTH = 192;
-export const BAY_WIDTH = 232;
-export const STEM_LEFT = HUD_WIDTH - STEM_WIDTH; // 264
-export const WING_BOTTOM_PAD = 36; // keeps top-wing content safely above the sculpted wave cutout
+export const HEX_RADIUS = 68;
+export const HEX_GAP = 8;
+export const HEX_HALF_W = (Math.sqrt(3) / 2) * HEX_RADIUS; // ~58.89
+export const HEX_DX = Math.sqrt(3) * HEX_RADIUS + HEX_GAP;  // ~125.78
+export const HEX_DY = 1.5 * HEX_RADIUS + HEX_GAP * 0.866;   // ~108.93
+export const DEFAULT_HUD_OPACITY = 0.50;
+export const MARGIN_TOP = 0;
+export const MARGIN_RIGHT = 0;
+
+// Tight bounding box covering cols [-0.5 .. 2] and rows [0 .. 2]:
+// right edge of col=2 sits flush at x = HUD_WIDTH - 1; top peak of row=0 sits flush at y = 1.
+export const HUD_WIDTH = Math.ceil(2.5 * HEX_DX + 2 * HEX_HALF_W + 2);  // 434
+export const HUD_HEIGHT = Math.ceil(2 * HEX_DY + 2 * HEX_RADIUS + 2);   // 356
+export const HEX_CONTENT_W = Math.round(HEX_RADIUS * 1.44);             // 98px safe inscribed width
 
 export const DEFAULT_HUD_STATE = Object.freeze({
   online: false,
   overlayEnabled: true,
+  hudOpacity: DEFAULT_HUD_OPACITY,
   greetingEnabled: true,
   greetingVisible: false,
   greetingSeq: '',
@@ -18,6 +30,7 @@ export const DEFAULT_HUD_STATE = Object.freeze({
   voiceListening: false,
   voiceSpeaking: false,
   talkBackEnabled: true,
+  voiceOutputMode: 'none',
   ttsEngine: '',
   voiceAvailable: false,
   voiceAutoStart: true,
@@ -44,16 +57,212 @@ export const DEFAULT_HUD_STATE = Object.freeze({
   skydyveReply: '',
   dialogueJson: '[]',
   dialogue: [],
+  recentLogs: [],
   backgroundInput: 'ATSPI/CDP/XSEND',
   backgroundSafe: true,
   zOrderPolicy: 'background',
 });
 
+export function insetTriangle(pts, gap = 6.5) {
+  const [p0, p1, p2] = pts;
+  const cx = (p0[0] + p1[0] + p2[0]) / 3;
+  const cy = (p0[1] + p1[1] + p2[1]) / 3;
+  const edges = [[p0, p1], [p1, p2], [p2, p0]];
+  const lines = edges.map(([a, b]) => {
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const len = Math.hypot(dx, dy) || 1;
+    let nx = -dy / len;
+    let ny = dx / len;
+    if ((cx - (a[0] + b[0]) / 2) * nx + (cy - (a[1] + b[1]) / 2) * ny < 0) {
+      nx = -nx;
+      ny = -ny;
+    }
+    return {px: a[0] + nx * gap, py: a[1] + ny * gap, dx, dy};
+  });
+  const intersect = (l1, l2) => {
+    const det = l1.dx * l2.dy - l1.dy * l2.dx;
+    if (Math.abs(det) < 1e-6) return [l1.px, l1.py];
+    const t = ((l2.px - l1.px) * l2.dy - (l2.py - l1.py) * l2.dx) / det;
+    return [l1.px + t * l1.dx, l1.py + t * l1.dy];
+  };
+  return [intersect(lines[2], lines[0]), intersect(lines[0], lines[1]), intersect(lines[1], lines[2])];
+}
+
+// Honeycomb layout of 8 completely separate point-top hexagons anchored flush top-right.
+export function getHexLayout(width = HUD_WIDTH) {
+  const W = Number(width) || HUD_WIDTH;
+  const x0 = W - HEX_HALF_W - 1 - 2 * HEX_DX; // col=2 right vertical edge sits flush at x = W - 1
+  const y0 = HEX_RADIUS + 1;                  // row=0 top peak sits flush at y = 1
+  const at = (id, col, row) => ({
+    id,
+    col,
+    row,
+    cx: x0 + col * HEX_DX,
+    cy: y0 + row * HEX_DY,
+    r: HEX_RADIUS,
+  });
+  return [
+    // Row 0 — all flush top, identity flush top-right
+    at('target', 0, 0),
+    at('model', 1, 0),
+    at('identity', 2, 0),
+    // Row 1 — interlocked honeycomb half-step left
+    at('you', -0.5, 1),
+    at('mic', 0.5, 1),
+    at('controls', 1.5, 1),
+    // Row 2 — aligned under model & identity (action flush right)
+    at('skydyve', 1, 2),
+    at('action', 2, 2),
+  ];
+}
+
+export const COLLAPSED_STACK_OFFSETS = Object.freeze([
+  Object.freeze({dx: -12, dy: 14.0, borderAlpha: 0.36, fillScale: 0.10}),
+  Object.freeze({dx: -8, dy: 9.5, borderAlpha: 0.54, fillScale: 0.14}),
+  Object.freeze({dx: -4, dy: 4.8, borderAlpha: 0.72, fillScale: 0.18}),
+]);
+
+export function easeInOutCubic(t) {
+  const x = Math.max(0, Math.min(1, Number(t) || 0));
+  return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+}
+
+// Exact point-in-point-top-hexagon hit test (so clicking hex corners/gaps behaves cleanly).
+export function pointInHex(px, py, cx, cy, r) {
+  const ax = Math.abs(px - cx);
+  const ay = Math.abs(py - cy);
+  const halfW = (Math.sqrt(3) / 2) * r;
+  if (ax > halfW || ay > r) return false;
+  return (r - ay) * Math.sqrt(3) >= ax || ay <= r * 0.5;
+}
+
+// Interpolate all 8 hexagons between expanded honeycomb (progress=0) and collapsed stacked deck (progress=1).
+// Returns back-to-front draw order with the flush top-right 'identity' anchor ALWAYS last on top.
+// The first 3 non-anchor hexagons form the subtle peeking stack; the other 4 glide cleanly in and fade out
+// so the stacked hexagon stays genuinely 50%-transparent glass (never compounding into solid black).
+export function interpolateHexFrame(layout, progress = 0, opacity = DEFAULT_HUD_OPACITY) {
+  const t = easeInOutCubic(progress);
+  const anchor = layout.find((h) => h.id === 'identity') || layout[layout.length - 1];
+  const baseOpacity = Math.max(0.15, Math.min(1.0, Number(opacity) || DEFAULT_HUD_OPACITY));
+  const out = [];
+  let nonAnchorIdx = 0;
+  for (const h of layout) {
+    if (h.id === anchor.id) continue;
+    const isStackLayer = nonAnchorIdx < COLLAPSED_STACK_OFFSETS.length;
+    const slot = COLLAPSED_STACK_OFFSETS[nonAnchorIdx % COLLAPSED_STACK_OFFSETS.length];
+    const targetCx = anchor.cx + slot.dx;
+    const targetCy = anchor.cy + slot.dy;
+    const targetBorder = isStackLayer ? slot.borderAlpha : 0.0;
+    const targetFill = isStackLayer ? baseOpacity * slot.fillScale : 0.0;
+    out.push({
+      id: h.id,
+      cx: h.cx + (targetCx - h.cx) * t,
+      cy: h.cy + (targetCy - h.cy) * t,
+      r: h.r,
+      borderAlpha: 0.84 + (targetBorder - 0.84) * t,
+      fillAlpha: baseOpacity + (targetFill - baseOpacity) * t,
+      isAnchor: false,
+      stackOrder: nonAnchorIdx,
+    });
+    nonAnchorIdx++;
+  }
+  out.push({
+    id: anchor.id,
+    cx: anchor.cx,
+    cy: anchor.cy,
+    r: anchor.r,
+    borderAlpha: 1.0,
+    fillAlpha: baseOpacity,
+    isAnchor: true,
+    stackOrder: 99,
+  });
+  return out;
+}
+
+export function traceHex(cr, cx, cy, r) {
+  cr.newPath();
+  for (let i = 0; i < 6; i++) {
+    const angle = (Math.PI / 180) * (60 * i - 90); // point-top
+    const x = cx + r * Math.cos(angle);
+    const y = cy + r * Math.sin(angle);
+    if (i === 0) cr.moveTo(x, y);
+    else cr.lineTo(x, y);
+  }
+  cr.closePath();
+}
+
+// Pure 50%-transparent black hexagon — zero background colors, zero gradients, zero colored glows.
+export function drawHexTile(cr, cx, cy, r, opts = {}) {
+  const rawOpacity = opts.opacity === undefined || opts.opacity === null ? DEFAULT_HUD_OPACITY : Number(opts.opacity);
+  const opacity = Number.isFinite(rawOpacity) ? Math.max(0.0, Math.min(1.0, rawOpacity)) : DEFAULT_HUD_OPACITY;
+  const borderWidth = Number(opts.borderWidth ?? 1.4);
+  const borderAlpha = Math.max(0.0, Math.min(1.0, Number(opts.borderAlpha ?? 0.85)));
+  const dashed = Boolean(opts.dashed);
+  const doubleBorder = Boolean(opts.doubleBorder);
+  if (opacity <= 0.004 && borderAlpha <= 0.004) return;
+  cr.save();
+  traceHex(cr, cx, cy, r);
+  cr.setSourceRGBA(0.0, 0.0, 0.0, opacity);
+  cr.fillPreserve();
+  if (dashed) cr.setDash([6, 4], 0);
+  cr.setSourceRGBA(1.0, 1.0, 1.0, borderAlpha);
+  cr.setLineWidth(borderWidth);
+  cr.stroke();
+  if (doubleBorder) {
+    cr.setDash([], 0);
+    traceHex(cr, cx, cy, r - 4);
+    cr.setSourceRGBA(1.0, 1.0, 1.0, 0.72);
+    cr.setLineWidth(1.0);
+    cr.stroke();
+  }
+  cr.restore();
+}
+
+// Plain B&W 6-triangle hexagon logo (STRICTLY #000000 and #ffffff — zero gradients, zero gray shades).
+export function drawSkydyveLogo(cr, size) {
+  const s = Math.max(12, Number(size) || 36);
+  const k = s / 256.0;
+  const verts = [
+    [128, 22],
+    [220, 75],
+    [220, 181],
+    [128, 234],
+    [36, 181],
+    [36, 75],
+  ];
+  cr.save();
+  cr.scale(k, k);
+  cr.newPath();
+  cr.moveTo(verts[0][0], verts[0][1]);
+  for (let i = 1; i < 6; i++) cr.lineTo(verts[i][0], verts[i][1]);
+  cr.closePath();
+  cr.setSourceRGBA(0, 0, 0, 1);
+  cr.fillPreserve();
+  cr.setSourceRGBA(1, 1, 1, 1);
+  cr.setLineWidth(5);
+  cr.stroke();
+  for (let i = 0; i < 6; i++) {
+    const tri = insetTriangle([verts[i], verts[(i + 1) % 6], [128, 128]], 6.5);
+    cr.newPath();
+    cr.moveTo(tri[0][0], tri[0][1]);
+    cr.lineTo(tri[1][0], tri[1][1]);
+    cr.lineTo(tri[2][0], tri[2][1]);
+    cr.closePath();
+    cr.setSourceRGBA(1, 1, 1, 1);
+    cr.fill();
+  }
+  cr.newPath();
+  cr.arc(128, 128, 13, 0, Math.PI * 2);
+  cr.setSourceRGBA(0, 0, 0, 1);
+  cr.fill();
+  cr.restore();
+}
+
 export function variantScalar(variant) {
   if (variant === null || variant === undefined) return null;
   let v = variant;
   let guard = 0;
-  // Unwrap boxed 'v' variants returned by GLib.Variant.get_child_value(1) on a{sv} maps.
   while (v && typeof v.get_type_string === 'function' && v.get_type_string() === 'v' && guard < 8) {
     try {
       v = v.get_variant();
@@ -64,7 +273,6 @@ export function variantScalar(variant) {
   }
   if (v === null || v === undefined) return null;
   if (typeof v.get_type_string !== 'function') return v;
-
   const t = v.get_type_string();
   try {
     if (t === 'b') return Boolean(v.get_boolean());
@@ -155,9 +363,7 @@ function normalizeDialogueList(rawJson, fallbackUser, fallbackReply, connectedMo
   if (clean.length === 0) {
     const u = asStr(fallbackUser, '').trim();
     const s = asStr(fallbackReply, '').trim();
-    if (u) {
-      clean.push({ id: 'u-last', role: 'user', text: u, model: '', live: false, speaking: false });
-    }
+    if (u) clean.push({id: 'u-last', role: 'user', text: u, model: '', live: false, speaking: false});
     if (s) {
       clean.push({
         id: 's-last',
@@ -173,7 +379,7 @@ function normalizeDialogueList(rawJson, fallbackUser, fallbackReply, connectedMo
 }
 
 export function normalizeHudState(prevState, partial) {
-  const merged = { ...DEFAULT_HUD_STATE, ...(prevState || {}), ...(partial || {}) };
+  const merged = {...DEFAULT_HUD_STATE, ...(prevState || {}), ...(partial || {})};
   const rawLines = merged.greetingLines;
   const greetingLines = Array.isArray(rawLines)
     ? rawLines.map((l) => asStr(l, '')).filter((l) => l.length > 0)
@@ -193,9 +399,16 @@ export function normalizeHudState(prevState, partial) {
     connectedModel,
     voiceSpeaking
   );
+  const rawLogs = merged.recentLogs;
+  const recentLogs = Array.isArray(rawLogs)
+    ? rawLogs.map((l) => asStr(l, '').trim()).filter((l) => l.length > 0).slice(-4)
+    : [];
+  const rawOpacity = asNum(merged.hudOpacity, DEFAULT_HUD_OPACITY);
+  const hudOpacity = Math.max(0.15, Math.min(1.0, rawOpacity));
   return {
     online: asBool(merged.online, false),
     overlayEnabled: asBool(merged.overlayEnabled, true),
+    hudOpacity,
     greetingEnabled: asBool(merged.greetingEnabled, true),
     greetingVisible: asBool(merged.greetingVisible, false),
     greetingSeq: asStr(merged.greetingSeq, ''),
@@ -205,6 +418,7 @@ export function normalizeHudState(prevState, partial) {
     voiceListening: asBool(merged.voiceListening, false),
     voiceSpeaking,
     talkBackEnabled: asBool(merged.talkBackEnabled, true),
+    voiceOutputMode: asStr(merged.voiceOutputMode, 'none').toLowerCase() || 'none',
     ttsEngine: asStr(merged.ttsEngine, ''),
     voiceAvailable: asBool(merged.voiceAvailable, false),
     voiceAutoStart: asBool(merged.voiceAutoStart, true),
@@ -231,123 +445,9 @@ export function normalizeHudState(prevState, partial) {
     skydyveReply,
     dialogueJson,
     dialogue,
+    recentLogs,
     backgroundInput: asStr(merged.backgroundInput, 'ATSPI/CDP/XSEND') || 'ATSPI/CDP/XSEND',
     backgroundSafe: asBool(merged.backgroundSafe, true),
     zOrderPolicy: asStr(merged.zOrderPolicy, 'background') || 'background',
   };
-}
-
-// Trace the sculpted top-right HUD silhouette faithfully inspired by the user's sketch:
-// - Straight flat top wing edge & straight right edge anchored to top-right screen corner
-// - Slightly angled left outer wing edge descending to a crisp bottom-left tip
-// - Two flowing organic sci-fi waves along the underside of the top wing
-// - Upper-stem recessed shelf curving down-left into a sharp jagged mid-stem fin / barb
-// - Graceful curve down the lower stem to a short flat horizontal bottom foot
-// Open bay (empty space inside W x H below the wing waves & left of the stem) hosts the live dialogue feed.
-export function traceHudShape(cr, width, height, capHeight) {
-  const W = Math.max(300, Number(width) || HUD_WIDTH);
-  const H = Math.max(240, Number(height) || 320);
-  const capH = Math.max(92, Math.min(H - 120, Number(capHeight) || 112));
-  const stemL = Math.max(180, W - STEM_WIDTH); // right stem left anchor (~264)
-  const wingBase = capH - 12; // top-wing content safely above wave troughs
-  const r = 1.0;
-
-  // Key silhouette landmarks matching the uploaded sketch
-  const leftTipX = 16;
-  const leftTipY = wingBase + 10;
-  const wave1PeakX = 104;
-  const wave1TroughX = 152;
-  const shelfDropX = stemL - 44; // step-down corner before upper stem lobe
-  const upperLobeX = stemL + 10;
-  const finTipX = stemL - 20; // signature sharp down-left mid-stem fin tip (clears open-bay cards cleanly)
-  const finTipY = capH + Math.round((H - capH) * 0.56);
-  const footLeftX = stemL + 50;
-
-  cr.newPath();
-  // 1. Flat top edge -> sharp top-right corner
-  cr.moveTo(4, r);
-  cr.lineTo(W - r, r);
-  // 2. Straight vertical right edge down to bottom-right
-  cr.lineTo(W - r, H - r);
-  // 3. Short flat horizontal bottom foot
-  cr.lineTo(footLeftX, H - r);
-  // 4. Lower stem sweeping up-left and back right below the fin
-  cr.curveTo(footLeftX - 24, H - 16, stemL + 18, H - 46, stemL + 22, finTipY + 26);
-  cr.curveTo(stemL + 24, finTipY + 2, stemL + 14, finTipY - 12, finTipX, finTipY);
-  // 5. Sharp jagged diagonal climbing from fin tip up-right to upper-stem lobe
-  cr.curveTo(finTipX + 20, finTipY - 26, upperLobeX + 26, capH + 34, upperLobeX + 8, capH + 14);
-  // 6. Recessed upper-stem shelf stepping up-left into top wing underside
-  cr.curveTo(stemL - 12, capH + 4, shelfDropX + 12, capH + 22, shelfDropX - 8, capH + 6);
-  cr.curveTo(shelfDropX - 18, capH - 4, shelfDropX - 2, wingBase - 2, shelfDropX - 28, wingBase + 4);
-  // 7. Two expressive organic waves sweeping left across the wing underside
-  cr.curveTo(wave1TroughX + 22, wingBase + 10, wave1TroughX + 4, wingBase + 22, wave1TroughX - 20, wingBase + 12);
-  cr.curveTo(wave1PeakX + 12, wingBase + 2, wave1PeakX - 16, wingBase + 2, wave1PeakX - 36, wingBase + 12);
-  cr.curveTo(58, wingBase + 22, 28, wingBase + 22, leftTipX, leftTipY);
-  // 8. Slightly angled outer left wing edge rising back to top-left
-  cr.curveTo(10, capH * 0.55, 6, capH * 0.22, 4, r);
-  cr.closePath();
-}
-
-// Draw the Skydyve logo: a pure B&W monochrome point-top hexagon made of 6 faceted triangles.
-export function drawSkydyveLogo(cr, size, _accentRgba) {
-  const s = Math.max(12, Number(size) || 20);
-  const k = s / 256.0;
-
-  const cx = 128;
-  const cy = 128;
-  const verts = [
-    [128, 24],
-    [218, 76],
-    [218, 180],
-    [128, 232],
-    [38, 180],
-    [38, 76],
-  ];
-  const facets = [
-    [0.96, 0.96, 0.96, 1.0], // top-right pure bright white-gray
-    [0.67, 0.67, 0.67, 1.0], // right light gray
-    [0.24, 0.24, 0.24, 1.0], // bottom-right charcoal
-    [0.10, 0.10, 0.10, 1.0], // bottom-left near-black
-    [0.43, 0.43, 0.43, 1.0], // left mid gray
-    [0.86, 0.86, 0.86, 1.0], // top-left silver
-  ];
-
-  cr.save();
-  cr.scale(k, k);
-
-  for (let i = 0; i < 6; i++) {
-    const a = verts[i];
-    const b = verts[(i + 1) % 6];
-    const [fr, fg, fb, fa] = facets[i];
-    cr.newPath();
-    cr.moveTo(a[0], a[1]);
-    cr.lineTo(b[0], b[1]);
-    cr.lineTo(cx, cy);
-    cr.closePath();
-    cr.setSourceRGBA(fr, fg, fb, fa);
-    cr.fillPreserve();
-    cr.setSourceRGBA(0.0, 0.0, 0.0, 1.0);
-    cr.setLineWidth(6);
-    cr.stroke();
-  }
-
-  // Crisp pure white outer hex edge + monochrome center nexus
-  cr.newPath();
-  cr.moveTo(verts[0][0], verts[0][1]);
-  for (let i = 1; i < 6; i++) cr.lineTo(verts[i][0], verts[i][1]);
-  cr.closePath();
-  cr.setSourceRGBA(1.0, 1.0, 1.0, 0.90);
-  cr.setLineWidth(5);
-  cr.stroke();
-
-  cr.newPath();
-  cr.arc(cx, cy, 12, 0, Math.PI * 2);
-  cr.setSourceRGBA(0.0, 0.0, 0.0, 1.0);
-  cr.fill();
-  cr.newPath();
-  cr.arc(cx, cy, 6, 0, Math.PI * 2);
-  cr.setSourceRGBA(1.0, 1.0, 1.0, 1.0);
-  cr.fill();
-
-  cr.restore();
 }

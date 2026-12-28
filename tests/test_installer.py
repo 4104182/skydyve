@@ -544,16 +544,17 @@ class TestInstaller(unittest.TestCase):
 
     def test_bw_hex_logo_and_desktop_install_uninstall(self) -> None:
         import re
+        from PIL import Image
         from skydyve.installer import install_logo_and_desktop, logo_source_path, uninstall_logo_and_desktop
 
         svg_text = logo_source_path().read_text(encoding="utf-8")
-        # 6 triangular facets inside the SVG group
+        # 6 separated triangular facets, ZERO gradients, strictly #000000 and #ffffff only
         facets = re.findall(r'<polygon id="facet-\d+"', svg_text)
         self.assertEqual(len(facets), 6)
-        # Pure B&W monochrome check: every hex color must have R == G == B
-        for hx in re.findall(r"#([0-9a-fA-F]{6})", svg_text):
-            self.assertEqual(hx[0:2].lower(), hx[2:4].lower(), f"non-monochrome color #{hx}")
-            self.assertEqual(hx[2:4].lower(), hx[4:6].lower(), f"non-monochrome color #{hx}")
+        self.assertNotIn("linearGradient", svg_text)
+        self.assertNotIn("radialGradient", svg_text)
+        colors = {hx.lower() for hx in re.findall(r"#([0-9a-fA-F]{6})", svg_text)}
+        self.assertEqual(colors, {"000000", "ffffff"})
 
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
@@ -566,6 +567,11 @@ class TestInstaller(unittest.TestCase):
             self.assertTrue(Path(res["svgPath"]).is_file())
             self.assertTrue(Path(res["desktopPath"]).is_file())
             self.assertIn("Icon=skydyve", Path(res["desktopPath"]).read_text(encoding="utf-8"))
+            # Verify PNG pixels are strictly pure B&W (zero gray shades or color!)
+            png_path = home / ".local" / "share" / "icons" / "hicolor" / "128x128" / "apps" / "skydyve.png"
+            img = Image.open(png_path).convert("RGBA")
+            unique_rgb = {(r, g, b) for r, g, b, a in img.getdata() if a > 0}
+            self.assertTrue(unique_rgb.issubset({(0, 0, 0), (255, 255, 255)}), f"non-B&W pixels: {unique_rgb}")
             rm = uninstall_logo_and_desktop(home_dir=home)
             self.assertTrue(len(rm["removed"]) >= 2)
             self.assertFalse(Path(res["desktopPath"]).exists())

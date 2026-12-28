@@ -870,6 +870,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "ttsCommand": {"type": ["string", "null"], "description": "Custom TTS command template ({text} or stdin)."},
                 "ttsVoice": {"type": ["string", "null"], "description": "Neural TTS voice name (e.g. en-US-AndrewNeural)."},
                 "ttsRate": {"type": ["string", "null"], "description": "TTS speaking rate (e.g. +0%, +10%)."},
+                "aiProvider": {"type": "string", "enum": ["auto", "gemini", "openai", "elevenlabs", "custom"], "description": "Primary AI voice provider for native voice output."},
+                "aiVoice": {"type": ["string", "null"], "description": "AI voice name/id for the active AI voice provider."},
+                "allowOfflineFallback": {"type": "boolean", "description": "Allow local offline fallback (espeak/piper) when no AI/neural voice is configured."},
                 "audioPath": {"type": "string", "description": "Optional model-generated audio file path for action='speak'."},
                 "audioBase64": {"type": "string", "description": "Optional base64-encoded model audio for action='speak'."},
                 "voice": {"type": "string", "description": "Override TTS voice for action='speak'."},
@@ -1187,9 +1190,35 @@ class SkydyveEngine:
         ]
         user_dictation = str(v.get("lastUserText") or last_heard.get("transcript") or "")
         skydyve_reply = str(v.get("lastReply") or last_heard.get("reply") or "")
+        recent_logs: list[str] = []
+        try:
+            recent_fn = getattr(self.memory, "recent", None)
+            if callable(recent_fn):
+                for rec in recent_fn(limit=4) or []:
+                    if not isinstance(rec, dict):
+                        continue
+                    r_tool = str(rec.get("tool") or "").strip()
+                    r_sum = str(rec.get("action") or rec.get("summary") or rec.get("target") or "").strip()
+                    line = " ".join(x for x in (r_tool, r_sum) if x).strip()
+                    if line:
+                        recent_logs.append(line[:24])
+        except Exception:
+            pass
+        if not recent_logs:
+            if last_action:
+                recent_logs.append(last_action[:24])
+            cur_task = str(mem.get("currentTask") or "").strip()
+            if cur_task:
+                recent_logs.append(f"task: {cur_task}"[:24])
+            if bool(v.get("speaking", False)):
+                recent_logs.append("speaking reply...")
+            elif v.get("listening"):
+                recent_logs.append("listening...")
+        recent_logs = recent_logs[-4:]
         return {
             "online": True,
             "overlayEnabled": overlay_enabled,
+            "hudOpacity": max(0.15, min(1.0, float(self.settings.get("hudOpacity", 0.50)))),
             "greetingEnabled": greeting_enabled,
             "greetingVisible": bool(greeting_enabled and not self._greeting_dismissed),
             "greetingSeq": self._greeting_seq,
@@ -1199,6 +1228,7 @@ class SkydyveEngine:
             "voiceListening": bool(v.get("listening")),
             "voiceSpeaking": bool(v.get("speaking", False)),
             "talkBackEnabled": bool(v.get("talkBack", self.settings.get("voiceTalkBack", True))),
+            "voiceOutputMode": str(v.get("voiceOutputMode") or "none"),
             "ttsEngine": str(v.get("lastTtsEngine") or tts_info.get("active") or ""),
             "voiceAvailable": bool(v.get("available")),
             "voiceAutoStart": bool(v.get("autoStart", self.settings.get("voiceAutoStart", True))),
@@ -1223,6 +1253,7 @@ class SkydyveEngine:
             "lastReply": skydyve_reply,
             "userDictation": user_dictation,
             "skydyveReply": skydyve_reply,
+            "recentLogs": recent_logs,
             "dialogueJson": json.dumps(trimmed_dialogue, separators=(",", ":")),
             "historyCount": int(mem.get("historyCount") or 0),
             "backgroundInput": "ATSPI/CDP/XSEND",
@@ -5138,6 +5169,12 @@ class SkydyveEngine:
                 cfg_kwargs["tts_voice"] = args["ttsVoice"]
             if "ttsRate" in args:
                 cfg_kwargs["tts_rate"] = args["ttsRate"]
+            if "aiProvider" in args:
+                cfg_kwargs["ai_provider"] = args["aiProvider"]
+            if "aiVoice" in args:
+                cfg_kwargs["ai_voice"] = args["aiVoice"]
+            if "allowOfflineFallback" in args:
+                cfg_kwargs["allow_offline_fallback"] = args["allowOfflineFallback"]
             return self.voice.configure(**cfg_kwargs)
         if action == "resolve":
             return self.voice.resolve(

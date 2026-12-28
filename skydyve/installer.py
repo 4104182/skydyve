@@ -52,55 +52,77 @@ def autostart_path(home_dir: Path | None = None) -> Path:
     return autostart_dir(home_dir) / AUTOSTART_FILENAME
 
 
+def _inset_triangle(
+    pts: list[tuple[float, float]], gap: float
+) -> list[tuple[float, float]]:
+    """Offset a triangle's edges inward along their normals for crisp uniform seam gaps."""
+    import math
+
+    p0, p1, p2 = pts
+    cx = (p0[0] + p1[0] + p2[0]) / 3.0
+    cy = (p0[1] + p1[1] + p2[1]) / 3.0
+    lines: list[tuple[float, float, float, float]] = []
+    for a, b in ((p0, p1), (p1, p2), (p2, p0)):
+        dx = b[0] - a[0]
+        dy = b[1] - a[1]
+        length = math.hypot(dx, dy) or 1.0
+        nx = -dy / length
+        ny = dx / length
+        if (cx - (a[0] + b[0]) / 2.0) * nx + (cy - (a[1] + b[1]) / 2.0) * ny < 0:
+            nx, ny = -nx, -ny
+        lines.append((a[0] + nx * gap, a[1] + ny * gap, dx, dy))
+
+    def _intersect(
+        l1: tuple[float, float, float, float], l2: tuple[float, float, float, float]
+    ) -> tuple[float, float]:
+        det = l1[2] * l2[3] - l1[3] * l2[2]
+        if abs(det) < 1e-6:
+            return (l1[0], l1[1])
+        t = ((l2[0] - l1[0]) * l2[3] - (l2[1] - l1[1]) * l2[2]) / det
+        return (l1[0] + t * l1[2], l1[1] + t * l1[3])
+
+    return [_intersect(lines[2], lines[0]), _intersect(lines[0], lines[1]), _intersect(lines[1], lines[2])]
+
+
 def _render_logo_png(target: Path, size: int) -> bool:
-    """Render the Skydyve faceted 6-triangle hexagon logo PNG using pure Pillow (zero extra deps)."""
+    """Render the plain B&W Skydyve 6-triangle hexagon logo PNG (strictly #000000 & #ffffff)."""
     try:
         from PIL import Image, ImageDraw
     except Exception:
         return False
     try:
-        scale = 4
-        s = size * scale
-        img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+        img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
 
         def pt(x: float, y: float) -> tuple[float, float]:
-            return (x * s / 256.0, y * s / 256.0)
+            return (x * size / 256.0, y * size / 256.0)
 
         center = (128.0, 128.0)
         verts = [
-            (128.0, 24.0),
-            (218.0, 76.0),
-            (218.0, 180.0),
-            (128.0, 232.0),
-            (38.0, 180.0),
-            (38.0, 76.0),
+            (128.0, 22.0),
+            (220.0, 75.0),
+            (220.0, 181.0),
+            (128.0, 234.0),
+            (36.0, 181.0),
+            (36.0, 75.0),
         ]
-        colors = [
-            (245, 245, 245, 255),  # top-right white
-            (172, 172, 172, 255),  # right light gray
-            (62, 62, 62, 255),     # bottom-right charcoal
-            (26, 26, 26, 255),     # bottom-left near-black
-            (110, 110, 110, 255),  # left mid gray
-            (220, 220, 220, 255),  # top-left silver
-        ]
-        seam_w = max(2, int(round(5.0 * s / 256.0)))
-        for i in range(6):
-            tri = [pt(*verts[i]), pt(*verts[(i + 1) % 6]), pt(*center)]
-            draw.polygon(tri, fill=colors[i])
-            draw.line(tri + [tri[0]], fill=(0, 0, 0, 255), width=seam_w)
-
+        # Solid pure black backing + crisp thin pure white outer border (zero gradients/shades)
         hex_pts = [pt(*v) for v in verts]
-        draw.line(hex_pts + [hex_pts[0]], fill=(255, 255, 255, 230), width=max(2, int(round(3.5 * s / 256.0))))
-        r_out = 10.0 * s / 256.0
-        r_in = 5.5 * s / 256.0
-        cx, cy = pt(*center)
-        draw.ellipse((cx - r_out, cy - r_out, cx + r_out, cy + r_out), fill=(0, 0, 0, 255))
-        draw.ellipse((cx - r_in, cy - r_in, cx + r_in, cy + r_in), fill=(255, 255, 255, 255))
+        draw.polygon(hex_pts, fill=(0, 0, 0, 255))
+        border_w = max(1, int(round(5.0 * size / 256.0)))
+        draw.line(hex_pts + [hex_pts[0]], fill=(255, 255, 255, 255), width=border_w)
 
-        out = img.resize((size, size), Image.Resampling.LANCZOS)
+        # 6 visibly separated solid pure white equilateral triangles
+        for i in range(6):
+            tri = _inset_triangle([verts[i], verts[(i + 1) % 6], center], 6.5)
+            draw.polygon([pt(*v) for v in tri], fill=(255, 255, 255, 255))
+
+        r_hub = 13.0 * size / 256.0
+        cx, cy = pt(*center)
+        draw.ellipse((cx - r_hub, cy - r_hub, cx + r_hub, cy + r_hub), fill=(0, 0, 0, 255))
+
         target.parent.mkdir(parents=True, exist_ok=True)
-        out.save(target, format="PNG", compress_level=1)
+        img.save(target, format="PNG", compress_level=1)
         return True
     except Exception:
         return False
@@ -1430,7 +1452,19 @@ def run_install(
     dep_install: dict[str, Any] | None = None
     if auto_install_deps:
         _emit("deps", "running", "Checking required and optional system packages...")
-        if not effective_non_interactive:
+        pkg_mgr = detect_package_manager()
+        missing_preview = (
+            missing_package_list(
+                deps,
+                pkg_mgr,
+                include_ocr=include_ocr,
+                include_workspace=include_workspace,
+            )
+            if pkg_mgr
+            else []
+        )
+        will_prompt = bool(not effective_non_interactive and missing_preview)
+        if will_prompt:
             _pause()
         try:
             dep_install = install_missing_dependencies(
@@ -1440,7 +1474,7 @@ def run_install(
                 non_interactive=effective_non_interactive,
             )
         finally:
-            if not effective_non_interactive:
+            if will_prompt:
                 _resume()
         if dep_install.get("needed") and dep_install.get("ok"):
             deps = check_dependencies()

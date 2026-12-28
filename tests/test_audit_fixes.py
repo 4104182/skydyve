@@ -31,7 +31,18 @@ class TestAuditFixes(unittest.TestCase):
         self._tmp.cleanup()
 
     def _engine(self, backend: FakeBackend, user_guard: UserPriorityGuard) -> SkydyveEngine:
-        return SkydyveEngine(backend, user_guard=user_guard, memory=self._mem)
+        from skydyve.wm.base import WindowManagerProvider
+
+        class _NoopWm(WindowManagerProvider):
+            name = "noop"
+
+            def available(self) -> bool:
+                return False
+
+            def list_windows(self):
+                return []
+
+        return SkydyveEngine(backend, user_guard=user_guard, memory=self._mem, wm_provider=_NoopWm())
     def test_compute_tool_timeout(self) -> None:
         self.assertEqual(compute_tool_timeout("status", {}), 60.0)
         self.assertGreaterEqual(compute_tool_timeout("handoff", {}), 315.0)
@@ -199,26 +210,10 @@ class TestAuditFixes(unittest.TestCase):
         self.assertFalse(grab_node_focus(BrokenAtspiNode()))
 
     def test_occluded_visible_window_click_ref_guarded(self) -> None:
-        from skydyve.wm.base import WindowManagerProvider
-
-        class _NoopWm(WindowManagerProvider):
-            name = "noop"
-
-            def available(self) -> bool:
-                return False
-
-            def list_windows(self):
-                return []
-
         backend = FakeBackend()
         backend.session_type = "x11"
         guard = UserPriorityGuard(idle_provider=lambda: 9000, clock=FakeClock())
-        engine = SkydyveEngine(
-            backend,
-            user_guard=guard,
-            memory=self._mem,
-            wm_provider=_NoopWm(),
-        )
+        engine = self._engine(backend, user_guard=guard)
 
         occluded_entry = RefEntry(
             ref="e1",

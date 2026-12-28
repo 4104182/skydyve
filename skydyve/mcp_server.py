@@ -355,11 +355,25 @@ def handle_message(
     }
 
 
-def _parse_sampling_payload(text: str) -> tuple[str, str]:
-    """Parse JSON {transcript, reply} from a sampling response, falling back to plain text."""
+def _extract_sampling_audio(result: Any) -> str:
+    """Extract inline audio base64 from an audio-capable MCP sampling response."""
+    if not isinstance(result, dict):
+        return ""
+    content = result.get("content")
+    if isinstance(content, dict) and content.get("type") == "audio":
+        return str(content.get("data") or "").strip()
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "audio" and item.get("data"):
+                return str(item["data"]).strip()
+    return ""
+
+
+def _parse_sampling_payload(text: str) -> tuple[str, str, str]:
+    """Parse JSON {transcript, reply, audioBase64} from a sampling response, falling back to plain text."""
     cleaned = str(text or "").strip()
     if not cleaned:
-        return "", ""
+        return "", "", ""
     # Strip optional markdown code fence around JSON.
     if cleaned.startswith("```"):
         lines = [ln for ln in cleaned.splitlines() if not ln.strip().startswith("```")]
@@ -369,11 +383,12 @@ def _parse_sampling_payload(text: str) -> tuple[str, str]:
         if isinstance(parsed, dict):
             tr = str(parsed.get("transcript") or "").strip()
             rp = str(parsed.get("reply") or "").strip()
-            if tr or rp:
-                return tr, rp or tr
+            ab = str(parsed.get("audioBase64") or "").strip()
+            if tr or rp or ab:
+                return tr, rp or tr, ab
     except Exception:
         pass
-    return cleaned, cleaned
+    return cleaned, cleaned, ""
 
 
 def _extract_sampling_text(result: Any) -> str:
@@ -553,8 +568,10 @@ def run_stdio_server(
                 info = pending_sampling.pop(samp_id, None)
                 if info is not None and "result" in msg:
                     text = _extract_sampling_text(msg.get("result"))
-                    transcript, reply = _parse_sampling_payload(text)
-                    if transcript or reply:
+                    inline_audio = _extract_sampling_audio(msg.get("result"))
+                    transcript, reply, json_audio = _parse_sampling_payload(text)
+                    audio_b64 = inline_audio or json_audio
+                    if transcript or reply or audio_b64:
                         try:
                             active_dispatcher(
                                 "voice",
@@ -564,9 +581,19 @@ def run_stdio_server(
                                     "transcript": transcript,
                                     "intent": (transcript or reply)[:80],
                                     "reply": reply,
-                                    "speak": True,
+                                    "speak": not bool(audio_b64),
                                 },
                             )
+                            if audio_b64:
+                                active_dispatcher(
+                                    "voice",
+                                    {
+                                        "action": "speak",
+                                        "id": info["id"],
+                                        "text": reply or transcript or "[AI audio reply]",
+                                        "audioBase64": audio_b64,
+                                    },
+                                )
                         except Exception:
                             pass
                 continue

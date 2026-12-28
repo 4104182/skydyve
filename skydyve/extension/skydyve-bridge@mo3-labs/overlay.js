@@ -1,4 +1,4 @@
-// Skydyve HUD — sculpted top-right sci-fi telemetry widget, open-bay live dialogue feed & briefing.
+// Skydyve HUD — flush top-right 50%-transparent B&W honeycomb cluster of 8 separate hexagons.
 // Security: only talks to the user-session daemon on org.skydyve.Overlay;
 // actions are hard-coded whitelist values. No file I/O, network, eval, or
 // focus/raise calls. Never reactive at the root and never takes keyboard focus.
@@ -11,15 +11,21 @@ import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import {
-  BAY_WIDTH,
+  DEFAULT_HUD_OPACITY,
   DEFAULT_HUD_STATE,
+  HEX_CONTENT_W,
+  HUD_HEIGHT,
   HUD_WIDTH,
-  STEM_LEFT,
-  STEM_WIDTH,
+  MARGIN_RIGHT,
+  MARGIN_TOP,
   dictFromVariant,
+  drawHexTile,
   drawSkydyveLogo,
+  getHexLayout,
+  interpolateHexFrame,
   normalizeHudState,
-  traceHudShape,
+  pointInHex,
+  traceHex,
   variantScalar,
 } from './hud_core.js';
 
@@ -29,12 +35,12 @@ const OVERLAY_BUS = 'org.skydyve.Overlay';
 const OVERLAY_PATH = '/org/skydyve/Overlay';
 const OVERLAY_IFACE = 'org.skydyve.Overlay';
 const ALLOWED_ACTIONS = new Set(['mute', 'unmute', 'pushToTalk', 'replayGreeting', 'dismissGreeting']);
-const MARGIN = 12;
-const METER_WIDTH = 132;
 const POLL_MS = 1500;
 const TYPE_MS = 16;
-const GREETING_HOLD_MS = 14000;
-const LOGO_SIZE = 20;
+const GREETING_HOLD_MS = 12000;
+const COLLAPSE_DURATION_MS = 260;
+const COLLAPSE_FRAME_MS = 16;
+const EQ_BARS = 7;
 
 function setLabelText(label, text) {
   const next = String(text === null || text === undefined ? '' : text);
@@ -53,16 +59,6 @@ function setButtonLabel(button, text) {
   }
 }
 
-function setActorWidth(actor, width) {
-  const px = Math.max(0, Math.round(Number(width) || 0));
-  try {
-    if (typeof actor.set_width === 'function') actor.set_width(px);
-    else actor.width = px;
-  } catch (_e) {
-    // width update is best-effort
-  }
-}
-
 function clearSource(id) {
   if (!id) return 0;
   try {
@@ -73,43 +69,44 @@ function clearSource(id) {
   return 0;
 }
 
-function accentForState(online, muted, modelConnected, voiceState, voiceSpeaking) {
-  if (!online) return [1.0, 0.38, 0.38, 0.85];
-  if (voiceSpeaking || voiceState === 'speaking') return [0.21, 1.0, 0.72, 0.98];
-  if (muted) return [1.0, 0.74, 0.27, 0.88];
-  if (voiceState === 'capturing') return [1.0, 0.82, 0.42, 0.95];
-  if (modelConnected) return [0.25, 0.95, 1.0, 0.92];
-  return [0.25, 0.91, 1.0, 0.80];
+function shortVoiceMode(mode, ttsEngine) {
+  const m = String(mode || '').toLowerCase();
+  if (m === 'mcp-audio') return 'MCP AUDIO';
+  if (m.startsWith('ai-')) return m.replace('ai-', '').toUpperCase();
+  if (m === 'custom') return 'AI BRIDGE';
+  if (m === 'edge-tts') return 'NEURAL';
+  if (m === 'offline-fallback') return 'OFFLINE';
+  if (ttsEngine) return String(ttsEngine).toUpperCase().slice(0, 10);
+  return 'AI NATIVE';
 }
 
 export class SkydyveHud {
   constructor() {
     this._destroyed = false;
     this._root = null;
-    this._bg = null;
-    this._logoArea = null;
-    this._topWing = null;
-    this._dialogueBay = null;
-    this._dialogueFeed = null;
-    this._commsPill = null;
-    this._dialogueSig = '';
-    this._stem = null;
+    this._canvas = null;
+    this._layout = getHexLayout(HUD_WIDTH);
+    this._hexMap = Object.fromEntries(this._layout.map((h) => [h.id, h]));
     this._signalId = 0;
     this._pollId = 0;
     this._typeTimer = 0;
     this._autoDismissTimer = 0;
-    this._state = { ...DEFAULT_HUD_STATE };
+    this._state = {...DEFAULT_HUD_STATE};
     this._activeGreetingSeq = '';
     this._greetingFull = '';
     this._greetingShown = 0;
     this._mutedShown = null;
-    this._onlineShown = null;
-    this._modelShown = null;
-    this._speakingShown = null;
-    this._voiceStateShown = '';
     this._layoutSignals = [];
     this._modeSignal = 0;
     this._refreshInFlight = false;
+    this._eqPhase = 0;
+    this._lastPaintSig = '';
+    this._collapsed = false;
+    this._collapseProgress = 0.0;
+    this._animTimer = 0;
+    this._hexSlots = [];
+    this._collapsedBox = null;
+    this._collapsedLogLabel = null;
   }
 
   enable() {
@@ -132,6 +129,7 @@ export class SkydyveHud {
     this._pollId = clearSource(this._pollId);
     this._typeTimer = clearSource(this._typeTimer);
     this._autoDismissTimer = clearSource(this._autoDismissTimer);
+    this._animTimer = clearSource(this._animTimer);
     if (this._signalId && Gio.DBus.session) {
       try {
         Gio.DBus.session.signal_unsubscribe(this._signalId);
@@ -167,110 +165,145 @@ export class SkydyveHud {
         try { this._root.destroy(); } catch (_e2) { /* ignore */ }
       }
       this._root = null;
-      this._bg = null;
-      this._logoArea = null;
-      this._topWing = null;
-      this._dialogueBay = null;
-      this._dialogueFeed = null;
-      this._commsPill = null;
-      this._stem = null;
+      this._canvas = null;
     }
   }
 
   _queueRepaint() {
+    if (this._destroyed || !this._canvas) return;
+    try { this._canvas.queue_repaint(); } catch (_e) { /* ignore */ }
+  }
+
+  _toggleCollapse() {
     if (this._destroyed) return;
-    if (this._bg) {
-      try { this._bg.queue_repaint(); } catch (_e) { /* ignore */ }
+    this._collapsed = !this._collapsed;
+    this._animTimer = clearSource(this._animTimer);
+    const startP = this._collapseProgress;
+    const endP = this._collapsed ? 1.0 : 0.0;
+    const startMs = Date.now();
+
+    const step = () => {
+      this._animTimer = 0;
+      if (this._destroyed) return GLib.SOURCE_REMOVE;
+      const elapsed = Date.now() - startMs;
+      const u = Math.min(1.0, elapsed / COLLAPSE_DURATION_MS);
+      this._collapseProgress = startP + (endP - startP) * u;
+      this._syncCollapseOpacity();
+      this._queueRepaint();
+      if (u < 1.0) {
+        this._animTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, COLLAPSE_FRAME_MS, step);
+      } else {
+        this._collapseProgress = endP;
+        this._syncCollapseOpacity();
+        this._queueRepaint();
+      }
+      return GLib.SOURCE_REMOVE;
+    };
+    this._animTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, COLLAPSE_FRAME_MS, step);
+  }
+
+  _syncCollapseOpacity() {
+    const p = this._collapseProgress;
+    const expandedAlpha = Math.round(255 * Math.max(0, 1.0 - p * 2.1));
+    const collapsedAlpha = Math.round(255 * Math.max(0, (p - 0.45) * 1.85));
+    const isFullyCollapsed = p >= 0.99;
+
+    for (const slot of this._hexSlots) {
+      try {
+        slot.opacity = expandedAlpha;
+        slot.visible = !isFullyCollapsed;
+        slot.reactive = !isFullyCollapsed;
+      } catch (_e) { /* ignore */ }
     }
-    if (this._logoArea) {
-      try { this._logoArea.queue_repaint(); } catch (_e) { /* ignore */ }
+    if (this._collapsedBox) {
+      try {
+        this._collapsedBox.visible = p > 0.35;
+        this._collapsedBox.opacity = collapsedAlpha;
+        this._collapsedBox.reactive = p >= 0.5;
+      } catch (_e) { /* ignore */ }
     }
   }
 
-  _paintBackdrop(area) {
+  _paintHexagons(area) {
     try {
       const [width, height] = area.get_surface_size();
       if (!width || !height || width <= 0 || height <= 0) return;
       const cr = area.get_context();
-      let capH = 110;
-      if (this._topWing) {
-        try {
-          const [, natH] = this._topWing.get_preferred_height(HUD_WIDTH);
-          const actual = this._topWing.get_height();
-          capH = Math.max(96, Math.round(Math.max(actual || 0, natH || 0)));
-        } catch (_e) {
-          capH = 110;
-        }
-      }
-      const muted = this._state.voiceAutoStart === false || this._state.voiceState === 'muted';
-      const [ar, ag, ab, aa] = accentForState(
-        this._state.online,
-        muted,
-        this._state.modelConnected,
-        this._state.voiceState,
-        this._state.voiceSpeaking
-      );
-
-      // Clear transparent canvas
       cr.setOperator(0); // CAIRO_OPERATOR_CLEAR
       cr.paint();
       cr.setOperator(2); // CAIRO_OPERATOR_OVER
 
-      // Subtle translucent dark backing tint inside the open bottom-left dialogue bay
-      // so the YOU/SKYDYVE text stays crisp without hiding the sculpted silhouette cutout.
-      cr.newPath();
-      cr.moveTo(6, capH + 14);
-      cr.lineTo(width - 10, capH + 14);
-      cr.lineTo(width - 10, height - 6);
-      cr.lineTo(6, height - 6);
-      cr.closePath();
-      cr.setSourceRGBA(0.012, 0.032, 0.052, 0.10);
-      cr.fill();
+      const opacity = Math.max(0.15, Math.min(1.0, this._state.hudOpacity || DEFAULT_HUD_OPACITY));
+      const p = this._collapseProgress;
+      const speaking = Boolean(this._state.voiceSpeaking || this._state.voiceState === 'speaking');
+      const capturing = this._state.voiceState === 'capturing' || this._state.voiceState === 'processing';
+      const muted = this._state.voiceAutoStart === false || this._state.voiceState === 'muted';
+      const level = this._state.online && !muted ? Math.max(0.08, speaking ? Math.max(this._state.voiceLevel, 0.72) : this._state.voiceLevel) : 0.08;
 
-      // Delicate bottom-left hairline framing ticks defining the total W x H dialogue frame
-      cr.newPath();
-      cr.moveTo(6, height - 22);
-      cr.lineTo(6, height - 5);
-      cr.lineTo(28, height - 5);
-      cr.moveTo(6, capH + 18);
-      cr.lineTo(6, capH + 34);
-      cr.setSourceRGBA(ar, ag, ab, 0.42);
-      cr.setLineWidth(1.1);
-      cr.stroke();
-
-      // Soft outer glow halo around the sculpted silhouette
-      traceHudShape(cr, width, height, capH);
-      cr.setSourceRGBA(ar, ag, ab, 0.18);
-      cr.setLineWidth(5.5);
-      cr.stroke();
-
-      // Deep translucent obsidian fill + crisp glowing perimeter
-      traceHudShape(cr, width, height, capH);
-      cr.setSourceRGBA(0.016, 0.044, 0.068, 0.92);
-      cr.fillPreserve();
-      cr.setSourceRGBA(ar, ag, ab, aa);
-      cr.setLineWidth(1.45);
-      cr.stroke();
-
-      // Subtle technical divider inside top-right stem shoulder
-      cr.newPath();
-      cr.moveTo(STEM_LEFT + 22, capH + 6);
-      cr.lineTo(width - 14, capH + 6);
-      cr.setSourceRGBA(ar, ag, ab, 0.28);
-      cr.setLineWidth(1.0);
-      cr.stroke();
-
-      // Crisp corner brackets at top-right & bottom-right
-      cr.newPath();
-      cr.moveTo(width - 26, 5);
-      cr.lineTo(width - 5, 5);
-      cr.lineTo(width - 5, 26);
-      cr.moveTo(width - 26, height - 5);
-      cr.lineTo(width - 5, height - 5);
-      cr.lineTo(width - 5, height - 26);
-      cr.setSourceRGBA(0.21, 1.0, 0.69, 0.78);
-      cr.setLineWidth(1.5);
-      cr.stroke();
+      const frames = interpolateHexFrame(this._layout, p, opacity);
+      for (const h of frames) {
+        if (!h.isAnchor && h.fillAlpha <= 0.005 && h.borderAlpha <= 0.005) continue;
+        if (h.id === 'identity') {
+          drawHexTile(cr, h.cx, h.cy, h.r, {opacity: h.fillAlpha, borderWidth: 2.0, borderAlpha: 1.0});
+          if (p <= 0.5) {
+            cr.save();
+            cr.translate(h.cx - 18, h.cy - 42);
+            drawSkydyveLogo(cr, 36);
+            cr.restore();
+          } else {
+            // Collapsed face header: mini plain B&W 6-triangle logo + hairline + mini vector hex icon
+            cr.save();
+            cr.translate(h.cx - 32, h.cy - 47);
+            drawSkydyveLogo(cr, 16);
+            cr.restore();
+            cr.newPath();
+            cr.moveTo(h.cx - 38, h.cy - 26);
+            cr.lineTo(h.cx + 38, h.cy - 26);
+            cr.setSourceRGBA(1.0, 1.0, 1.0, 0.45);
+            cr.setLineWidth(0.9);
+            cr.stroke();
+            // Crisp Cairo mini hexagon next to "8 STACKED" (zero missing-glyph tofu box)
+            traceHex(cr, h.cx - 28, h.cy + 46, 4.5);
+            cr.setSourceRGBA(1.0, 1.0, 1.0, 0.90);
+            cr.setLineWidth(1.0);
+            cr.stroke();
+          }
+        } else if (h.id === 'you') {
+          drawHexTile(cr, h.cx, h.cy, h.r, {
+            opacity: h.fillAlpha,
+            borderWidth: capturing ? 1.9 : 1.4,
+            borderAlpha: p > 0.2 ? h.borderAlpha : (capturing ? 1.0 : 0.88),
+            dashed: p < 0.35,
+          });
+        } else if (h.id === 'skydyve') {
+          drawHexTile(cr, h.cx, h.cy, h.r, {
+            opacity: h.fillAlpha,
+            borderWidth: speaking ? 2.1 : 1.6,
+            borderAlpha: p > 0.2 ? h.borderAlpha : 1.0,
+            doubleBorder: p < 0.35,
+          });
+        } else if (h.id === 'mic') {
+          drawHexTile(cr, h.cx, h.cy, h.r, {opacity: h.fillAlpha, borderWidth: 1.4, borderAlpha: h.borderAlpha});
+          if (p < 0.35) {
+            const barW = 6;
+            const gap = 4;
+            const totalW = EQ_BARS * barW + (EQ_BARS - 1) * gap;
+            const baseY = h.cy + 12;
+            const weights = [0.35, 0.65, 0.90, 1.0, 0.75, 0.88, 0.42];
+            for (let i = 0; i < EQ_BARS; i++) {
+              const wobble = speaking || capturing ? (0.72 + 0.28 * Math.sin(this._eqPhase + i * 1.1)) : 1.0;
+              const bh = Math.max(3, Math.round(30 * level * weights[i] * wobble));
+              const bx = h.cx - totalW / 2 + i * (barW + gap);
+              cr.newPath();
+              cr.rectangle(bx, baseY - bh, barW, bh);
+              cr.setSourceRGBA(1.0, 1.0, 1.0, muted ? 0.35 : 0.94);
+              cr.fill();
+            }
+          }
+        } else {
+          drawHexTile(cr, h.cx, h.cy, h.r, {opacity: h.fillAlpha, borderWidth: 1.4, borderAlpha: h.borderAlpha});
+        }
+      }
 
       cr.$dispose();
     } catch (_e) {
@@ -278,373 +311,67 @@ export class SkydyveHud {
     }
   }
 
-  _paintLogo(area) {
-    try {
-      const [width, height] = area.get_surface_size();
-      const size = Math.min(width || LOGO_SIZE, height || LOGO_SIZE);
-      if (size <= 0) return;
-      const cr = area.get_context();
-      cr.setOperator(0); // CLEAR
-      cr.paint();
-      cr.setOperator(2); // OVER
-      drawSkydyveLogo(cr, size);
-      cr.$dispose();
-    } catch (_e) {
-      // Never throw inside repaint.
+  _makeHexSlot(hexId, extraClass = '') {
+    const h = this._hexMap[hexId];
+    const box = new St.BoxLayout({
+      vertical: true,
+      style_class: extraClass ? `skydyve-hex-slot ${extraClass}` : 'skydyve-hex-slot',
+      width: HEX_CONTENT_W,
+      x_align: Clutter.ActorAlign.CENTER,
+      y_align: Clutter.ActorAlign.CENTER,
+      reactive: true,
+      can_focus: false,
+    });
+    const px = Math.round(h.cx - HEX_CONTENT_W / 2);
+    const py = Math.round(h.cy - 48);
+    if (typeof box.set_position === 'function') box.set_position(px, py);
+    else {
+      box.x = px;
+      box.y = py;
     }
+    try {
+      box.connect('button-press-event', (_actor, event) => {
+        const src = event && typeof event.get_source === 'function' ? event.get_source() : null;
+        if (src && (src === this._toggleBtn || src === this._talkBtn || src === this._replayBtn)) {
+          return Clutter.EVENT_PROPAGATE;
+        }
+        const btn = event && typeof event.get_button === 'function' ? event.get_button() : 1;
+        if (btn === 1) {
+          this._toggleCollapse();
+          return Clutter.EVENT_STOP;
+        }
+        return Clutter.EVENT_PROPAGATE;
+      });
+    } catch (_e) { /* ignore */ }
+    this._hexSlots.push(box);
+    return box;
   }
 
-  _buildWidget() {
-    const root = new St.Widget({
-      layout_manager: new Clutter.BinLayout(),
-      style_class: 'skydyve-hud',
-      reactive: false,
-      track_hover: false,
-    });
-    try { root.can_focus = false; } catch (_e) { /* ignore */ }
-
-    // Layer 0: Custom sculpted Cairo silhouette + subtle frame ticks for the open bay.
-    this._bg = new St.DrawingArea({
-      style_class: 'skydyve-hud-canvas',
-      x_expand: true,
-      y_expand: true,
-      reactive: false,
-    });
-    this._bg.connect('repaint', (area) => this._paintBackdrop(area));
-    root.add_child(this._bg);
-
-    // Layer 1: Transparent content grid (top wing + horizontal [dialogue bay | right stem]).
-    const content = new St.BoxLayout({
-      vertical: true,
-      style_class: 'skydyve-hud-content',
-      x_expand: true,
-      y_expand: true,
-      reactive: false,
-    });
-
-    // ---- Top Wing ----
-    const topWing = new St.BoxLayout({
-      vertical: true,
-      style_class: 'skydyve-hud-wing',
-      x_expand: true,
-      reactive: false,
-    });
-
-    const header = new St.BoxLayout({ style_class: 'skydyve-hud-header', reactive: false });
-    this._logoArea = new St.DrawingArea({
-      style_class: 'skydyve-hud-logo',
-      width: LOGO_SIZE,
-      height: LOGO_SIZE,
-      y_align: Clutter.ActorAlign.CENTER,
-      reactive: false,
-    });
-    this._logoArea.connect('repaint', (area) => this._paintLogo(area));
-    this._statusDot = new St.Widget({
-      style_class: 'skydyve-hud-dot',
-      y_align: Clutter.ActorAlign.CENTER,
-    });
-    this._title = new St.Label({
-      text: 'SKYDYVE // HUD',
-      style_class: 'skydyve-hud-title',
-      x_expand: true,
-      y_align: Clutter.ActorAlign.CENTER,
-    });
-    this._stateLabel = new St.Label({
-      text: 'BOOT',
-      style_class: 'skydyve-hud-state',
-      y_align: Clutter.ActorAlign.CENTER,
-    });
-    header.add_child(this._logoArea);
-    header.add_child(this._statusDot);
-    header.add_child(this._title);
-    header.add_child(this._stateLabel);
-    topWing.add_child(header);
-
-    // Mic bar + wake word + live model link badge inside wing.
-    const meterRow = new St.BoxLayout({ style_class: 'skydyve-hud-meter-row', reactive: false });
-    const meterLabel = new St.Label({
-      text: 'MIC',
-      style_class: 'skydyve-hud-key-tight',
-      y_align: Clutter.ActorAlign.CENTER,
-    });
-    const meterTrack = new St.BoxLayout({
-      style_class: 'skydyve-meter',
-      y_align: Clutter.ActorAlign.CENTER,
-      reactive: false,
-    });
-    this._meterFill = new St.Widget({ style_class: 'skydyve-meter-fill' });
-    setActorWidth(this._meterFill, 2);
-    meterTrack.add_child(this._meterFill);
-    this._wakeValue = new St.Label({
-      text: 'WAKE --',
-      style_class: 'skydyve-hud-mini',
-      x_expand: true,
-      y_align: Clutter.ActorAlign.CENTER,
-    });
-    this._modelBadge = new St.Label({
-      text: 'LINK: --',
-      style_class: 'skydyve-hud-model-badge',
-      y_align: Clutter.ActorAlign.CENTER,
-    });
-    meterRow.add_child(meterLabel);
-    meterRow.add_child(meterTrack);
-    meterRow.add_child(this._wakeValue);
-    meterRow.add_child(this._modelBadge);
-    topWing.add_child(meterRow);
-
-    // Controls: mute/unmute, push-to-talk, replay greeting.
-    const controls = new St.BoxLayout({ style_class: 'skydyve-hud-controls', reactive: false });
-    this._toggleBtn = this._makeButton('MUTE', () => {
-      this._sendAction(this._mutedShown ? 'unmute' : 'mute');
-    });
-    this._talkBtn = this._makeButton('TALK', () => this._sendAction('pushToTalk'));
-    this._replayBtn = this._makeButton('REPLAY', () => this._sendAction('replayGreeting'));
-    controls.add_child(this._toggleBtn);
-    controls.add_child(this._talkBtn);
-    controls.add_child(this._replayBtn);
-    topWing.add_child(controls);
-
-    // Collapsible briefing drawer inside top wing.
-    this._greeting = new St.BoxLayout({
-      vertical: true,
-      style_class: 'skydyve-hud-greeting',
-      reactive: false,
-      visible: false,
-    });
-    const greetingHead = new St.BoxLayout({ style_class: 'skydyve-hud-greeting-head', reactive: false });
-    const greetingTitle = new St.Label({
-      text: '// BRIEFING',
-      style_class: 'skydyve-hud-greeting-title',
-      x_expand: true,
-    });
-    this._greetingClose = this._makeButton('HIDE', () => this._sendAction('dismissGreeting'), 'skydyve-hud-btn-small');
-    greetingHead.add_child(greetingTitle);
-    greetingHead.add_child(this._greetingClose);
-    this._greetingLabel = new St.Label({
-      text: '',
-      style_class: 'skydyve-hud-greeting-text',
+  _makeLabel(text, styleClass, {wrap = false} = {}) {
+    const label = new St.Label({
+      text,
+      style_class: styleClass,
+      x_align: Clutter.ActorAlign.CENTER,
       reactive: false,
     });
     try {
-      const ct = this._greetingLabel.clutter_text;
+      const ct = label.clutter_text;
       if (ct) {
-        ct.line_wrap = true;
-        ct.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
-        ct.ellipsize = Pango.EllipsizeMode.NONE;
-      }
-    } catch (_e) {
-      // fall back to default label behavior
-    }
-    this._greeting.add_child(greetingHead);
-    this._greeting.add_child(this._greetingLabel);
-    topWing.add_child(this._greeting);
-
-    this._topWing = topWing;
-    content.add_child(topWing);
-
-    // ---- Lower Body: [Open-Bay Live Dialogue | Right Telemetry Stem] ----
-    const body = new St.BoxLayout({
-      vertical: false,
-      style_class: 'skydyve-hud-body',
-      x_expand: true,
-      y_expand: true,
-      reactive: false,
-    });
-
-    // Left: Open-bay dialogue feed (empty space within W x H under the wing waves & left of the stem fin).
-    const bay = new St.BoxLayout({
-      vertical: true,
-      style_class: 'skydyve-hud-dialogue-bay',
-      width: BAY_WIDTH,
-      x_expand: true,
-      y_align: Clutter.ActorAlign.FILL,
-      reactive: false,
-    });
-    const bayHead = new St.BoxLayout({ style_class: 'skydyve-comms-head', reactive: false });
-    const bayTitle = new St.Label({
-      text: '// COMMS',
-      style_class: 'skydyve-comms-title',
-      x_expand: true,
-    });
-    this._commsPill = new St.Label({
-      text: '○ STANDBY',
-      style_class: 'skydyve-comms-pill',
-    });
-    bayHead.add_child(bayTitle);
-    bayHead.add_child(this._commsPill);
-    bay.add_child(bayHead);
-
-    this._dialogueFeed = new St.BoxLayout({
-      vertical: true,
-      style_class: 'skydyve-dlg-feed',
-      x_expand: true,
-      reactive: false,
-    });
-    bay.add_child(this._dialogueFeed);
-    this._dialogueBay = bay;
-    body.add_child(bay);
-
-    // Right: Telemetry stem strictly inside the sculpted vertical wing.
-    const stem = new St.BoxLayout({
-      vertical: true,
-      style_class: 'skydyve-hud-stem',
-      width: STEM_WIDTH,
-      x_align: Clutter.ActorAlign.END,
-      y_align: Clutter.ActorAlign.START,
-      reactive: false,
-    });
-    this._voiceValue = this._addRow(stem, 'VOICE');
-    this._engineValue = this._addRow(stem, 'MODEL');
-    this._ttsValue = this._addRow(stem, 'TTS');
-    this._targetValue = this._addRow(stem, 'TARGET');
-    this._taskValue = this._addRow(stem, 'TASK');
-    this._lastValue = this._addRow(stem, 'LAST');
-    this._queueValue = this._addRow(stem, 'QUEUE');
-    this._inputValue = this._addRow(stem, 'INPUT');
-    this._stem = stem;
-    body.add_child(stem);
-
-    content.add_child(body);
-    root.add_child(content);
-    this._root = root;
-
-    try {
-      root.connect('notify::width', () => { this._reposition(); this._queueRepaint(); });
-      root.connect('notify::height', () => this._queueRepaint());
-      topWing.connect('notify::height', () => this._queueRepaint());
-    } catch (_e) {
-      // ignore
-    }
-
-    const add = Main.layoutManager.addTopChrome
-      ? Main.layoutManager.addTopChrome.bind(Main.layoutManager)
-      : Main.layoutManager.addChrome.bind(Main.layoutManager);
-    add(root, { affectsStruts: false, trackFullscreen: false });
-  }
-
-  _makeDialogueCard(entry) {
-    const isSkydyve = entry.role === 'skydyve';
-    const card = new St.BoxLayout({
-      vertical: true,
-      style_class: isSkydyve
-        ? `skydyve-dlg-item skydyve-dlg-skydyve${entry.speaking ? ' skydyve-dlg-active-speak' : ''}`
-        : `skydyve-dlg-item skydyve-dlg-user${entry.live ? ' skydyve-dlg-active-user' : ''}`,
-      x_expand: true,
-      reactive: false,
-    });
-    let tagText;
-    if (isSkydyve) {
-      const m = entry.model ? entry.model.toUpperCase() : '';
-      if (entry.speaking) tagText = m ? `SKYDYVE ◂ SPEAKING · ${m}` : 'SKYDYVE ◂ SPEAKING';
-      else tagText = m ? `SKYDYVE ◂ ${m}` : 'SKYDYVE ◂';
-    } else {
-      tagText = entry.live ? 'YOU ▸ DICTATING...' : 'YOU ▸';
-    }
-    const roleLabel = new St.Label({
-      text: tagText,
-      style_class: isSkydyve ? 'skydyve-dlg-role-skydyve' : 'skydyve-dlg-role-user',
-      reactive: false,
-    });
-    const textLabel = new St.Label({
-      text: entry.text,
-      style_class: isSkydyve ? 'skydyve-dlg-text-skydyve' : 'skydyve-dlg-text-user',
-      x_expand: true,
-      reactive: false,
-    });
-    try {
-      const ct = textLabel.clutter_text;
-      if (ct) {
-        ct.line_wrap = true;
-        ct.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
-        ct.ellipsize = Pango.EllipsizeMode.NONE;
+        ct.line_wrap = Boolean(wrap);
+        ct.line_wrap_mode = wrap ? Pango.WrapMode.WORD_CHAR : Pango.WrapMode.WORD;
+        ct.ellipsize = wrap ? Pango.EllipsizeMode.NONE : Pango.EllipsizeMode.END;
       }
     } catch (_e) {
       // ignore
     }
-    card.add_child(roleLabel);
-    card.add_child(textLabel);
-    return card;
+    return label;
   }
 
-  _renderDialogue(merged) {
-    if (!this._dialogueFeed) return;
-    const entries = Array.isArray(merged.dialogue) ? merged.dialogue : [];
-    const sig = JSON.stringify({
-      online: merged.online,
-      entries: entries.map((e) => [e.role, e.text, e.live, e.speaking, e.model]),
-    });
-    if (sig === this._dialogueSig) return;
-    this._dialogueSig = sig;
-    try {
-      if (typeof this._dialogueFeed.destroy_all_children === 'function') {
-        this._dialogueFeed.destroy_all_children();
-      } else {
-        const children = this._dialogueFeed.get_children ? this._dialogueFeed.get_children() : [];
-        for (const c of children) c.destroy();
-      }
-    } catch (_e) {
-      // ignore
-    }
-    if (!merged.online || entries.length === 0) {
-      this._dialogueFeed.add_child(
-        this._makeDialogueCard({
-          role: 'user',
-          text: merged.online ? 'Say "Skydyve..." or press TALK to dictate.' : 'Daemon offline — waiting for Skydyve.',
-          live: false,
-          speaking: false,
-          model: '',
-        })
-      );
-      this._dialogueFeed.add_child(
-        this._makeDialogueCard({
-          role: 'skydyve',
-          text: merged.online ? 'Model-powered replies appear & speak here.' : 'Talk-back standing by.',
-          live: false,
-          speaking: false,
-          model: merged.connectedModel || '',
-        })
-      );
-    } else {
-      for (const entry of entries.slice(-4)) {
-        this._dialogueFeed.add_child(this._makeDialogueCard(entry));
-      }
-    }
-    this._reposition();
-    this._queueRepaint();
-  }
-
-  _makeRow(key) {
-    const box = new St.BoxLayout({ style_class: 'skydyve-hud-row', reactive: false });
-    const keyLabel = new St.Label({ text: key, style_class: 'skydyve-hud-key' });
-    const value = new St.Label({
-      text: '--',
-      style_class: 'skydyve-hud-value',
-      x_expand: true,
-    });
-    try {
-      const ct = value.clutter_text;
-      if (ct) {
-        ct.ellipsize = Pango.EllipsizeMode.END;
-        ct.line_wrap = false;
-      }
-    } catch (_e) {
-      // ignore
-    }
-    box.add_child(keyLabel);
-    box.add_child(value);
-    return { box, value };
-  }
-
-  _addRow(parent, key) {
-    const row = this._makeRow(key);
-    parent.add_child(row.box);
-    return row.value;
-  }
-
-  _makeButton(label, onClick, extraClass = '') {
+  _makeButton(label, onClick, styleClass = 'skydyve-hex-btn') {
     const button = new St.Button({
       label,
-      style_class: extraClass ? `skydyve-hud-btn ${extraClass}` : 'skydyve-hud-btn',
+      style_class: styleClass,
+      x_align: Clutter.ActorAlign.CENTER,
       reactive: true,
       track_hover: true,
       can_focus: false,
@@ -661,6 +388,167 @@ export class SkydyveHud {
     return button;
   }
 
+  _buildWidget() {
+    const root = new St.Widget({
+      layout_manager: new Clutter.BinLayout(),
+      style_class: 'skydyve-hex-hud',
+      width: HUD_WIDTH,
+      height: HUD_HEIGHT,
+      reactive: false,
+      track_hover: false,
+    });
+    try { root.can_focus = false; } catch (_e) { /* ignore */ }
+
+    // Layer 0: purely painted 50%-transparent B&W hexagons + logo + mic bars
+    this._canvas = new St.DrawingArea({
+      style_class: 'skydyve-hex-canvas',
+      width: HUD_WIDTH,
+      height: HUD_HEIGHT,
+      reactive: false,
+    });
+    this._canvas.connect('repaint', (area) => this._paintHexagons(area));
+    root.add_child(this._canvas);
+
+    // Layer 1: fixed-positioned label & button groups strictly centered inside each hexagon
+    const layer = new St.Widget({
+      layout_manager: new Clutter.FixedLayout(),
+      style_class: 'skydyve-hex-layer',
+      width: HUD_WIDTH,
+      height: HUD_HEIGHT,
+      reactive: false,
+    });
+
+    // Hex 1: TARGET / TASK
+    const targetBox = this._makeHexSlot('target');
+    targetBox.add_child(this._makeLabel('TARGET', 'skydyve-hex-key'));
+    this._targetValue = this._makeLabel('--', 'skydyve-hex-val');
+    targetBox.add_child(this._targetValue);
+    targetBox.add_child(this._makeLabel('TASK', 'skydyve-hex-key skydyve-hex-sp'));
+    this._taskValue = this._makeLabel('idle', 'skydyve-hex-val');
+    targetBox.add_child(this._taskValue);
+    this._bgValue = this._makeLabel('BG-SAFE', 'skydyve-hex-meta skydyve-hex-sp');
+    targetBox.add_child(this._bgValue);
+    layer.add_child(targetBox);
+
+    // Hex 2: MODEL / VOICE IO
+    const modelBox = this._makeHexSlot('model');
+    modelBox.add_child(this._makeLabel('MODEL', 'skydyve-hex-key'));
+    this._modelValue = this._makeLabel('STANDBY', 'skydyve-hex-val');
+    modelBox.add_child(this._modelValue);
+    modelBox.add_child(this._makeLabel('VOICE IO', 'skydyve-hex-key skydyve-hex-sp'));
+    this._voiceIoValue = this._makeLabel('AI NATIVE', 'skydyve-hex-val');
+    modelBox.add_child(this._voiceIoValue);
+    this._linkValue = this._makeLabel('○ STANDBY', 'skydyve-hex-meta skydyve-hex-sp');
+    modelBox.add_child(this._linkValue);
+    layer.add_child(modelBox);
+
+    // Hex 3: IDENTITY / STATE (top-right flush anchor; logo painted above text)
+    const idBox = this._makeHexSlot('identity', 'skydyve-hex-identity');
+    const logoSpacer = new St.Widget({height: 36, reactive: false});
+    idBox.add_child(logoSpacer);
+    idBox.add_child(this._makeLabel('SKYDYVE', 'skydyve-hex-brand'));
+    this._statePill = this._makeLabel('● BOOT', 'skydyve-hex-pill-inv');
+    idBox.add_child(this._statePill);
+    layer.add_child(idBox);
+
+    // Hex 4: YOU ▸ DICTATION
+    const youBox = this._makeHexSlot('you');
+    youBox.add_child(this._makeLabel('YOU ▸', 'skydyve-hex-key-strong'));
+    this._youText = this._makeLabel('Say "Skydyve..." or TALK.', 'skydyve-hex-dlg', {wrap: true});
+    youBox.add_child(this._youText);
+    this._youStatus = this._makeLabel('READY', 'skydyve-hex-meta');
+    youBox.add_child(this._youStatus);
+    layer.add_child(youBox);
+
+    // Hex 5: MIC LIVE / WAKE (equalizer painted in center)
+    const micBox = this._makeHexSlot('mic');
+    micBox.add_child(this._makeLabel('MIC LIVE', 'skydyve-hex-key'));
+    const eqSpacer = new St.Widget({height: 36, reactive: false});
+    micBox.add_child(eqSpacer);
+    this._wakeValue = this._makeLabel('WAKE --', 'skydyve-hex-meta-strong');
+    micBox.add_child(this._wakeValue);
+    this._queueValue = this._makeLabel('QUEUE 0', 'skydyve-hex-meta');
+    micBox.add_child(this._queueValue);
+    layer.add_child(micBox);
+
+    // Hex 6: CONTROLS (pure B&W clickable pills — only reactive actors)
+    const ctrlBox = this._makeHexSlot('controls', 'skydyve-hex-controls');
+    this._toggleBtn = this._makeButton('MUTE', () => this._sendAction(this._mutedShown ? 'unmute' : 'mute'));
+    this._talkBtn = this._makeButton('TALK', () => this._sendAction('pushToTalk'), 'skydyve-hex-btn skydyve-hex-btn-inv');
+    this._replayBtn = this._makeButton('REPLAY', () => this._sendAction('replayGreeting'));
+    ctrlBox.add_child(this._toggleBtn);
+    ctrlBox.add_child(this._talkBtn);
+    ctrlBox.add_child(this._replayBtn);
+    layer.add_child(ctrlBox);
+
+    // Hex 7: SKYDYVE ◂ TALK-BACK
+    const skyBox = this._makeHexSlot('skydyve');
+    skyBox.add_child(this._makeLabel('SKYDYVE ◂', 'skydyve-hex-pill-inv skydyve-hex-pill-sm'));
+    this._skyText = this._makeLabel('AI voice ready.', 'skydyve-hex-dlg', {wrap: true});
+    skyBox.add_child(this._skyText);
+    this._skyStatus = this._makeLabel('READY', 'skydyve-hex-meta');
+    skyBox.add_child(this._skyStatus);
+    layer.add_child(skyBox);
+
+    // Hex 8: LAST ACTION / MODE / GLASS
+    const actBox = this._makeHexSlot('action');
+    actBox.add_child(this._makeLabel('LAST', 'skydyve-hex-key'));
+    this._lastValue = this._makeLabel('none', 'skydyve-hex-val');
+    actBox.add_child(this._lastValue);
+    actBox.add_child(this._makeLabel('MODE', 'skydyve-hex-key skydyve-hex-sp'));
+    this._modeValue = this._makeLabel('AGENT', 'skydyve-hex-val');
+    actBox.add_child(this._modeValue);
+    this._glassValue = this._makeLabel('50% GLASS', 'skydyve-hex-meta skydyve-hex-sp');
+    actBox.add_child(this._glassValue);
+    layer.add_child(actBox);
+
+    // Collapsed stacked-hexagon face overlay (shows live Skydyve logs, click expands back out)
+    const idH = this._hexMap.identity;
+    const collapsedBox = new St.BoxLayout({
+      vertical: true,
+      style_class: 'skydyve-hex-slot skydyve-hex-collapsed-face',
+      width: HEX_CONTENT_W,
+      x_align: Clutter.ActorAlign.CENTER,
+      y_align: Clutter.ActorAlign.START,
+      reactive: false,
+      visible: false,
+      can_focus: false,
+    });
+    const cpx = Math.round(idH.cx - HEX_CONTENT_W / 2);
+    const cpy = Math.round(idH.cy - 46);
+    if (typeof collapsedBox.set_position === 'function') collapsedBox.set_position(cpx, cpy);
+    else {
+      collapsedBox.x = cpx;
+      collapsedBox.y = cpy;
+    }
+    collapsedBox.add_child(this._makeLabel('     SKYDYVE', 'skydyve-hex-brand-sm'));
+    collapsedBox.add_child(new St.Widget({height: 8, reactive: false}));
+    this._collapsedLogLabel = this._makeLabel('▸ idle', 'skydyve-hex-logs', {wrap: true});
+    collapsedBox.add_child(this._collapsedLogLabel);
+    collapsedBox.add_child(new St.Widget({height: 4, reactive: false}));
+    collapsedBox.add_child(this._makeLabel('  8 STACKED', 'skydyve-hex-meta-strong'));
+    try {
+      collapsedBox.connect('button-press-event', (_actor, event) => {
+        const btn = event && typeof event.get_button === 'function' ? event.get_button() : 1;
+        if (btn === 1 && pointInHex(idH.cx, idH.cy, idH.cx, idH.cy, idH.r)) {
+          this._toggleCollapse();
+          return Clutter.EVENT_STOP;
+        }
+        return Clutter.EVENT_PROPAGATE;
+      });
+    } catch (_e) { /* ignore */ }
+    this._collapsedBox = collapsedBox;
+    layer.add_child(collapsedBox);
+
+    root.add_child(layer);
+    this._root = root;
+
+    const add = Main.layoutManager.addTopChrome
+      ? Main.layoutManager.addTopChrome.bind(Main.layoutManager)
+      : Main.layoutManager.addChrome.bind(Main.layoutManager);
+    add(root, {affectsStruts: false, trackFullscreen: false});
+  }
+
   _connectLayout() {
     try {
       const sig = Main.layoutManager.connect('monitors-changed', () => {
@@ -668,15 +556,11 @@ export class SkydyveHud {
         this._queueRepaint();
       });
       this._layoutSignals.push([Main.layoutManager, sig]);
-    } catch (_e) {
-      // ignore
-    }
+    } catch (_e) { /* ignore */ }
     try {
       const sig = global.display.connect('workareas-changed', () => this._reposition());
       this._layoutSignals.push([global.display, sig]);
-    } catch (_e) {
-      // ignore
-    }
+    } catch (_e) { /* ignore */ }
     try {
       this._modeSignal = Main.sessionMode.connect('updated', () => this._applyVisibility());
     } catch (_e) {
@@ -699,9 +583,7 @@ export class SkydyveHud {
           try {
             const state = dictFromVariant(params.get_child_value(0));
             this._applyState(state);
-          } catch (_e) {
-            // ignore malformed signal
-          }
+          } catch (_e) { /* ignore malformed signal */ }
         }
       );
     } catch (_e) {
@@ -777,14 +659,10 @@ export class SkydyveHud {
   _isLocked() {
     try {
       if (Main.sessionMode && (Main.sessionMode.isLocked || Main.sessionMode.currentMode === 'unlock-dialog')) return true;
-    } catch (_e) {
-      // ignore
-    }
+    } catch (_e) { /* ignore */ }
     try {
       if (Main.screenShield && Main.screenShield.locked) return true;
-    } catch (_e) {
-      // ignore
-    }
+    } catch (_e) { /* ignore */ }
     return false;
   }
 
@@ -800,6 +678,7 @@ export class SkydyveHud {
     }
   }
 
+  // Strictly flush to top-right corner of the work area: ZERO top space, ZERO right space.
   _reposition() {
     if (!this._root || this._destroyed) return;
     try {
@@ -811,23 +690,14 @@ export class SkydyveHud {
         : 0;
       const wa = Main.layoutManager.getWorkAreaForMonitor(idx);
       if (wa && wa.width > 0 && wa.height > 0) area = wa;
-      let width = HUD_WIDTH;
-      try {
-        if (typeof this._root.get_width === 'function') width = this._root.get_width();
-      } catch (_e) {
-        width = HUD_WIDTH;
-      }
-      if (!width || width <= 0) width = HUD_WIDTH;
-      const x = Math.round(area.x + area.width - width - MARGIN);
-      const y = Math.round(area.y + MARGIN);
+      const x = Math.round(area.x + area.width - HUD_WIDTH - MARGIN_RIGHT);
+      const y = Math.round(area.y + MARGIN_TOP);
       if (typeof this._root.set_position === 'function') this._root.set_position(x, y);
       else {
         this._root.x = x;
         this._root.y = y;
       }
-    } catch (_e) {
-      // positioning is best-effort
-    }
+    } catch (_e) { /* best-effort */ }
   }
 
   _applyState(partial) {
@@ -838,111 +708,67 @@ export class SkydyveHud {
     const online = merged.online;
     const vstateRaw = merged.voiceState;
     const speaking = merged.voiceSpeaking || vstateRaw === 'speaking';
-    const vstate = speaking ? 'SPEAKING' : vstateRaw.toUpperCase();
+    const capturing = vstateRaw === 'capturing' || vstateRaw === 'processing';
     const muted = !merged.voiceAutoStart || vstateRaw === 'muted';
-    const level = merged.voiceLevel;
-    const modelConnected = merged.modelConnected;
+    this._mutedShown = muted;
 
-    setLabelText(this._stateLabel, online ? vstate : 'OFFLINE');
-    if (
-      this._mutedShown !== muted ||
-      this._onlineShown !== online ||
-      this._modelShown !== modelConnected ||
-      this._speakingShown !== speaking ||
-      this._voiceStateShown !== vstateRaw
-    ) {
-      this._mutedShown = muted;
-      this._onlineShown = online;
-      this._modelShown = modelConnected;
-      this._speakingShown = speaking;
-      this._voiceStateShown = vstateRaw;
-      let rootClass = 'skydyve-hud';
-      if (!online) rootClass += ' skydyve-hud-offline';
-      else if (speaking) rootClass += ' skydyve-hud-speaking';
-      else if (muted) rootClass += ' skydyve-hud-muted';
-      else if (vstateRaw === 'capturing') rootClass += ' skydyve-hud-capturing';
-      try {
-        this._root.style_class = rootClass;
-      } catch (_e) {
-        // ignore style errors
-      }
-      this._queueRepaint();
-    }
+    const vstate = !online ? 'OFFLINE' : (speaking ? 'SPEAKING' : vstateRaw.toUpperCase());
+    setLabelText(this._statePill, online ? `● ${vstate}` : '○ OFFLINE');
 
-    const wakeText = merged.wakeWord ? merged.wakeWord.toUpperCase() : '--';
-    setLabelText(this._wakeValue, `WAKE ${wakeText}`);
-    const modelLabel = !online
-      ? 'LINK: --'
-      : (modelConnected ? `LINK: ${(merged.connectedModel || 'MODEL').toUpperCase()}` : 'LINK: STANDBY');
-    setLabelText(this._modelBadge, modelLabel);
-
-    const px = online && !muted ? Math.max(2, Math.round((speaking ? Math.max(level, 0.72) : level) * METER_WIDTH)) : 2;
-    setActorWidth(this._meterFill, px);
-
-    // Live comms pill in open dialogue bay
-    if (this._commsPill) {
-      let pillText = '○ STANDBY';
-      let pillClass = 'skydyve-comms-pill';
-      if (!online) {
-        pillText = '○ OFFLINE';
-      } else if (speaking) {
-        pillText = '● SPEAKING';
-        pillClass += ' skydyve-comms-pill-speak';
-      } else if (vstateRaw === 'capturing' || vstateRaw === 'processing') {
-        pillText = '● DICTATING';
-        pillClass += ' skydyve-comms-pill-user';
-      } else if (modelConnected) {
-        pillText = '● LINKED';
-        pillClass += ' skydyve-comms-pill-link';
-      }
-      setLabelText(this._commsPill, pillText);
-      try {
-        this._commsPill.style_class = pillClass;
-      } catch (_e) {
-        // ignore
-      }
-    }
-
-    // Stem telemetry rows
-    const mode = merged.voiceMode.toUpperCase();
-    setLabelText(this._voiceValue, online ? `${vstate} · ${mode}${merged.voiceError ? ' · ERR' : ''}` : 'OFFLINE');
-    const engineLabel = modelConnected
-      ? (merged.connectedModel || 'CONNECTED')
-      : (merged.voicePoweredBy === 'model' ? 'STANDBY' : merged.voicePoweredBy.toUpperCase());
-    setLabelText(this._engineValue, online ? engineLabel : '--');
-    const ttsLabel = !online
-      ? '--'
-      : (merged.talkBackEnabled ? (merged.ttsEngine || 'READY').toUpperCase() : 'OFF');
-    setLabelText(this._ttsValue, ttsLabel);
     const targetParts = [merged.targetApp, merged.target].filter((x) => x);
     setLabelText(this._targetValue, online ? (targetParts.join(' · ') || 'none') : '--');
     setLabelText(this._taskValue, online ? (merged.task || 'idle') : '--');
-    setLabelText(this._lastValue, online ? (merged.lastAction || 'none') : '--');
-    setLabelText(this._queueValue, online ? `${merged.voiceInbox} pending` : '--');
-    setLabelText(
-      this._inputValue,
-      online ? (merged.backgroundSafe ? 'BG-SAFE' : 'CHECK') : 'OFFLINE'
-    );
+    setLabelText(this._bgValue, online ? (merged.backgroundSafe ? 'BG-SAFE' : 'CHECK') : 'OFFLINE');
 
+    setLabelText(this._modelValue, online ? (merged.connectedModel ? merged.connectedModel.toUpperCase() : 'STANDBY') : '--');
+    setLabelText(this._voiceIoValue, online ? shortVoiceMode(merged.voiceOutputMode, merged.ttsEngine) : '--');
+    setLabelText(this._linkValue, online && merged.modelConnected ? '● LINKED' : '○ STANDBY');
+
+    setLabelText(this._wakeValue, `WAKE ${(merged.wakeWord || '--').toUpperCase()}`);
+    setLabelText(this._queueValue, `QUEUE ${merged.voiceInbox}`);
+
+    setLabelText(this._lastValue, online ? (merged.lastAction || 'none') : '--');
+    setLabelText(this._modeValue, online ? merged.voiceMode.toUpperCase() : '--');
+    setLabelText(this._glassValue, `${Math.round(merged.hudOpacity * 100)}% GLASS`);
     setButtonLabel(this._toggleBtn, muted ? 'UNMUTE' : 'MUTE');
 
-    // Render live YOU vs SKYDYVE dialogue bay inside open frame space
-    this._renderDialogue(merged);
+    if (this._collapsedLogLabel) {
+      const logArr = Array.isArray(merged.recentLogs) && merged.recentLogs.length > 0
+        ? merged.recentLogs.slice(-4)
+        : [online ? (merged.lastAction || (speaking ? 'speaking...' : 'listening...')) : 'offline'];
+      setLabelText(this._collapsedLogLabel, logArr.map((l) => `▸ ${l}`).join('\n'));
+    }
 
-    // Briefing drawer inside top wing
+    // Differentiated dialogue inside YOU and SKYDYVE hexagons
+    const dlg = Array.isArray(merged.dialogue) ? merged.dialogue : [];
+    const lastUser = [...dlg].reverse().find((d) => d.role === 'user');
+    const lastSky = [...dlg].reverse().find((d) => d.role === 'skydyve');
+
+    setLabelText(this._youText, lastUser ? lastUser.text : 'Say "Skydyve..." or TALK.');
+    setLabelText(this._youStatus, (capturing || (lastUser && lastUser.live)) ? 'DICTATING...' : 'READY');
+
+    // When visual greeting is active, display typewriter text inside the SKYDYVE hex briefly
     const showGreeting = online && merged.greetingVisible && merged.greetingEnabled;
     if (showGreeting) {
       if (merged.greetingSeq !== this._activeGreetingSeq) {
         this._startGreeting(merged.greetingSeq, merged.greetingTitle, merged.greetingLines);
       }
-      this._greeting.show();
+      setLabelText(this._skyStatus, 'BRIEFING');
     } else {
       this._activeGreetingSeq = '';
       this._typeTimer = clearSource(this._typeTimer);
       this._autoDismissTimer = clearSource(this._autoDismissTimer);
-      this._greeting.hide();
+      setLabelText(this._skyText, lastSky ? lastSky.text : 'AI voice ready.');
+      const outTag = shortVoiceMode(merged.voiceOutputMode, merged.ttsEngine);
+      setLabelText(this._skyStatus, speaking ? `SPEAKING · ${outTag}` : 'READY');
     }
 
+    const paintSig = `${merged.hudOpacity}|${vstateRaw}|${speaking}|${muted}|${Math.round(merged.voiceLevel * 20)}`;
+    if (paintSig !== this._lastPaintSig) {
+      this._lastPaintSig = paintSig;
+      this._eqPhase += 0.9;
+      this._queueRepaint();
+    }
     this._applyVisibility();
   }
 
@@ -950,19 +776,15 @@ export class SkydyveHud {
     this._activeGreetingSeq = seq;
     this._typeTimer = clearSource(this._typeTimer);
     this._autoDismissTimer = clearSource(this._autoDismissTimer);
-    const cleanLines = (Array.isArray(lines) ? lines : []).map((l) => String(l || '')).filter((l) => l.length > 0);
-    this._greetingFull = `${title}\n${cleanLines.map((l) => `▸ ${l}`).join('\n')}`;
+    const first = (Array.isArray(lines) && lines.length > 0) ? String(lines[0]) : 'AI voice & HUD online.';
+    this._greetingFull = `${title}: ${first}`;
     this._greetingShown = 0;
-    this._greetingLabel.text = '';
-    this._greeting.show();
-    this._queueRepaint();
+    setLabelText(this._skyText, '');
     const tick = () => {
       this._typeTimer = 0;
       if (this._destroyed) return GLib.SOURCE_REMOVE;
-      this._greetingShown = Math.min(this._greetingFull.length, this._greetingShown + 3);
-      this._greetingLabel.text = this._greetingFull.slice(0, this._greetingShown);
-      this._reposition();
-      this._queueRepaint();
+      this._greetingShown = Math.min(this._greetingFull.length, this._greetingShown + 2);
+      setLabelText(this._skyText, this._greetingFull.slice(0, this._greetingShown));
       if (this._greetingShown < this._greetingFull.length) {
         this._typeTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, TYPE_MS, tick);
         return GLib.SOURCE_REMOVE;
@@ -970,13 +792,11 @@ export class SkydyveHud {
       this._autoDismissTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, GREETING_HOLD_MS, () => {
         this._autoDismissTimer = 0;
         if (this._destroyed) return GLib.SOURCE_REMOVE;
-        this._greeting.hide();
-        this._queueRepaint();
         this._sendAction('dismissGreeting');
         return GLib.SOURCE_REMOVE;
       });
       return GLib.SOURCE_REMOVE;
     };
-    this._typeTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 140, tick);
+    this._typeTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, tick);
   }
 }
