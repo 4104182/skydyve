@@ -318,6 +318,195 @@ class TestAgentVoiceBridge(unittest.TestCase):
         self.assertEqual(res["attempts"], 2)
         self.assertEqual(attempts, ["en-US-GuyNeural", "en-US-AriaNeural"])
 
+    def test_strip_wake_word_phonetic_and_punctuation_and_reject_noise(self) -> None:
+        from skydyve.voice import strip_wake_word
+
+        ok1, cmd1 = strip_wake_word("Hey, skydive open firefox", wake_word="skydyve")
+        self.assertTrue(ok1)
+        self.assertEqual(cmd1, "open firefox")
+
+        ok2, cmd2 = strip_wake_word("Okay sky dive, status please", wake_word="skydyve")
+        self.assertTrue(ok2)
+        self.assertEqual(cmd2, "status please")
+
+        ok3, cmd3 = strip_wake_word("Skydyve, check mail", wake_word="skydyve")
+        self.assertTrue(ok3)
+        self.assertEqual(cmd3, "check mail")
+
+        ok4, cmd4 = strip_wake_word("pass me the coffee please", wake_word="skydyve")
+        self.assertFalse(ok4)
+        self.assertEqual(cmd4, "pass me the coffee please")
+
+        ok5, cmd5 = strip_wake_word("The weather outside is sunny today.", wake_word="skydyve")
+        self.assertFalse(ok5)
+        self.assertEqual(cmd5, "The weather outside is sunny today.")
+
+    def test_adaptive_delivery_format_and_connected_agent_matching(self) -> None:
+        from skydyve.voice_bridge import match_connected_agent, negotiate_delivery_format
+
+        self.assertEqual(negotiate_delivery_format("agy", has_transcript=False), "audio")
+        self.assertEqual(negotiate_delivery_format("agy", has_transcript=True), "audio+text")
+        self.assertEqual(negotiate_delivery_format("gemini", has_transcript=True), "audio+text")
+        self.assertEqual(negotiate_delivery_format("claude", has_transcript=True), "text")
+        self.assertEqual(negotiate_delivery_format("codex", has_transcript=False), "text")
+        self.assertEqual(negotiate_delivery_format("opencode", has_transcript=True), "text")
+        self.assertEqual(negotiate_delivery_format("openai-api", has_transcript=True), "text")
+        self.assertEqual(negotiate_delivery_format("agy", supports_audio=False, has_transcript=True), "text")
+        self.assertEqual(negotiate_delivery_format("claude", supports_audio=True, has_transcript=True), "audio+text")
+
+        avail = ["agy", "gemini", "claude", "codex", "opencode"]
+        self.assertEqual(match_connected_agent("antigravity-client", avail), "agy")
+        self.assertEqual(match_connected_agent("claude-code", avail), "claude")
+        self.assertEqual(match_connected_agent("codex-cli", avail), "codex")
+        self.assertEqual(match_connected_agent("Gemini CLI", avail), "gemini")
+        self.assertEqual(match_connected_agent("opencode-desktop", avail), "opencode")
+        self.assertIsNone(match_connected_agent("unknown-mcp", avail))
+
+    def test_fast_local_prefilter_and_latest_wins_and_fallback_reply(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "u.wav"
+            wav.write_bytes(b"RIFFdata")
+            runner_calls: list[dict[str, Any]] = []
+            discarded: list[str] = []
+            dictated: list[tuple[str, str]] = []
+            resolved: list[tuple[str, str, str, str, str]] = []
+            ev_noise = threading.Event()
+            ev_real = threading.Event()
+
+            # 1) Non-wake-word audio is rejected locally BEFORE runner_fn is ever invoked!
+            def fake_stt_noise(_p: str) -> dict[str, Any]:
+                return {"engine": "faster_whisper", "transcript": "just talking about lunch"}
+
+            def fake_runner(agent, path, **kw):
+                runner_calls.append({"agent": agent, "path": path, **kw})
+                return {"matchedWakeWord": True, "transcript": kw.get("transcript_hint") or "", "reply": "Confirmed."}
+
+            b_noise = AgentVoiceBridge(
+                mode="agy",
+                secrets_path=Path(tmp) / "sec.json",
+                conversation_path=Path(tmp) / "conv.id",
+                runner_fn=fake_runner,
+                transcribe_fn=fake_stt_noise,
+            )
+            b_noise.submit(
+                {"id": "v-noise", "audioPath": str(wav)},
+                wake_word="skydyve",
+                require_wake_word=True,
+                on_discard=lambda uid: (discarded.append(uid), ev_noise.set()),
+            )
+            self.assertTrue(ev_noise.wait(timeout=2.0))
+            self.assertEqual(discarded, ["v-noise"])
+            self.assertEqual(runner_calls, [])
+
+            # 2) Wake-word audio dictates immediately and passes audio+text to agy (and text to claude)
+            b_real = AgentVoiceBridge(
+                mode="auto",
+                secrets_path=Path(tmp) / "sec.json",
+                conversation_path=Path(tmp) / "conv.id",
+                which=lambda b: f"/usr/bin/{b}" if b in ("agy", "claude") else None,
+                runner_fn=fake_runner,
+                transcribe_fn=lambda _p: {"engine": "faster_whisper", "transcript": "Hey, skydive reply confirmed"},
+                client_info_provider=lambda: {"modelConnected": True, "primaryModel": "claude-code", "connectedModels": ["claude-code"]},
+                has_local_stt_fn=lambda: True,
+            )
+            chosen, _ = b_real.active_bridge()
+            self.assertEqual(chosen, "claude")
+            b_real.submit(
+                {"id": "v-claude", "audioPath": str(wav)},
+                wake_word="skydyve",
+                require_wake_word=True,
+                on_dictate=lambda uid, txt: dictated.append((uid, txt)),
+                on_resolve=lambda *a: (resolved.append(a), ev_real.set()),
+            )
+            self.assertTrue(ev_real.wait(timeout=2.0))
+            self.assertEqual(dictated[0], ("v-claude", "reply confirmed"))
+            self.assertEqual(runner_calls[-1]["agent"], "claude")
+            self.assertEqual(runner_calls[-1]["delivery_format"], "text")
+            self.assertEqual(runner_calls[-1]["transcript_hint"], "reply confirmed")
+            self.assertEqual(resolved[-1][3], "Confirmed.")
+
+            # 3) Latest-wins slot supersedes stale unstarted utterance while worker is busy
+            started_first = threading.Event()
+            release_first = threading.Event()
+            done_last = threading.Event()
+            seen_ids: list[str] = []
+            superseded_ids: list[str] = []
+
+            def blocking_runner(agent, path, **kw):
+                hint = kw.get("transcript_hint") or path
+                seen_ids.append(hint)
+                if hint == "first":
+                    started_first.set()
+                    release_first.wait(timeout=2.0)
+                return {"matchedWakeWord": True, "transcript": hint, "reply": f"ok {hint}"}
+
+            b_lw = AgentVoiceBridge(
+                mode="agy",
+                secrets_path=Path(tmp) / "sec.json",
+                conversation_path=Path(tmp) / "conv.id",
+                runner_fn=blocking_runner,
+            )
+            b_lw.submit({"id": "j1", "audioPath": str(wav), "transcript": "first"}, wake_word="skydyve", require_wake_word=False)
+            self.assertTrue(started_first.wait(timeout=2.0))
+            b_lw.submit(
+                {"id": "j2", "audioPath": str(wav), "transcript": "stale"},
+                wake_word="skydyve",
+                require_wake_word=False,
+                on_discard=lambda uid: superseded_ids.append(uid),
+            )
+            b_lw.submit(
+                {"id": "j3", "audioPath": str(wav), "transcript": "latest"},
+                wake_word="skydyve",
+                require_wake_word=False,
+                on_resolve=lambda *_a: done_last.set(),
+            )
+            release_first.set()
+            self.assertTrue(done_last.wait(timeout=2.0))
+            self.assertEqual(superseded_ids, ["j2"])
+            self.assertEqual(seen_ids, ["first", "latest"])
+
+            # 4) Empty reply from bridge triggers concise spoken confirmation fallback in VoiceManager
+            spoken: list[str] = []
+            vm = VoiceManager(
+                settings_path=Path(tmp) / "settings.json",
+                secrets_path=Path(tmp) / "sec.json",
+                which=lambda b: "/usr/bin/pw-record" if b == "pw-record" else None,
+                speak_fn=lambda text, **_kw: (spoken.append(text), {"ok": True, "engine": "edge-tts", "outputMode": "edge-tts", "played": True})[1],
+            )
+            vm._on_bridge_resolve("v-empty", "open calculator", "Opened calculator", "", "")
+            time.sleep(0.15)
+            self.assertEqual(spoken, ["Opened calculator"])
+            vm._on_bridge_resolve("v-empty2", "check", "check", "", "")
+            time.sleep(0.15)
+            self.assertEqual(spoken[-1], "Done.")
+            vm.stop()
+
+    def test_text_agent_cli_turn_claude_and_opencode_argv(self) -> None:
+        from skydyve.voice_bridge import _run_text_agent_cli_turn
+
+        calls: list[list[str]] = []
+
+        def fake_run(argv, **_kw):
+            calls.append(list(argv))
+            if argv[0] == "/usr/bin/claude":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps({"result": '{"matchedWakeWord": true, "transcript": "hi", "intent": "greet", "reply": "Hello!"}'}),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(argv, 0, stdout='{"matchedWakeWord": true, "reply": "Ready."}', stderr="")
+
+        with patch("skydyve.voice_bridge.subprocess.run", side_effect=fake_run):
+            c_res = _run_text_agent_cli_turn("claude", "hi", which=lambda b: f"/usr/bin/{b}")
+            o_res = _run_text_agent_cli_turn("opencode", "status", which=lambda b: f"/usr/bin/{b}")
+
+        self.assertEqual(calls[0][:2], ["/usr/bin/claude", "-p"])
+        self.assertIn("--output-format", calls[0])
+        self.assertEqual(c_res["reply"], "Hello!")
+        self.assertEqual(calls[1][:2], ["/usr/bin/opencode", "run"])
+        self.assertEqual(o_res["reply"], "Ready.")
+
 
 def shutil_which_sentinel():
     import shutil

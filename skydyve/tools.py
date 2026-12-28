@@ -1118,15 +1118,40 @@ class SkydyveEngine:
         lock = getattr(self, "_clients_lock", None)
         mapping = getattr(self, "_connected_clients", None)
         if lock is None or not isinstance(mapping, dict):
-            return {"modelConnected": False, "connectedModels": [], "primaryModel": None}
+            return {
+                "modelConnected": False,
+                "connectedModels": [],
+                "primaryModel": None,
+                "supportsSampling": False,
+                "supportsAudio": False,
+                "primarySupportsAudio": False,
+                "preferredDeliveryFormat": "text",
+                "clients": [],
+            }
         with lock:
             clients = list(mapping.values())
         clients.sort(key=lambda c: float(c.get("lastSeenAt") or 0.0), reverse=True)
         names = [str(c.get("name") or "mcp-client") for c in clients]
+        primary_audio = bool(clients[0].get("supportsAudio")) if clients else False
+        sanitized = [
+            {
+                "clientId": str(c.get("clientId") or ""),
+                "name": str(c.get("name") or "mcp-client"),
+                "protocolVersion": str(c.get("protocolVersion") or "2024-11-05"),
+                "supportsSampling": bool(c.get("supportsSampling", False)),
+                "supportsAudio": bool(c.get("supportsAudio", False)),
+            }
+            for c in clients
+        ]
         return {
             "modelConnected": bool(clients),
             "connectedModels": names,
             "primaryModel": names[0] if names else None,
+            "supportsSampling": any(bool(c.get("supportsSampling")) for c in clients),
+            "supportsAudio": any(bool(c.get("supportsAudio")) for c in clients),
+            "primarySupportsAudio": primary_audio,
+            "preferredDeliveryFormat": "audio" if primary_audio else "text",
+            "clients": sanitized,
         }
 
     # ------------------------------------------------------------------ overlay HUD
@@ -5182,6 +5207,7 @@ class SkydyveEngine:
                 wake_word=args.get("wakeWord"),
                 keep_audio=bool(args.get("keepAudio", True)),
                 include_audio=args.get("includeAudio"),
+                prefer_text=bool(args.get("preferText", False)),
             )
         if action == "start":
             return self.voice.start(
@@ -5203,17 +5229,20 @@ class SkydyveEngine:
                 limit=int(args.get("limit", 20)),
                 clear=bool(args.get("clear", True)),
                 include_audio=args.get("includeAudio"),
+                prefer_text=bool(args.get("preferText", False)),
             )
         if action == "wait":
             return self.voice.wait(
                 timeout=float(args.get("timeout", 30.0)),
                 clear=bool(args.get("clear", True)),
                 include_audio=args.get("includeAudio"),
+                prefer_text=bool(args.get("preferText", False)),
             )
         if action == "get_audio":
             return self.voice.get_audio(
                 utterance_id=args.get("id"),
                 include_audio=args.get("includeAudio", "always"),
+                prefer_text=bool(args.get("preferText", False)),
             )
         if action == "dictate":
             return self.voice.dictate(

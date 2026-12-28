@@ -41,6 +41,43 @@ VALID_AGENT_BRIDGE_MODES = (
     "off",
 )
 
+AGENT_AUDIO_NATIVE = frozenset({"custom", "gemini-api", "agy", "gemini"})
+
+
+def negotiate_delivery_format(
+    agent: str | None,
+    *,
+    supports_audio: bool | None = None,
+    has_transcript: bool = False,
+) -> str:
+    """Choose 'audio', 'audio+text', or 'text' based on agent audio capability."""
+    is_audio = (
+        bool(supports_audio)
+        if supports_audio is not None
+        else (str(agent or "").strip().lower() in AGENT_AUDIO_NATIVE)
+    )
+    if is_audio:
+        return "audio+text" if has_transcript else "audio"
+    return "text"
+
+
+def match_connected_agent(client_name: str | None, available: list[str]) -> str | None:
+    """Map an active MCP client name to the matching local agent bridge CLI if available."""
+    name = str(client_name or "").strip().lower()
+    if not name or not available:
+        return None
+    mapping = (
+        (("antigravity", "agy"), "agy"),
+        (("claude",), "claude"),
+        (("codex",), "codex"),
+        (("gemini",), "gemini"),
+        (("opencode",), "opencode"),
+    )
+    for needles, bridge in mapping:
+        if any(n in name for n in needles) and bridge in available:
+            return bridge
+    return None
+
 SECRET_KEYS = (
     "geminiApiKey",
     "openaiApiKey",
@@ -233,8 +270,15 @@ def _parse_bridge_json(raw_text: str) -> dict[str, Any]:
     }
 
 
-def _build_voice_prompt(wav_path: str, *, wake_word: str | None, require_wake_word: bool) -> str:
+def _build_voice_prompt(
+    wav_path: str,
+    *,
+    wake_word: str | None,
+    require_wake_word: bool,
+    transcript_hint: str | None = None,
+) -> str:
     ww = str(wake_word or "skydyve").strip()
+    hint_clean = " ".join(str(transcript_hint or "").split()).strip()
     if require_wake_word and ww:
         gate = (
             f'First check if the speaker addressed the wake word "{ww}" (e.g. "{ww}", "hey {ww}"). '
@@ -242,9 +286,16 @@ def _build_voice_prompt(wav_path: str, *, wake_word: str | None, require_wake_wo
             '{"matchedWakeWord": false, "transcript": "<words or empty>", "intent": "", "reply": ""}. '
         )
     else:
-        gate = "The user pressed Push-To-Talk, so treat this utterance as addressed to you. "
+        gate = "The user addressed you directly, so treat this utterance as a command. "
+    if hint_clean:
+        source_line = (
+            f'Local transcript hint: {json.dumps(hint_clean)}. '
+            f"Also listen to the WAV audio file at {wav_path} if needed to confirm exact words. "
+        )
+    else:
+        source_line = f"Listen to the WAV audio file at {wav_path} and transcribe the user's exact words. "
     return (
-        f"Listen to the WAV audio file at {wav_path} and transcribe the user's exact words. "
+        source_line
         + gate
         + "If addressed, use Skydyve MCP tools (if available) to fulfill the request quietly in the background, "
         + "and respond strictly with compact JSON only: "
@@ -258,6 +309,7 @@ def _run_gemini_audio_turn(
     wake_word: str | None,
     require_wake_word: bool,
     api_key: str,
+    transcript_hint: str | None = None,
     timeout: float = 30.0,
 ) -> dict[str, Any]:
     """Pure-stdlib multimodal Gemini API turn with inline base64 audio/wav."""
@@ -265,7 +317,12 @@ def _run_gemini_audio_turn(
     b64 = base64.b64encode(path.read_bytes()).decode("ascii")
     model = os.environ.get("SKYDYVE_GEMINI_VOICE_MODEL", "gemini-2.5-flash")
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-    prompt = _build_voice_prompt(str(path), wake_word=wake_word, require_wake_word=require_wake_word)
+    prompt = _build_voice_prompt(
+        str(path),
+        wake_word=wake_word,
+        require_wake_word=require_wake_word,
+        transcript_hint=transcript_hint,
+    )
     body = {
         "contents": [
             {
@@ -326,6 +383,66 @@ def _run_openai_audio_transcribe(
     return str(data.get("text") or "").strip()
 
 
+def _run_openai_audio_turn(
+    wav_path: str,
+    *,
+    api_key: str,
+    wake_word: str | None = None,
+    require_wake_word: bool = False,
+    transcript_hint: str | None = None,
+    timeout: float = 30.0,
+) -> dict[str, Any]:
+    """Transcribe with Whisper (unless hinted) then generate a concise JSON reply via chat completions."""
+    transcript = str(transcript_hint or "").strip()
+    if not transcript:
+        transcript = _run_openai_audio_transcribe(wav_path, api_key=api_key, timeout=timeout)
+    if not transcript:
+        return {"matchedWakeWord": False, "transcript": "", "intent": "", "reply": ""}
+    if require_wake_word and wake_word:
+        from skydyve.voice import strip_wake_word
+
+        ok_ww, cleaned = strip_wake_word(transcript, wake_word=wake_word)
+        if not ok_ww:
+            return {"matchedWakeWord": False, "transcript": transcript, "intent": "", "reply": ""}
+        if cleaned:
+            transcript = cleaned
+    model = os.environ.get("SKYDYVE_OPENAI_VOICE_MODEL", "gpt-4o-mini")
+    body = {
+        "model": model,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are Skydyve's concise voice assistant. Respond strictly with JSON: "
+                    '{"matchedWakeWord": true, "transcript": "...", "intent": "...", "reply": "<brief spoken reply>"}.'
+                ),
+            },
+            {"role": "user", "content": transcript},
+        ],
+    }
+    req = urllib.request.Request(
+        "https://api.openai.com/v1/chat/completions",
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    content = (
+        data.get("choices", [{}])[0]
+        .get("message", {})
+        .get("content", "")
+    )
+    parsed = _parse_bridge_json(str(content or ""))
+    if not parsed.get("transcript"):
+        parsed["transcript"] = transcript
+    return parsed
+
+
 def _run_agy_turn(
     wav_path: str,
     *,
@@ -333,17 +450,23 @@ def _run_agy_turn(
     require_wake_word: bool,
     conversation_id: str | None,
     which: Callable[[str], str | None],
+    transcript_hint: str | None = None,
     timeout: float = 75.0,
 ) -> dict[str, Any]:
     """Run signed-in Antigravity CLI (`agy --output-format json --print=...`) with native WAV audio + MCP tools."""
     agy_bin = _which_cli("agy", which)
     if not agy_bin:
         raise RuntimeError("agy CLI not found")
-    prompt = _build_voice_prompt(wav_path, wake_word=wake_word, require_wake_word=require_wake_word)
+    prompt = _build_voice_prompt(
+        wav_path,
+        wake_word=wake_word,
+        require_wake_word=require_wake_word,
+        transcript_hint=transcript_hint,
+    )
     default_model = os.environ.get("SKYDYVE_AGY_VOICE_MODEL", "Gemini Helium (Low)").strip() or None
 
     def _build_argv(model_name: str | None) -> list[str]:
-        cmd = [agy_bin, "--output-format", "json"]
+        cmd = [agy_bin, "--output-format", "json", "--disable-slash-commands"]
         if model_name:
             cmd.extend(["--model", model_name])
         if conversation_id:
@@ -384,6 +507,7 @@ def _run_gemini_cli_turn(
     wake_word: str | None,
     require_wake_word: bool,
     which: Callable[[str], str | None],
+    transcript_hint: str | None = None,
     timeout: float = 75.0,
 ) -> dict[str, Any]:
     """Run Gemini CLI with `@<wav_path>` multimodal audio attachment."""
@@ -394,6 +518,7 @@ def _run_gemini_cli_turn(
         wav_path,
         wake_word=wake_word,
         require_wake_word=require_wake_word,
+        transcript_hint=transcript_hint,
     )
     proc = subprocess.run(
         [gem_bin, "-p", prompt],
@@ -424,24 +549,36 @@ def _run_text_agent_cli_turn(
         '{"matchedWakeWord": true, "transcript": ' + json.dumps(transcript) + ', "intent": "...", "reply": "<brief spoken reply>"}.'
     )
     if cli_name == "claude":
-        argv = [bin_path, "-p", prompt]
+        attempts = [
+            [bin_path, "-p", prompt, "--output-format", "json"],
+            [bin_path, "-p", prompt],
+        ]
     elif cli_name == "codex":
-        argv = [bin_path, "exec", prompt]
+        attempts = [[bin_path, "exec", prompt]]
     else:
-        argv = [bin_path, "-p", prompt]
-    proc = subprocess.run(
-        argv,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or f"{cli_name} exited with status {proc.returncode}")
-    parsed = _parse_bridge_json(proc.stdout)
-    if not parsed.get("transcript"):
-        parsed["transcript"] = transcript
-    return parsed
+        attempts = [
+            [bin_path, "run", prompt],
+            [bin_path, "-p", prompt],
+        ]
+    last_err = f"{cli_name} turn failed"
+    for idx, argv in enumerate(attempts):
+        proc = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if proc.returncode != 0:
+            last_err = (proc.stderr or "").strip() or (proc.stdout or "").strip() or f"{cli_name} exited with status {proc.returncode}"
+            if idx + 1 < len(attempts):
+                continue
+            raise RuntimeError(last_err)
+        parsed = _parse_bridge_json(proc.stdout)
+        if not parsed.get("transcript"):
+            parsed["transcript"] = transcript
+        return parsed
+    raise RuntimeError(last_err)
 
 
 def _run_custom_agent_cmd(
@@ -450,6 +587,7 @@ def _run_custom_agent_cmd(
     *,
     wake_word: str | None,
     require_wake_word: bool,
+    transcript_hint: str | None = None,
     timeout: float = 45.0,
 ) -> dict[str, Any]:
     """Invoke user-configured SKYDYVE_VOICE_AGENT_CMD ({audio} placeholder supported)."""
@@ -465,6 +603,8 @@ def _run_custom_agent_cmd(
     env["SKYDYVE_VOICE_AUDIO"] = wav_path
     env["SKYDYVE_VOICE_WAKE_WORD"] = str(wake_word or "")
     env["SKYDYVE_VOICE_REQUIRE_WAKE"] = "1" if require_wake_word else "0"
+    if transcript_hint:
+        env["SKYDYVE_VOICE_TRANSCRIPT"] = str(transcript_hint)
     proc = subprocess.run(
         argv,
         stdin=subprocess.DEVNULL,
@@ -479,7 +619,7 @@ def _run_custom_agent_cmd(
 
 
 class AgentVoiceBridge:
-    """Serialized background bridge turning captured WAV utterances into live agent turns."""
+    """Latest-wins background bridge turning captured utterances into adaptive speech/text agent turns."""
 
     def __init__(
         self,
@@ -491,6 +631,8 @@ class AgentVoiceBridge:
         which: Callable[[str], str | None] = shutil.which,
         runner_fn: Callable[..., dict[str, Any]] | None = None,
         transcribe_fn: Callable[[str], dict[str, Any]] | None = None,
+        client_info_provider: Callable[[], dict[str, Any]] | None = None,
+        has_local_stt_fn: Callable[[], bool] | None = None,
         timeout: float = 75.0,
     ) -> None:
         norm = str(mode or "auto").strip().lower()
@@ -501,15 +643,50 @@ class AgentVoiceBridge:
         self._which = which
         self._runner_fn = runner_fn
         self._transcribe_fn = transcribe_fn
+        self._client_info_provider = client_info_provider
+        self._has_local_stt_fn = has_local_stt_fn
         self._timeout = max(5.0, float(timeout))
         self._lock = threading.RLock()
-        self._worker_lock = threading.Lock()
+        self._slot_cond = threading.Condition(self._lock)
+        self._pending_job: dict[str, Any] | None = None
+        self._worker_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._running = False
         self._last_agent: str | None = None
+        self._last_delivery_format: str | None = None
         self._last_latency_ms: int | None = None
         self._last_error: str | None = None
         self._conversation_id: str | None = self._load_conversation_id()
+
+    def set_client_info_provider(self, provider: Callable[[], dict[str, Any]] | None) -> None:
+        with self._lock:
+            self._client_info_provider = provider
+
+    def _local_stt_available(self) -> bool:
+        fn = self._has_local_stt_fn
+        if callable(fn):
+            try:
+                return bool(fn())
+            except Exception:
+                return False
+        return self._transcribe_fn is not None
+
+    def _connected_match(self, avail: list[str]) -> str | None:
+        provider = self._client_info_provider
+        if not callable(provider):
+            return None
+        try:
+            info = provider()
+        except Exception:
+            return None
+        if not isinstance(info, dict) or not info.get("modelConnected"):
+            return None
+        candidates = [info.get("primaryModel"), *(info.get("connectedModels") or [])]
+        for cname in candidates:
+            matched = match_connected_agent(str(cname or ""), avail)
+            if matched:
+                return matched
+        return None
 
     def _load_conversation_id(self) -> str | None:
         try:
@@ -549,12 +726,23 @@ class AgentVoiceBridge:
             secrets_path=self._secrets_path,
         )
         avail = list(info["available"])
+        multimodal = set(info.get("multimodalNative") or [])
         if self._mode == "off":
             return None, avail
         if self._runner_fn is not None:
-            chosen = self._mode if self._mode != "auto" else (avail[0] if avail else "mock")
-            return chosen, avail
+            if self._mode != "auto":
+                return self._mode, avail
+            cm = self._connected_match(avail)
+            return (cm or (avail[0] if avail else "mock")), avail
         if self._mode == "auto":
+            has_stt = self._local_stt_available()
+            cm = self._connected_match(avail)
+            if cm and (cm in multimodal or has_stt):
+                return cm, avail
+            if not has_stt:
+                for cand in avail:
+                    if cand in multimodal:
+                        return cand, avail
             return (avail[0] if avail else None), avail
         return (self._mode if self._mode in avail else None), avail
 
@@ -564,21 +752,34 @@ class AgentVoiceBridge:
 
     def status(self) -> dict[str, Any]:
         chosen, avail = self.active_bridge()
+        cm = self._connected_match(avail)
         with self._lock:
             return {
                 "mode": self._mode,
                 "active": chosen,
                 "available": avail,
+                "connectedMatch": cm,
                 "enabled": chosen is not None,
                 "running": self._running,
                 "conversationId": self._conversation_id,
                 "lastAgent": self._last_agent,
+                "lastDeliveryFormat": self._last_delivery_format,
                 "lastLatencyMs": self._last_latency_ms,
                 "lastError": self._last_error,
             }
 
     def stop(self) -> None:
         self._stop_event.set()
+        dropped: dict[str, Any] | None = None
+        with self._slot_cond:
+            dropped = self._pending_job
+            self._pending_job = None
+            self._slot_cond.notify_all()
+        if dropped and callable(dropped.get("on_discard")):
+            try:
+                dropped["on_discard"](str(dropped["entry"].get("id") or ""))
+            except Exception:
+                pass
 
     def reset_stop(self) -> None:
         self._stop_event.clear()
@@ -590,15 +791,29 @@ class AgentVoiceBridge:
         *,
         wake_word: str | None,
         require_wake_word: bool,
+        transcript_hint: str | None = None,
+        delivery_format: str | None = None,
     ) -> dict[str, Any]:
+        use_format = delivery_format or negotiate_delivery_format(agent, has_transcript=bool(transcript_hint))
         if self._runner_fn is not None:
-            return self._runner_fn(
-                agent,
-                wav_path,
-                wake_word=wake_word,
-                require_wake_word=require_wake_word,
-                conversation_id=self._conversation_id,
-            )
+            try:
+                return self._runner_fn(
+                    agent,
+                    wav_path,
+                    wake_word=wake_word,
+                    require_wake_word=require_wake_word,
+                    conversation_id=self._conversation_id,
+                    transcript_hint=transcript_hint,
+                    delivery_format=use_format,
+                )
+            except TypeError:
+                return self._runner_fn(
+                    agent,
+                    wav_path,
+                    wake_word=wake_word,
+                    require_wake_word=require_wake_word,
+                    conversation_id=self._conversation_id,
+                )
         if agent == "custom":
             cmd = self._agent_command or resolve_voice_credential(
                 ("SKYDYVE_VOICE_AGENT_CMD",),
@@ -612,6 +827,7 @@ class AgentVoiceBridge:
                 wav_path,
                 wake_word=wake_word,
                 require_wake_word=require_wake_word,
+                transcript_hint=transcript_hint,
                 timeout=self._timeout,
             )
         if agent == "gemini-api":
@@ -627,6 +843,7 @@ class AgentVoiceBridge:
                 wake_word=wake_word,
                 require_wake_word=require_wake_word,
                 api_key=key,
+                transcript_hint=transcript_hint,
                 timeout=self._timeout,
             )
         if agent == "openai-api":
@@ -637,15 +854,14 @@ class AgentVoiceBridge:
             )
             if not key:
                 raise RuntimeError("OPENAI_API_KEY not configured")
-            transcript = _run_openai_audio_transcribe(wav_path, api_key=key, timeout=self._timeout)
-            if not transcript:
-                return {"matchedWakeWord": False, "transcript": "", "intent": "", "reply": ""}
-            return {
-                "matchedWakeWord": True,
-                "transcript": transcript,
-                "intent": transcript[:80],
-                "reply": "",
-            }
+            return _run_openai_audio_turn(
+                wav_path,
+                api_key=key,
+                wake_word=wake_word,
+                require_wake_word=require_wake_word,
+                transcript_hint=transcript_hint,
+                timeout=self._timeout,
+            )
         if agent == "agy":
             return _run_agy_turn(
                 wav_path,
@@ -653,6 +869,7 @@ class AgentVoiceBridge:
                 require_wake_word=require_wake_word,
                 conversation_id=self._conversation_id,
                 which=self._which,
+                transcript_hint=transcript_hint,
                 timeout=self._timeout,
             )
         if agent == "gemini":
@@ -661,17 +878,135 @@ class AgentVoiceBridge:
                 wake_word=wake_word,
                 require_wake_word=require_wake_word,
                 which=self._which,
+                transcript_hint=transcript_hint,
                 timeout=self._timeout,
             )
         if agent in ("claude", "codex", "opencode"):
-            transcript = ""
-            if callable(self._transcribe_fn):
+            transcript = str(transcript_hint or "").strip()
+            if not transcript and callable(self._transcribe_fn):
                 stt = self._transcribe_fn(wav_path)
                 transcript = str((stt or {}).get("transcript") or "").strip()
             if not transcript:
                 raise RuntimeError(f"{agent} requires local STT or multimodal API to transcribe audio")
             return _run_text_agent_cli_turn(agent, transcript, which=self._which, timeout=self._timeout)
         raise RuntimeError(f"Unsupported agent bridge: {agent!r}")
+
+    def _process_job(self, job: dict[str, Any]) -> None:
+        chosen = str(job["agent"])
+        entry = job["entry"]
+        wav_path = str(entry.get("audioPath") or "")
+        uid = str(entry.get("id") or "")
+        wake_word = job["wake_word"]
+        require_wake_word = bool(job["require_wake_word"])
+        has_sampling_client = bool(job["has_sampling_client"])
+        on_dictate = job.get("on_dictate")
+        on_resolve = job.get("on_resolve")
+        on_discard = job.get("on_discard")
+
+        if has_sampling_client:
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline and not self._stop_event.is_set():
+                if entry.get("resolvedBy"):
+                    return
+                time.sleep(0.1)
+        if self._stop_event.is_set() or entry.get("resolvedBy"):
+            return
+
+        with self._lock:
+            self._running = True
+        t0 = time.monotonic()
+        try:
+            # Fast local pre-transcription & wake-word gate when local STT is wired in.
+            local_transcript = str(entry.get("transcript") or "").strip()
+            if not local_transcript and callable(self._transcribe_fn):
+                try:
+                    stt = self._transcribe_fn(wav_path)
+                    if isinstance(stt, dict) and stt.get("transcript"):
+                        local_transcript = str(stt["transcript"]).strip()
+                except Exception:
+                    local_transcript = ""
+            if self._stop_event.is_set() or entry.get("resolvedBy"):
+                return
+            if local_transcript:
+                if require_wake_word and wake_word:
+                    from skydyve.voice import strip_wake_word
+
+                    ok_ww, cleaned = strip_wake_word(local_transcript, wake_word=wake_word)
+                    if not ok_ww:
+                        with self._lock:
+                            self._last_latency_ms = int(round((time.monotonic() - t0) * 1000.0))
+                            self._last_error = None
+                        if callable(on_discard):
+                            on_discard(uid)
+                        return
+                    if cleaned:
+                        local_transcript = cleaned
+                if callable(on_dictate):
+                    on_dictate(uid, local_transcript)
+
+            delivery_format = negotiate_delivery_format(chosen, has_transcript=bool(local_transcript))
+            result = self._run_turn(
+                chosen,
+                wav_path,
+                wake_word=wake_word,
+                require_wake_word=require_wake_word and not bool(local_transcript),
+                transcript_hint=local_transcript or None,
+                delivery_format=delivery_format,
+            )
+            latency_ms = int(round((time.monotonic() - t0) * 1000.0))
+            with self._lock:
+                self._last_agent = chosen
+                self._last_delivery_format = delivery_format
+                self._last_latency_ms = latency_ms
+                self._last_error = None
+            if result.get("conversationId"):
+                self._save_conversation_id(str(result["conversationId"]))
+            if entry.get("resolvedBy") or self._stop_event.is_set():
+                return
+            transcript = str(result.get("transcript") or local_transcript or "").strip()
+            matched = bool(result.get("matchedWakeWord", True))
+            # Enforce deterministic wake-word guard when not already verified locally
+            if matched and require_wake_word and wake_word and transcript and not local_transcript:
+                from skydyve.voice import strip_wake_word
+
+                ok_ww, cleaned = strip_wake_word(transcript, wake_word=wake_word)
+                if not ok_ww:
+                    matched = False
+                elif cleaned:
+                    transcript = cleaned
+            if not matched:
+                if callable(on_discard):
+                    on_discard(uid)
+                return
+            if transcript and callable(on_dictate):
+                on_dictate(uid, transcript)
+            intent = str(result.get("intent") or transcript[:80]).strip()
+            reply = str(result.get("reply") or "").strip()
+            audio_b64 = str(result.get("audioBase64") or "").strip()
+            if callable(on_resolve):
+                on_resolve(uid, transcript, intent, reply, audio_b64)
+        except Exception as exc:
+            with self._lock:
+                self._last_error = str(exc)
+        finally:
+            with self._lock:
+                self._running = False
+
+    def _worker_loop(self) -> None:
+        while True:
+            with self._slot_cond:
+                while self._pending_job is None and not self._stop_event.is_set():
+                    self._slot_cond.wait(timeout=1.0)
+                    if self._pending_job is None:
+                        self._worker_thread = None
+                        return
+                if self._stop_event.is_set():
+                    self._worker_thread = None
+                    return
+                job = self._pending_job
+                self._pending_job = None
+            if job is not None:
+                self._process_job(job)
 
     def submit(
         self,
@@ -684,7 +1019,7 @@ class AgentVoiceBridge:
         on_resolve: Callable[[str, str, str, str, str], Any] | None = None,
         on_discard: Callable[[str], Any] | None = None,
     ) -> bool:
-        """Queue an audio-only utterance for asynchronous processing by the active agent bridge."""
+        """Queue an utterance into the latest-wins slot (superseding stale unstarted noise)."""
         chosen, _ = self.active_bridge()
         wav_path = str(entry.get("audioPath") or "")
         uid = str(entry.get("id") or "")
@@ -694,66 +1029,31 @@ class AgentVoiceBridge:
             return False
 
         self.reset_stop()
-
-        def _worker() -> None:
-            if has_sampling_client:
-                deadline = time.monotonic() + 1.5
-                while time.monotonic() < deadline and not self._stop_event.is_set():
-                    if entry.get("resolvedBy"):
-                        return
-                    time.sleep(0.1)
-            if self._stop_event.is_set() or entry.get("resolvedBy"):
-                return
-            with self._worker_lock:
-                if self._stop_event.is_set() or entry.get("resolvedBy"):
-                    return
-                with self._lock:
-                    self._running = True
-                t0 = time.monotonic()
-                try:
-                    result = self._run_turn(
-                        chosen,
-                        wav_path,
-                        wake_word=wake_word,
-                        require_wake_word=require_wake_word,
-                    )
-                    latency_ms = int(round((time.monotonic() - t0) * 1000.0))
-                    with self._lock:
-                        self._last_agent = chosen
-                        self._last_latency_ms = latency_ms
-                        self._last_error = None
-                    if result.get("conversationId"):
-                        self._save_conversation_id(str(result["conversationId"]))
-                    if entry.get("resolvedBy") or self._stop_event.is_set():
-                        return
-                    transcript = str(result.get("transcript") or "").strip()
-                    matched = bool(result.get("matchedWakeWord", True))
-                    # Enforce deterministic wake-word guard when required
-                    if matched and require_wake_word and wake_word and transcript:
-                        from skydyve.voice import strip_wake_word
-
-                        ok_ww, cleaned = strip_wake_word(transcript, wake_word=wake_word)
-                        if not ok_ww:
-                            matched = False
-                        elif cleaned:
-                            transcript = cleaned
-                    if not matched:
-                        if callable(on_discard):
-                            on_discard(uid)
-                        return
-                    if transcript and callable(on_dictate):
-                        on_dictate(uid, transcript)
-                    intent = str(result.get("intent") or transcript[:80]).strip()
-                    reply = str(result.get("reply") or "").strip()
-                    audio_b64 = str(result.get("audioBase64") or "").strip()
-                    if callable(on_resolve):
-                        on_resolve(uid, transcript, intent, reply, audio_b64)
-                except Exception as exc:
-                    with self._lock:
-                        self._last_error = str(exc)
-                finally:
-                    with self._lock:
-                        self._running = False
-
-        threading.Thread(target=_worker, name="skydyve-voice-bridge", daemon=True).start()
+        job = {
+            "agent": chosen,
+            "entry": entry,
+            "wake_word": wake_word,
+            "require_wake_word": require_wake_word,
+            "has_sampling_client": has_sampling_client,
+            "on_dictate": on_dictate,
+            "on_resolve": on_resolve,
+            "on_discard": on_discard,
+        }
+        superseded: dict[str, Any] | None = None
+        with self._slot_cond:
+            superseded = self._pending_job
+            self._pending_job = job
+            if self._worker_thread is None or not self._worker_thread.is_alive():
+                self._worker_thread = threading.Thread(
+                    target=self._worker_loop,
+                    name="skydyve-voice-bridge",
+                    daemon=True,
+                )
+                self._worker_thread.start()
+            self._slot_cond.notify_all()
+        if superseded is not None and callable(superseded.get("on_discard")):
+            try:
+                superseded["on_discard"](str(superseded["entry"].get("id") or ""))
+            except Exception:
+                pass
         return True

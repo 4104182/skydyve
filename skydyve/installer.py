@@ -877,16 +877,19 @@ def check_dependencies() -> dict[str, Any]:
 
     # Voice module live stack probe
     try:
-        from skydyve.voice import detect_audio_player, detect_audio_recorder, detect_tts_backends
+        from skydyve.voice import detect_audio_player, detect_audio_recorder, detect_stt_backends, detect_tts_backends
         from skydyve.voice_bridge import detect_agent_bridges
 
         voice_rec = detect_audio_recorder()
         voice_player = detect_audio_player()
         voice_mp3_player = next((c for c in ("ffplay", "pw-play", "paplay", "mpv") if shutil.which(c)), None)
         tts_info = detect_tts_backends()
+        stt_info = detect_stt_backends()
         bridge_info = detect_agent_bridges()
         voice_neural_ok = "edge-tts" in (tts_info.get("available") or [])
         voice_neural_broken = "edge-tts" in (tts_info.get("broken") or [])
+        voice_local_stt = bool(stt_info.get("hasLocalTextStt"))
+        voice_local_stt_engine = str(stt_info.get("active") or "audio-only")
         voice_offline_tts = any(
             x in (tts_info.get("available") or [])
             for x in ("espeak-ng", "espeak", "piper", "spd-say", "festival", "flite")
@@ -898,6 +901,8 @@ def check_dependencies() -> dict[str, Any]:
         voice_mp3_player = None
         voice_neural_ok = False
         voice_neural_broken = False
+        voice_local_stt = False
+        voice_local_stt_engine = "audio-only"
         voice_offline_tts = False
         voice_ai_providers = []
         bridge_info = {"active": None, "available": [], "hasAgentBridge": False}
@@ -940,6 +945,8 @@ def check_dependencies() -> dict[str, Any]:
             "mp3Player": voice_mp3_player,
             "neuralTts": voice_neural_ok,
             "neuralTtsBroken": voice_neural_broken,
+            "localStt": voice_local_stt,
+            "localSttEngine": voice_local_stt_engine,
             "offlineTts": voice_offline_tts,
             "aiProviders": voice_ai_providers,
             "agentBridge": bridge_info,
@@ -967,6 +974,7 @@ def check_dependencies() -> dict[str, Any]:
             "voicePlayer": bool(voice_mp3_player),
             "voiceFallbackTts": bool(voice_offline_tts),
             "neuralTts": voice_neural_ok,
+            "localStt": voice_local_stt,
         },
         "kernel": {
             "uinputExists": uinput_exists,
@@ -1602,6 +1610,125 @@ def ensure_neural_tts(
     }
 
 
+def ensure_local_stt(
+    *,
+    which: Callable[[str], str | None] = shutil.which,
+    runner: Callable[..., Any] = subprocess.run,
+    venv_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Ensure fast local STT exists (existing CLI/module or faster-whisper in isolated voice-venv)."""
+    v_dir = Path(venv_dir) if venv_dir is not None else (DATA_DIR / "voice-venv")
+    v_py = v_dir / "bin" / "python"
+
+    # 1. Check already-installed CLI engines.
+    for binary in ("whisper-cli", "whisper-cpp", "whisper", "pocketsphinx"):
+        found = which(binary)
+        if found:
+            return {"ok": True, "needed": False, "installed": True, "engine": binary, "path": found}
+
+    # 2. Check system Python modules (only when caller didn't force a custom venv_dir in tests).
+    if venv_dir is None:
+        import importlib.util
+
+        for mod in ("faster_whisper", "whisper", "vosk"):
+            try:
+                if importlib.util.find_spec(mod) is not None:
+                    return {"ok": True, "needed": False, "installed": True, "engine": f"python:{mod}"}
+            except Exception:
+                pass
+
+    # 3. Probe existing isolated voice-venv for faster_whisper.
+    if v_py.is_file() and os.access(v_py, os.X_OK):
+        try:
+            probe = runner(
+                [str(v_py), "-c", "import faster_whisper"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+            if int(getattr(probe, "returncode", 1)) == 0:
+                return {
+                    "ok": True,
+                    "needed": False,
+                    "installed": True,
+                    "engine": "venv:faster_whisper",
+                    "path": str(v_py),
+                }
+        except Exception:
+            pass
+
+    # 4. Install faster-whisper into isolated voice-venv (uv preferred, else stdlib venv + pip).
+    uv_err = ""
+    uv_bin = which("uv")
+    if not uv_bin and which is shutil.which:
+        brew_uv = Path("/home/linuxbrew/.linuxbrew/bin/uv")
+        if brew_uv.is_file() and os.access(brew_uv, os.X_OK):
+            uv_bin = str(brew_uv)
+    if uv_bin:
+        try:
+            v_dir.parent.mkdir(parents=True, exist_ok=True)
+            if not (v_py.is_file() and os.access(v_py, os.X_OK)):
+                mk = runner([uv_bin, "venv", str(v_dir)], capture_output=True, text=True, timeout=60)
+                if int(getattr(mk, "returncode", 1)) != 0:
+                    uv_err = (getattr(mk, "stderr", "") or "").strip() or "uv venv failed"
+            if not uv_err:
+                inst = runner(
+                    [uv_bin, "pip", "install", "--python", str(v_py), "faster-whisper"],
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
+                )
+                if int(getattr(inst, "returncode", 1)) == 0:
+                    return {
+                        "ok": True,
+                        "needed": True,
+                        "installed": True,
+                        "engine": "venv:faster_whisper",
+                        "method": "uv",
+                        "path": str(v_py),
+                    }
+                uv_err = (getattr(inst, "stderr", "") or "").strip() or "uv pip install faster-whisper failed"
+        except Exception as exc:
+            uv_err = str(exc)
+
+    venv_err = ""
+    try:
+        v_dir.parent.mkdir(parents=True, exist_ok=True)
+        if not (v_py.is_file() and os.access(v_py, os.X_OK)):
+            mk = runner([sys.executable, "-m", "venv", str(v_dir)], capture_output=True, text=True, timeout=60)
+            if int(getattr(mk, "returncode", 1)) != 0:
+                venv_err = (getattr(mk, "stderr", "") or "").strip() or "python -m venv failed"
+        if not venv_err:
+            v_pip = v_dir / "bin" / "pip"
+            inst = runner(
+                [str(v_pip), "install", "--upgrade", "faster-whisper"],
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            if int(getattr(inst, "returncode", 1)) == 0:
+                return {
+                    "ok": True,
+                    "needed": True,
+                    "installed": True,
+                    "engine": "venv:faster_whisper",
+                    "method": "venv",
+                    "path": str(v_py),
+                }
+            venv_err = (getattr(inst, "stderr", "") or "").strip() or "pip install faster-whisper failed"
+    except Exception as exc:
+        venv_err = str(exc)
+
+    return {
+        "ok": False,
+        "needed": True,
+        "installed": False,
+        "engine": "venv:faster_whisper",
+        "error": "; ".join(e for e in (uv_err, venv_err) if e) or "Could not install faster-whisper in isolated voice-venv.",
+    }
+
+
 def run_install(
     *,
     auto_install_deps: bool = True,
@@ -1741,12 +1868,19 @@ def run_install(
     _emit("mcp", "done", f"{len(configured)} agent(s), {len(installed_skills)} skill dir(s)")
 
     tts_res = None
+    stt_res = None
     if auto_install_deps and include_voice:
-        _emit("voice", "running", "Checking voice module (audio + neural edge-tts)...")
+        _emit("voice", "running", "Checking voice module (neural edge-tts + local STT)...")
         tts_res = ensure_neural_tts()
-        if tts_res.get("ok"):
-            detail = "Neural edge-tts already ready" if not tts_res.get("needed") else f"Installed edge-tts via {tts_res.get('method')}"
-            _emit("voice", "done", detail)
+        stt_res = ensure_local_stt()
+        if tts_res.get("ok") and stt_res.get("ok"):
+            tts_lbl = "edge-tts ready" if not tts_res.get("needed") else f"edge-tts via {tts_res.get('method')}"
+            stt_lbl = "local STT ready" if not stt_res.get("needed") else f"local STT via {stt_res.get('method')}"
+            _emit("voice", "done", f"{tts_lbl} · {stt_lbl}")
+        elif tts_res.get("ok"):
+            _emit("voice", "warn", "Neural edge-tts ready; local STT unavailable (audio-native agents still work)")
+        elif stt_res.get("ok"):
+            _emit("voice", "warn", "Local STT ready; edge-tts fallback active (offline/API voice available)")
         else:
             _emit("voice", "warn", "Fallback ready (offline/API voice available)")
     else:
@@ -1796,6 +1930,7 @@ def run_install(
         "uinput": uinput_res,
         "extension": ext_res,
         "neuralTts": tts_res,
+        "localStt": stt_res,
         "configuredAgents": configured,
         "installedSkills": installed_skills,
         "pairing": pair_res,

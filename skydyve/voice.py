@@ -1112,6 +1112,136 @@ def _has_python_module(name: str) -> bool:
         return False
 
 
+def _stt_worker_script() -> Path:
+    return Path(__file__).resolve().parent / "_stt_worker.py"
+
+
+def _resolve_voice_venv_python(venv_dir: Path | None = None) -> str | None:
+    """Return path to DATA_DIR/voice-venv/bin/python iff faster_whisper imports cleanly."""
+    v_dir = Path(venv_dir) if venv_dir is not None else (DATA_DIR / "voice-venv")
+    v_py = v_dir / "bin" / "python"
+    if not (v_py.is_file() and os.access(v_py, os.X_OK)):
+        return None
+    script = _stt_worker_script()
+    cache_key = f"stt-venv:{v_py}"
+    if cache_key in _CLI_PROBE_CACHE:
+        return str(v_py) if _CLI_PROBE_CACHE[cache_key] else None
+    ok = False
+    try:
+        if script.is_file():
+            proc = subprocess.run(
+                [str(v_py), str(script), "--probe"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8.0,
+            )
+            ok = proc.returncode == 0
+        else:
+            proc = subprocess.run(
+                [str(v_py), "-c", "import faster_whisper"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8.0,
+            )
+            ok = proc.returncode == 0
+    except Exception:
+        ok = False
+    _CLI_PROBE_CACHE[cache_key] = ok
+    return str(v_py) if ok else None
+
+
+def _reset_cli_probe_cache() -> None:
+    """Clear cached CLI/venv probe results (used after install or in tests)."""
+    _CLI_PROBE_CACHE.clear()
+
+
+class LocalSttWorker:
+    """Warm isolated subprocess wrapper around skydyve/_stt_worker.py (faster-whisper)."""
+
+    def __init__(self, *, venv_dir: Path | None = None, timeout: float = 30.0) -> None:
+        self._venv_dir = venv_dir
+        self._timeout = max(5.0, float(timeout))
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+
+    def available(self) -> bool:
+        return _resolve_voice_venv_python(self._venv_dir) is not None
+
+    def _ensure_started_locked(self) -> subprocess.Popen[str]:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        v_py = _resolve_voice_venv_python(self._venv_dir)
+        if not v_py:
+            raise RuntimeError("Isolated voice-venv with faster-whisper is not available.")
+        script = _stt_worker_script()
+        if not script.is_file():
+            raise RuntimeError(f"STT worker script missing: {script}")
+        self._proc = subprocess.Popen(
+            [v_py, str(script)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+        return self._proc
+
+    def transcribe(self, wav_path: str | Path) -> dict[str, Any]:
+        """Transcribe a WAV file using the warm worker, restarting cleanly once on crash."""
+        path_str = str(wav_path)
+        with self._lock:
+            for attempt in range(2):
+                try:
+                    proc = self._ensure_started_locked()
+                    assert proc.stdin is not None and proc.stdout is not None
+                    proc.stdin.write(json.dumps({"wavPath": path_str}) + "\n")
+                    proc.stdin.flush()
+                    import select
+
+                    ready, _, _ = select.select([proc.stdout], [], [], self._timeout)
+                    if not ready:
+                        self._terminate_locked()
+                        raise TimeoutError(f"Local STT worker timed out after {self._timeout}s")
+                    line = proc.stdout.readline()
+                    if not line:
+                        self._terminate_locked()
+                        if attempt == 0:
+                            continue
+                        return {"ok": False, "error": "Local STT worker exited unexpectedly", "transcript": ""}
+                    data = json.loads(line)
+                    if isinstance(data, dict):
+                        return data
+                    return {"ok": False, "error": "Invalid STT worker response", "transcript": ""}
+                except Exception as exc:
+                    self._terminate_locked()
+                    if attempt == 0:
+                        continue
+                    return {"ok": False, "error": str(exc), "transcript": ""}
+        return {"ok": False, "error": "Local STT worker failed", "transcript": ""}
+
+    def _terminate_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._terminate_locked()
+
+
 def detect_stt_backends(
     which: Callable[[str], str | None] = shutil.which,
     *,
@@ -1133,6 +1263,8 @@ def detect_stt_backends(
             name = f"python:{mod}"
             if name not in available:
                 available.append(name)
+    if _resolve_voice_venv_python() is not None:
+        available.append("venv:faster_whisper")
     if which("pocketsphinx"):
         available.append("pocketsphinx")
     if env_url:
@@ -1185,6 +1317,7 @@ def transcribe_wav(
     stt_url: str | None = None,
     api_key: str | None = None,
     which: Callable[[str], str | None] = shutil.which,
+    stt_worker: LocalSttWorker | None = None,
 ) -> dict[str, Any]:
     """Transcribe a WAV file using the best detected STT backend, or return audio-only fallback."""
     path = Path(wav_path)
@@ -1253,13 +1386,50 @@ def transcribe_wav(
         try:
             from faster_whisper import WhisperModel  # type: ignore
 
-            model_size = os.environ.get("SKYDYVE_WHISPER_MODEL", "base.en")
+            model_size = os.environ.get("SKYDYVE_WHISPER_MODEL", "tiny.en")
             model = WhisperModel(model_size, device="cpu", compute_type="int8")
             segments, _ = model.transcribe(str(path), beam_size=1)
             text = " ".join(seg.text.strip() for seg in segments).strip()
             return {"engine": "faster_whisper", "transcript": text, "audioPath": str(path)}
         except Exception:
             pass
+
+    # 3b. Isolated voice-venv faster_whisper (warm worker when available, else --once subprocess)
+    if stt_worker is not None and stt_worker.available():
+        try:
+            wres = stt_worker.transcribe(path)
+            if wres.get("ok"):
+                return {
+                    "engine": "faster_whisper",
+                    "transcript": str(wres.get("transcript") or "").strip(),
+                    "audioPath": str(path),
+                    "latencyMs": wres.get("durationMs"),
+                }
+        except Exception:
+            pass
+    v_py = _resolve_voice_venv_python()
+    if v_py:
+        script = _stt_worker_script()
+        if script.is_file():
+            try:
+                proc = subprocess.run(
+                    [v_py, str(script), "--once", str(path)],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    data = json.loads(proc.stdout.strip().splitlines()[-1])
+                    if isinstance(data, dict) and data.get("ok"):
+                        return {
+                            "engine": "faster_whisper",
+                            "transcript": str(data.get("transcript") or "").strip(),
+                            "audioPath": str(path),
+                            "latencyMs": data.get("durationMs"),
+                        }
+            except Exception:
+                pass
 
     # 4. Pocketsphinx CLI
     if which("pocketsphinx"):
@@ -1306,7 +1476,7 @@ def transcribe_wav(
 
 
 def strip_wake_word(text: str, wake_word: str | None = None) -> tuple[bool, str]:
-    """Strip an optional wake word prefix (e.g. 'skydyve', 'hey skydyve').
+    """Strip an optional wake word prefix (with greetings, punctuation, and phonetic variants).
 
     Returns (matched, cleaned_text). When wake_word is None/empty, always matches.
     """
@@ -1315,8 +1485,13 @@ def strip_wake_word(text: str, wake_word: str | None = None) -> tuple[bool, str]
         return False, ""
     if not wake_word:
         return True, cleaned
-    ww = re.escape(wake_word.strip().lower())
-    pattern = re.compile(rf"^(?:hey\s+|ok\s+)?{ww}[\s,.:;!?-]*(.*)$", re.IGNORECASE)
+    ww_norm = wake_word.strip().lower()
+    if ww_norm == "skydyve":
+        ww_pattern = r"(?:sky[\s-]*d[iy]ver?|skyd[iy]v[ea]|sky[\s-]*drive)"
+    else:
+        ww_pattern = re.escape(ww_norm)
+    prefix = r"(?:(?:hey|hi|ok|okay|yo|please|um|uh)[\s,.:;!?-]+){0,2}"
+    pattern = re.compile(rf"^{prefix}\b{ww_pattern}\b[\s,.:;!?-]*(.*)$", re.IGNORECASE)
     m = pattern.match(cleaned)
     if not m:
         return False, cleaned
@@ -1501,12 +1676,21 @@ class VoiceManager:
         self._allow_offline_fallback: bool = bool(settings.get("voiceAllowOfflineFallback", True))
         self._agent_bridge_mode: str = str(settings.get("voiceAgentBridge") or "auto").strip().lower()
         self._agent_command: str | None = settings.get("voiceAgentCommand")
+        self._stt_worker = LocalSttWorker()
         self._agent_bridge: AgentVoiceBridge = bridge or AgentVoiceBridge(
             mode=self._agent_bridge_mode,
             agent_command=self._agent_command,
             secrets_path=self._secrets_path,
             which=self._which,
-            transcribe_fn=lambda p: self._transcribe_fn(p, stt_command=self._stt_command, stt_url=self._stt_url),
+            transcribe_fn=self._local_transcribe_for_bridge,
+            client_info_provider=self._client_info_provider,
+            has_local_stt_fn=lambda: bool(
+                detect_stt_backends(
+                    which=self._which,
+                    stt_command=self._stt_command,
+                    stt_url=self._stt_url,
+                ).get("hasLocalTextStt")
+            ),
         )
         self._last_output_mode: str = "none"
         self._reminder_enabled: bool = bool(settings.get("voiceReminderEnabled", True))
@@ -1521,8 +1705,50 @@ class VoiceManager:
     def set_utterance_callback(self, callback: Callable[[dict[str, Any]], None] | None) -> None:
         self._utterance_callback = callback
 
+    def _local_transcribe_for_bridge(self, wav_path: str) -> dict[str, Any]:
+        try:
+            return self._transcribe_fn(
+                wav_path,
+                stt_command=self._stt_command,
+                stt_url=self._stt_url,
+                stt_worker=self._stt_worker,
+            )
+        except TypeError:
+            return self._transcribe_fn(wav_path, stt_command=self._stt_command, stt_url=self._stt_url)
+
+    def _ensure_transcript_for_item(self, item: dict[str, Any], *, prefer_text: bool = False) -> dict[str, Any]:
+        """Populate transcript via fast local STT when prefer_text=True or mark deliveryFormat."""
+        if not isinstance(item, dict):
+            return item
+        apath = item.get("audioPath")
+        has_tr = bool(item.get("transcript") and str(item.get("transcript")).strip())
+        if prefer_text and not has_tr and apath and Path(str(apath)).is_file():
+            try:
+                stt = self._local_transcribe_for_bridge(str(apath))
+                tr = str((stt or {}).get("transcript") or "").strip()
+                if tr:
+                    item["transcript"] = tr
+                    item["engine"] = str((stt or {}).get("engine") or item.get("engine") or "faster_whisper")
+                    has_tr = True
+            except Exception:
+                pass
+        if prefer_text:
+            item["deliveryFormat"] = "text"
+        elif has_tr and apath:
+            item["deliveryFormat"] = "audio+text"
+        elif apath:
+            item["deliveryFormat"] = "audio"
+        elif has_tr:
+            item["deliveryFormat"] = "text"
+        else:
+            item["deliveryFormat"] = "none"
+        return item
+
     def set_client_info_provider(self, provider: Callable[[], dict[str, Any]] | None) -> None:
         self._client_info_provider = provider
+        setter = getattr(self._agent_bridge, "set_client_info_provider", None)
+        if callable(setter):
+            setter(provider)
 
     def _prune_stale_inbox_locked(self) -> None:
         kept: deque[dict[str, Any]] = deque(maxlen=MAX_INBOX_ITEMS)
@@ -1650,11 +1876,12 @@ class VoiceManager:
             stt_command=self._stt_command,
             stt_url=self._stt_url,
         )
+        stt["localSttReady"] = bool(stt.get("hasLocalTextStt"))
         mode = self._mode
         powered_by = {"agent": "model", "hybrid": "model+local", "local": "local"}.get(mode, "model")
         if mode == "agent":
             # Agent mode is primarily powered by the model using Skydyve: raw audio
-            # is handed to that model; local STT is only used in hybrid/local mode.
+            # is handed to audio-capable models; local STT gates wake word & serves text-only models.
             stt = {
                 **stt,
                 "active": "audio-only",
@@ -1665,6 +1892,9 @@ class VoiceManager:
             "modelConnected": False,
             "connectedModels": [],
             "primaryModel": None,
+            "supportsAudio": False,
+            "supportsSampling": False,
+            "preferredDeliveryFormat": "text",
         }
         provider = self._client_info_provider
         if callable(provider):
@@ -1682,6 +1912,13 @@ class VoiceManager:
                 secrets_path=self._secrets_path,
             )
             bridge_info = self._agent_bridge.status()
+            if not model_info.get("modelConnected") and bridge_info.get("enabled"):
+                from skydyve.voice_bridge import negotiate_delivery_format
+
+                model_info["preferredDeliveryFormat"] = negotiate_delivery_format(
+                    bridge_info.get("active"),
+                    has_transcript=bool(stt.get("hasLocalTextStt")),
+                )
             sec_flags = secrets_configured_flags(self._secrets_path)
             return {
                 "ok": True,
@@ -1825,25 +2062,39 @@ class VoiceManager:
                 ucb(dict(entry))
             except Exception:
                 pass
-        if self._mode == "agent" and transcript is None and engine == "audio-only" and audio_path:
-            if self._agent_bridge.is_enabled():
-                has_samp = False
-                provider = self._client_info_provider
-                if callable(provider):
-                    try:
-                        pinfo = provider()
-                        has_samp = bool(isinstance(pinfo, dict) and pinfo.get("supportsSampling"))
-                    except Exception:
-                        has_samp = False
-                self._agent_bridge.submit(
-                    entry,
-                    wake_word=use_wake,
-                    require_wake_word=(not from_ptt) and bool(use_wake),
-                    has_sampling_client=has_samp,
-                    on_dictate=lambda uid, txt: self.dictate(txt, utterance_id=uid, final=True),
-                    on_resolve=self._on_bridge_resolve,
-                    on_discard=self._discard_unmatched,
-                )
+        from skydyve.voice_bridge import negotiate_delivery_format
+
+        c_info: dict[str, Any] = {}
+        provider = self._client_info_provider
+        if callable(provider):
+            try:
+                raw_ci = provider()
+                if isinstance(raw_ci, dict):
+                    c_info = raw_ci
+            except Exception:
+                c_info = {}
+        bridge_active = self._agent_bridge.status().get("active") if self._agent_bridge.is_enabled() else None
+        supports_audio_hint = (
+            bool(c_info.get("primarySupportsAudio"))
+            if c_info.get("modelConnected")
+            else None
+        )
+        entry["deliveryFormat"] = negotiate_delivery_format(
+            bridge_active,
+            supports_audio=supports_audio_hint,
+            has_transcript=bool(transcript),
+        )
+        if self._mode in ("agent", "hybrid") and audio_path and self._agent_bridge.is_enabled():
+            has_samp = bool(c_info.get("supportsSampling"))
+            self._agent_bridge.submit(
+                entry,
+                wake_word=use_wake,
+                require_wake_word=(not from_ptt) and bool(use_wake),
+                has_sampling_client=has_samp,
+                on_dictate=lambda uid, txt: self.dictate(txt, utterance_id=uid, final=True),
+                on_resolve=self._on_bridge_resolve,
+                on_discard=self._discard_unmatched,
+            )
         return entry
 
     def _on_bridge_resolve(
@@ -1854,16 +2105,20 @@ class VoiceManager:
         reply: str,
         audio_base64: str,
     ) -> None:
+        reply_clean = str(reply or "").strip()
+        if not reply_clean and not audio_base64 and self._talk_back:
+            short_intent = str(intent or "").strip()
+            reply_clean = short_intent if (short_intent and len(short_intent) <= 80 and short_intent != transcript) else "Done."
         if audio_base64:
             self.resolve(
                 utterance_id=utterance_id,
                 transcript=transcript,
                 intent=intent,
-                reply=reply or "[Audio reply]",
+                reply=reply_clean or "[Audio reply]",
                 speak=False,
             )
             self.speak(
-                reply or "[Audio reply]",
+                reply_clean or "[Audio reply]",
                 audio_base64=audio_base64,
                 wait=False,
                 model=self._agent_bridge.status().get("active") or "",
@@ -1874,8 +2129,8 @@ class VoiceManager:
                 utterance_id=utterance_id,
                 transcript=transcript,
                 intent=intent,
-                reply=reply or None,
-                speak=bool(reply) if reply else False,
+                reply=reply_clean or None,
+                speak=bool(reply_clean and self._talk_back),
             )
 
     def _discard_unmatched(self, utterance_id: str) -> None:
@@ -1902,6 +2157,7 @@ class VoiceManager:
         wake_word: str | None = None,
         keep_audio: bool = True,
         include_audio: str | None = None,
+        prefer_text: bool = False,
         _stop_event: threading.Event | None = None,
         _from_ptt: bool = False,
     ) -> dict[str, Any]:
@@ -1969,9 +2225,9 @@ class VoiceManager:
             self._level = 0.0
         self._emit_state()
         audio_path = rec.get("audioPath")
-        if self._mode == "agent":
-            # Default: the consuming model hears the raw audio and interprets it.
-            # Local STT is reserved for opt-in hybrid/local modes.
+        if self._mode == "agent" and not prefer_text:
+            # Default: audio-capable models hear raw audio directly;
+            # AgentVoiceBridge runs fast local STT in the background for wake-word gating & text-only agents.
             stt = {
                 "engine": "audio-only",
                 "transcript": None,
@@ -1980,7 +2236,7 @@ class VoiceManager:
                 "deferredToModel": True,
             }
         else:
-            stt = self._transcribe_fn(audio_path, stt_command=self._stt_command, stt_url=self._stt_url)
+            stt = self._local_transcribe_for_bridge(audio_path) if audio_path else {"engine": "audio-only", "transcript": None}
         transcript = stt.get("transcript")
         engine = str(stt.get("engine") or "audio-only")
         if transcript and not keep_audio and audio_path:
@@ -2604,6 +2860,7 @@ class VoiceManager:
         self.stop_speaking(restore_state=False)
         self._stop_event.set()
         self._ptt_stop_event.set()
+        self._stt_worker.close()
         with self._lock:
             thread = self._thread
             ptt_thread = self._ptt_thread
@@ -2702,42 +2959,53 @@ class VoiceManager:
         timeout: float = 30.0,
         clear: bool = True,
         include_audio: str | None = None,
+        prefer_text: bool = False,
     ) -> dict[str, Any]:
         """Block until a pending voice utterance arrives (or timeout), handing it to the model."""
         use_include = _normalize_include_audio(include_audio) if include_audio is not None else self._include_audio
         deadline = time.monotonic() + max(0.05, float(timeout))
+        matched_item: dict[str, Any] | None = None
+        remaining = 0
+        timed_out = False
         with self._inbox_cond:
             while True:
                 self._prune_stale_inbox_locked()
                 if self._inbox:
-                    item = dict(self._inbox.popleft() if clear else self._inbox[-1])
+                    matched_item = dict(self._inbox.popleft() if clear else self._inbox[-1])
                     remaining = len(self._inbox)
-                    return {
-                        "ok": True,
-                        "backgroundSafe": True,
-                        "received": True,
-                        "timedOut": False,
-                        "includeAudio": use_include,
-                        "remaining": remaining,
-                        **item,
-                    }
+                    break
                 left = deadline - time.monotonic()
                 if left <= 0 or (self._stop_event.is_set() and not self._listening and not self._ptt_running):
-                    return {
-                        "ok": True,
-                        "backgroundSafe": True,
-                        "received": False,
-                        "timedOut": left <= 0,
-                        "includeAudio": use_include,
-                        "remaining": len(self._inbox),
-                    }
+                    timed_out = left <= 0
+                    remaining = len(self._inbox)
+                    break
                 self._inbox_cond.wait(timeout=min(left, 1.0))
+        if matched_item is not None:
+            self._ensure_transcript_for_item(matched_item, prefer_text=bool(prefer_text or use_include == "never"))
+            return {
+                "ok": True,
+                "backgroundSafe": True,
+                "received": True,
+                "timedOut": False,
+                "includeAudio": use_include,
+                "remaining": remaining,
+                **matched_item,
+            }
+        return {
+            "ok": True,
+            "backgroundSafe": True,
+            "received": False,
+            "timedOut": timed_out,
+            "includeAudio": use_include,
+            "remaining": remaining,
+        }
 
     def get_audio(
         self,
         *,
         utterance_id: str | None = None,
         include_audio: str | None = "always",
+        prefer_text: bool = False,
     ) -> dict[str, Any]:
         """Retrieve a specific (or latest) utterance along with its WAV audio path for model transcription."""
         use_include = _normalize_include_audio(include_audio) if include_audio is not None else "always"
@@ -2756,24 +3024,32 @@ class VoiceManager:
                 entry = dict(self._last_heard)
         if entry is None:
             return {"ok": False, "backgroundSafe": True, "error": "No matching voice utterance found."}
+        self._ensure_transcript_for_item(entry, prefer_text=bool(prefer_text or use_include == "never"))
         apath = entry.get("audioPath")
         exists = bool(apath and Path(str(apath)).is_file())
         return {
-            "ok": exists,
+            "ok": exists or bool(entry.get("transcript")),
             "backgroundSafe": True,
             "includeAudio": use_include,
             "audioExists": exists,
             **entry,
-            **({"error": f"Audio file no longer exists on disk: {apath}"} if not exists else {}),
+            **({"error": f"Audio file no longer exists on disk: {apath}"} if (not exists and not entry.get("transcript")) else {}),
         }
 
-    def poll(self, *, limit: int = 20, clear: bool = True, include_audio: str | None = None) -> dict[str, Any]:
+    def poll(
+        self,
+        *,
+        limit: int = 20,
+        clear: bool = True,
+        include_audio: str | None = None,
+        prefer_text: bool = False,
+    ) -> dict[str, Any]:
         """Read queued voice utterances/commands for the AI agent."""
         use_include = _normalize_include_audio(include_audio) if include_audio is not None else self._include_audio
         n = max(1, min(MAX_INBOX_ITEMS, int(limit)))
         with self._lock:
             self._prune_stale_inbox_locked()
-            items = list(self._inbox)[-n:]
+            items = [dict(x) for x in list(self._inbox)[-n:]]
             if clear:
                 if n >= len(self._inbox):
                     self._inbox.clear()
@@ -2781,6 +3057,8 @@ class VoiceManager:
                     for _ in range(n):
                         self._inbox.pop()
             remaining = len(self._inbox)
+        for item in items:
+            self._ensure_transcript_for_item(item, prefer_text=bool(prefer_text or use_include == "never"))
         return {
             "ok": True,
             "backgroundSafe": True,

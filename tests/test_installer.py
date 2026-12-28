@@ -673,11 +673,59 @@ class TestInstaller(unittest.TestCase):
         self.assertIn("[tool.setuptools.package-data]", pyproj)
         self.assertIn("assets/*", pyproj)
         self.assertIn("extension/skydyve-bridge@mo3-labs/*", pyproj)
-        self.assertIn('voice = ["edge-tts>=7.0"]', pyproj)
+        self.assertIn('voice = ["edge-tts>=7.0", "faster-whisper>=1.0"]', pyproj)
 
         help_res = subprocess.run(["bash", str(repo_root / "install.sh"), "--help"], capture_output=True, text=True, timeout=10)
         self.assertEqual(help_res.returncode, 0)
         self.assertIn("--no-voice-deps", help_res.stdout)
+
+    def test_ensure_local_stt_existing_and_uv_and_venv_fallback(self) -> None:
+        from skydyve.installer import ensure_local_stt
+
+        # Existing CLI engine -> needed=False
+        already = ensure_local_stt(
+            which=lambda b: "/usr/bin/whisper-cli" if b == "whisper-cli" else None,
+            runner=lambda cmd, **_k: subprocess.CompletedProcess(cmd, 0),
+        )
+        self.assertTrue(already["ok"])
+        self.assertFalse(already["needed"])
+        self.assertEqual(already["engine"], "whisper-cli")
+
+        # Missing everywhere + uv present -> installs faster-whisper into isolated voice-venv via uv
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp) / "voice-venv"
+            cmds: list[list[str]] = []
+
+            def fake_uv_run(cmd, **_k):
+                cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            res_uv = ensure_local_stt(
+                which=lambda b: "/bin/uv" if b == "uv" else None,
+                runner=fake_uv_run,
+                venv_dir=vdir,
+            )
+            self.assertTrue(res_uv["ok"])
+            self.assertTrue(res_uv["needed"])
+            self.assertEqual(res_uv["method"], "uv")
+            self.assertTrue(any(c[:2] == ["/bin/uv", "venv"] for c in cmds))
+            self.assertTrue(any("faster-whisper" in c for c in cmds))
+
+        # Already installed inside isolated voice-venv -> probe succeeds, needed=False
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp) / "voice-venv"
+            vpy = vdir / "bin" / "python"
+            vpy.parent.mkdir(parents=True, exist_ok=True)
+            vpy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            vpy.chmod(0o755)
+            res_ok = ensure_local_stt(
+                which=lambda _b: None,
+                runner=lambda cmd, **_k: subprocess.CompletedProcess(cmd, 0),
+                venv_dir=vdir,
+            )
+            self.assertTrue(res_ok["ok"])
+            self.assertFalse(res_ok["needed"])
+            self.assertEqual(res_ok["engine"], "venv:faster_whisper")
 
 
 if __name__ == "__main__":

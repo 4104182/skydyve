@@ -59,16 +59,15 @@ SERVER_INSTRUCTIONS = (
     "Never silently re-enable a muted microphone or send arbitrary HUD actions. GNOME Shell loads "
     "the HUD/updated extension only after one user logout/login (never log out automatically); "
     "when status reports needsRelogin, tell the user. "
-    "Voice Mode is primarily powered by you (the consuming model): in default `mode: 'agent'` "
-    "Skydyve bypasses local STT and returns raw `audio-only` audio (`poweredBy: 'model'`) plus "
-    "acoustic telemetry; the consuming model hears via inline MCP audio/wav or `audioPath`, "
-    "prints user dictation (`voice { action: 'dictate' }` or `transcript` in `resolve`), "
-    "interprets intent with `memory` and desktop context, logs via `voice { action: 'resolve', "
-    "id, transcript, intent, reply, speak: true }`, and **talks back aloud** via `voice { action: "
-    "'speak', text }` (or automatic talk-back when `reply` is passed in `resolve`). Both user "
-    "dictation (`YOU ▸`) and Skydyve's reply (`SKYDYVE ◂`) render distinctly in the HUD's open "
-    "dialogue bay. Tune VAD via `voice { action: 'calibrate' }` / `voice { action: 'configure' }`. "
-    "Keep mode='agent' unless the user explicitly opts into hybrid/local STT."
+    "Voice Mode is primarily powered by you (the consuming model) with automatic speech-or-text "
+    "adaptation: audio-capable agents (MCP 2025-03-26+, agy, gemini) receive native audio/wav plus "
+    "any fast local transcript hint (`audio+text`); text-only agents receive fast local STT text "
+    "(`deliveryFormat: 'text'`). Listen/read the transcript, interpret intent with `memory` and "
+    "desktop context, log via `voice { action: 'resolve', id, transcript, intent, reply, speak: true }`, "
+    "and **talk back aloud** via `voice { action: 'speak', text }` (or automatic talk-back when `reply` "
+    "is passed in `resolve`). Both user dictation (`YOU ▸`) and Skydyve's reply (`SKYDYVE ◂`) render "
+    "distinctly in the HUD's open dialogue bay. Tune VAD via `voice { action: 'calibrate' }` / "
+    "`voice { action: 'configure' }`. Keep mode='agent' unless the user explicitly opts into hybrid/local STT."
 )
 
 
@@ -120,13 +119,20 @@ def _resolve_include_audio_pref(value: Any) -> str:
 
 def _pick_voice_audio_path(result: dict[str, Any], pref: str) -> Path | None:
     candidate: Any = None
-    if result.get("audioPath") and (pref == "always" or result.get("engine") == "audio-only"):
+    if result.get("audioPath") and (
+        pref == "always"
+        or result.get("engine") == "audio-only"
+        or str(result.get("deliveryFormat") or "").startswith("audio")
+    ):
         candidate = result.get("audioPath")
     elif isinstance(result.get("items"), list):
         for item in reversed(result["items"]):
             if not isinstance(item, dict) or not item.get("audioPath"):
                 continue
-            if pref == "always" or (item.get("engine") == "audio-only" and not item.get("resolvedBy")):
+            if pref == "always" or (
+                (item.get("engine") == "audio-only" or str(item.get("deliveryFormat") or "").startswith("audio"))
+                and not item.get("resolvedBy")
+            ):
                 candidate = item.get("audioPath")
                 break
     if not candidate:
@@ -321,6 +327,10 @@ def handle_message(
         arg_meta = args.pop("_meta", None)
         if isinstance(arg_meta, dict):
             request_meta = _context_meta(arg_meta, base=request_meta)
+        if tool_name == "voice":
+            v_act = str(args.get("action") or "status").lower().replace("-", "_")
+            if v_act in ("poll", "wait", "listen", "get_audio"):
+                args.setdefault("preferText", str(protocol_version) < "2025-03-26")
         try:
             if provided_dispatcher is None:
                 res = send_request(
@@ -471,7 +481,16 @@ def run_stdio_server(
                 try:
                     res = watch_client.call(
                         "tool",
-                        {"name": "voice", "args": {"action": "wait", "timeout": 15.0, "clear": False, "includeAudio": "never"}},
+                        {
+                            "name": "voice",
+                            "args": {
+                                "action": "wait",
+                                "timeout": 15.0,
+                                "clear": False,
+                                "includeAudio": "never",
+                                "preferText": negotiated_protocol < "2025-03-26",
+                            },
+                        },
                         timeout=30.0,
                     )
                 except Exception:
@@ -511,6 +530,8 @@ def run_stdio_server(
                                         "event": "voice_utterance",
                                         "id": uid,
                                         "audioPath": res.get("audioPath"),
+                                        "transcript": res.get("transcript"),
+                                        "deliveryFormat": res.get("deliveryFormat"),
                                         "durationMs": res.get("durationMs"),
                                         "resource": VOICE_INBOX_URI,
                                     },
@@ -521,17 +542,24 @@ def run_stdio_server(
                         break
                 if supports_sampling:
                     apath = res.get("audioPath")
-                    content_blocks: list[dict[str, Any]] = [
-                        {
-                            "type": "text",
-                            "text": (
-                                f"Skydyve captured voice utterance {uid} "
-                                f"({res.get('durationMs', 0)}ms, audioPath={apath}). "
-                                'Respond with compact JSON only: {"transcript":"...","reply":"..."} '
-                                "containing the user's exact words and your brief spoken reply."
-                            ),
-                        }
-                    ]
+                    tr_hint = str(res.get("transcript") or "").strip()
+                    if negotiated_protocol >= "2025-03-26" and apath:
+                        prompt_text = (
+                            f"Skydyve captured voice utterance {uid} "
+                            f"({res.get('durationMs', 0)}ms, audioPath={apath}"
+                            + (f", transcriptHint={json.dumps(tr_hint)}" if tr_hint else "")
+                            + "). "
+                            'Respond with compact JSON only: {"transcript":"...","reply":"..."} '
+                            "containing the user's exact words and your brief spoken reply."
+                        )
+                    else:
+                        prompt_text = (
+                            f"Skydyve captured voice utterance {uid} ({res.get('durationMs', 0)}ms)"
+                            + (f': "{tr_hint}". ' if tr_hint else f" (audioPath={apath}). ")
+                            + 'Respond with compact JSON only: {"transcript":"...","reply":"..."} '
+                            "containing the user's exact words and your brief spoken reply."
+                        )
+                    content_blocks: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
                     if apath and negotiated_protocol >= "2025-03-26":
                         wp = Path(str(apath))
                         if wp.is_file() and wp.suffix.lower() == ".wav":

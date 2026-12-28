@@ -74,6 +74,71 @@ class TestMCPServer(unittest.TestCase):
             img_result = _format_tool_result("status", {"path": str(shot_path)})
             self.assertEqual([c["type"] for c in img_result["content"]], ["text"])
 
+    def test_adaptive_voice_delivery_text_only_vs_audio_capable_mcp(self) -> None:
+        from skydyve.mcp_server import handle_message
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wav_path = Path(tmp) / "clip.wav"
+            wav_path.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+            seen_args: list[dict] = []
+
+            def fake_dispatch(name: str, args: dict):
+                self.assertEqual(name, "voice")
+                seen_args.append(dict(args))
+                if args.get("preferText"):
+                    return {
+                        "ok": True,
+                        "includeAudio": "auto",
+                        "items": [
+                            {
+                                "id": "v1",
+                                "engine": "faster_whisper",
+                                "transcript": "hey skydyve status",
+                                "audioPath": str(wav_path),
+                                "deliveryFormat": "text",
+                            }
+                        ],
+                        "count": 1,
+                    }
+                return {
+                    "ok": True,
+                    "includeAudio": "auto",
+                    "items": [
+                        {
+                            "id": "v1",
+                            "engine": "faster_whisper",
+                            "transcript": "hey skydyve status",
+                            "audioPath": str(wav_path),
+                            "deliveryFormat": "audio+text",
+                        }
+                    ],
+                    "count": 1,
+                }
+
+            # Text-only MCP (2024-11-05): preferText=True, text block only, real transcript.
+            resp_text = handle_message(
+                {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "voice", "arguments": {"action": "poll"}}},
+                dispatcher=fake_dispatch,
+                protocol_version="2024-11-05",
+            )
+            assert resp_text is not None
+            self.assertTrue(seen_args[0]["preferText"])
+            self.assertEqual([c["type"] for c in resp_text["result"]["content"]], ["text"])
+            payload_text = json.loads(resp_text["result"]["content"][0]["text"])
+            self.assertEqual(payload_text["items"][0]["transcript"], "hey skydyve status")
+            self.assertEqual(payload_text["items"][0]["deliveryFormat"], "text")
+
+            # Audio-capable MCP (2025-03-26): preferText=False, inline audio/wav + text block.
+            resp_audio = handle_message(
+                {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "voice", "arguments": {"action": "poll"}}},
+                dispatcher=fake_dispatch,
+                protocol_version="2025-03-26",
+            )
+            assert resp_audio is not None
+            self.assertFalse(seen_args[1]["preferText"])
+            self.assertEqual([c["type"] for c in resp_audio["result"]["content"]], ["audio", "text"])
+            self.assertEqual(resp_audio["result"]["content"][0]["mimeType"], "audio/wav")
+
 
 if __name__ == "__main__":
     unittest.main()
