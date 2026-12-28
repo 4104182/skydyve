@@ -338,8 +338,54 @@ class _XButtonEvent(ctypes.Structure):
     ]
 
 
+class _XKeyEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("root", ctypes.c_ulong),
+        ("subwindow", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("x_root", ctypes.c_int),
+        ("y_root", ctypes.c_int),
+        ("state", ctypes.c_uint),
+        ("keycode", ctypes.c_uint),
+        ("same_screen", ctypes.c_int),
+    ]
+
+
+class _XMotionEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("root", ctypes.c_ulong),
+        ("subwindow", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("x_root", ctypes.c_int),
+        ("y_root", ctypes.c_int),
+        ("state", ctypes.c_uint),
+        ("is_hint", ctypes.c_char),
+        ("same_screen", ctypes.c_int),
+    ]
+
+
 class _XEvent(ctypes.Union):
-    _fields_ = [("type", ctypes.c_int), ("xbutton", _XButtonEvent), ("pad", ctypes.c_long * 24)]
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("xbutton", _XButtonEvent),
+        ("xkey", _XKeyEvent),
+        ("xmotion", _XMotionEvent),
+        ("pad", ctypes.c_long * 24),
+    ]
 
 
 def build_button_event(
@@ -383,46 +429,360 @@ def xsend_button_click(
 
     Never moves the real pointer and never focuses/raises the target. Requires libX11.
     """
+    g = _xopen_lib(display_name)
+    if g is None:
+        return {"ok": False, "method": "xsend-event", "error": "libX11/XOpenDisplay unavailable"}
+    lib, dpy = g
+    try:
+        win = int(window_id, 0) if isinstance(window_id, str) else int(window_id)
+        state = 1 << (7 + int(button))
+        ok = _send_button(lib, dpy, win, int(x), int(y), int(button), True, 0)
+        ok = _send_button(lib, dpy, win, int(x), int(y), int(button), False, state) and ok
+        lib.XFlush(dpy)
+        return {"ok": bool(ok), "method": "xsend-event", "window": win, "x": int(x), "y": int(y), "button": int(button)}
+    except Exception as exc:
+        return {"ok": False, "method": "xsend-event", "error": str(exc)}
+    finally:
+        try:
+            lib.XCloseDisplay(dpy)
+        except Exception:
+            pass
+
+
+def _xopen_lib(display_name: str | None = None) -> tuple[Any, Any] | None:
+    """Open the configured X display and configure Xlib function signatures."""
     try:
         lib = _load_x11()
-    except Exception as exc:
-        return {"ok": False, "method": "xsend-event", "error": f"libX11 unavailable: {exc}"}
+    except Exception:
+        return None
+    lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    lib.XOpenDisplay.restype = ctypes.c_void_p
+    lib.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+    lib.XSendEvent.restype = ctypes.c_int
+    lib.XFlush.argtypes = [ctypes.c_void_p]
+    lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    lib.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.XSync.restype = ctypes.c_int
+    dpy = lib.XOpenDisplay(display_name.encode() if display_name else None)
+    if not dpy:
+        return None
+    return lib, dpy
+
+
+def _xsend_event(lib: Any, dpy: Any, win: int, event_u: _XEvent, mask: int = 0) -> bool:
     try:
-        lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
-        lib.XOpenDisplay.restype = ctypes.c_void_p
-        lib.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
-        lib.XSendEvent.restype = ctypes.c_int
-        lib.XFlush.argtypes = [ctypes.c_void_p]
-        lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
-        dpy = lib.XOpenDisplay(display_name.encode() if display_name else None)
-        if not dpy:
-            return {"ok": False, "method": "xsend-event", "error": "XOpenDisplay failed"}
+        rc = lib.XSendEvent(dpy, int(win), 1, int(mask), ctypes.byref(event_u))
+        return bool(rc)
+    except Exception:
+        return False
+
+
+def _keycode_for_keysym(lib: Any, dpy: Any, keysym: int) -> int:
+    try:
+        lib.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        lib.XKeysymToKeycode.restype = ctypes.c_uint
+        return int(lib.XKeysymToKeycode(dpy, int(keysym)) or 0)
+    except Exception:
+        return 0
+
+
+_MODIFIER_MASKS = {
+    "Control_L": 1 << 2,
+    "Control_R": 1 << 2,
+    "Shift_L": 1 << 0,
+    "Shift_R": 1 << 0,
+    "Alt_L": 1 << 3,
+    "Alt_R": 1 << 3,
+    "Super_L": 1 << 6,
+    "Super_R": 1 << 6,
+    "Meta_L": 1 << 6,
+    "Meta_R": 1 << 6,
+}
+
+
+def _send_key_event(lib: Any, dpy: Any, win: int, keycode: int, press: bool, state: int) -> bool:
+    ev = _XKeyEvent()
+    ev.type = 2 if press else 3  # KeyPress / KeyRelease
+    ev.serial = 0
+    ev.send_event = 1
+    ev.display = dpy
+    ev.window = int(win)
+    ev.root = 0
+    ev.subwindow = 0
+    ev.time = 0
+    ev.x = 0
+    ev.y = 0
+    ev.x_root = 0
+    ev.y_root = 0
+    ev.state = int(state)
+    ev.keycode = int(keycode)
+    ev.same_screen = 1
+    u = _XEvent()
+    u.xkey = ev
+    return _xsend_event(lib, dpy, win, u, (1 << 0) if press else (1 << 1))
+
+
+def xsend_key_combo(
+    window_id: int,
+    combo: str,
+    *,
+    display_name: str | None = None,
+) -> dict[str, Any]:
+    """Send a key combo to an X11/XWayland window via XSendEvent (no real focus/pointer)."""
+    try:
+        from skydyve.backends.keys import parse_key_combo, resolve_keysym, char_to_keysym
+    except Exception as exc:
+        return {"ok": False, "method": "xsend-event", "error": str(exc)}
+    try:
+        modifiers, key = parse_key_combo(combo)
+        if len(key) == 1 and key not in ("+",):
+            keysym = char_to_keysym(key)
+        else:
+            keysym = resolve_keysym(key)
+        mod_keysyms = [(m, resolve_keysym(m)) for m in modifiers]
+    except Exception as exc:
+        return {"ok": False, "method": "xsend-event", "error": f"key parse failed: {exc}"}
+    g = _xopen_lib(display_name)
+    if g is None:
+        return {"ok": False, "method": "xsend-event", "error": "libX11/XOpenDisplay unavailable"}
+    lib, dpy = g
+    try:
         win = int(window_id, 0) if isinstance(window_id, str) else int(window_id)
-        button_mask = 1 << (8 + (int(button) - 1))
+        mod_codes: list[tuple[int, int]] = []
+        for mod, sym in mod_keysyms:
+            code = _keycode_for_keysym(lib, dpy, sym)
+            if not code:
+                return {"ok": False, "method": "xsend-event", "error": f"no keycode for modifier {mod}"}
+            mod_codes.append((code, _MODIFIER_MASKS.get(mod, 0)))
+        code = _keycode_for_keysym(lib, dpy, keysym)
+        if not code:
+            return {"ok": False, "method": "xsend-event", "error": f"no keycode for key {key!r}"}
+        state = 0
         ok = True
-        for press in (True, False):
-            ev = _XButtonEvent()
-            ev.type = 4 if press else 5
-            ev.serial = 0
+        for mcode, mask in mod_codes:
+            ok = _send_key_event(lib, dpy, win, mcode, True, state) and ok
+            state |= mask
+        ok = _send_key_event(lib, dpy, win, code, True, state) and ok
+        ok = _send_key_event(lib, dpy, win, code, False, state) and ok
+        for mcode, mask in reversed(mod_codes):
+            state &= ~mask
+            ok = _send_key_event(lib, dpy, win, mcode, False, state) and ok
+        lib.XFlush(dpy)
+        return {"ok": bool(ok), "method": "xsend-event", "window": win, "combo": combo}
+    except Exception as exc:
+        return {"ok": False, "method": "xsend-event", "error": str(exc)}
+    finally:
+        try:
+            lib.XCloseDisplay(dpy)
+        except Exception:
+            pass
+
+
+def xsend_type_text(
+    window_id: int,
+    text: str,
+    *,
+    display_name: str | None = None,
+) -> dict[str, Any]:
+    """Send literal text as key press/release pairs via XSendEvent."""
+    try:
+        from skydyve.backends.keys import char_to_keysym
+    except Exception as exc:
+        return {"ok": False, "method": "xsend-event", "error": str(exc)}
+    g = _xopen_lib(display_name)
+    if g is None:
+        return {"ok": False, "method": "xsend-event", "error": "libX11/XOpenDisplay unavailable"}
+    lib, dpy = g
+    try:
+        win = int(window_id, 0) if isinstance(window_id, str) else int(window_id)
+        ok = True
+        sent = 0
+        shift_code = _keycode_for_keysym(lib, dpy, 0xFFE1)  # Shift_L
+        need_shift_chars = set('~!@#$%^&*()_+{}|:"<>?')
+        for ch in str(text):
+            sym = char_to_keysym(ch)
+            code = _keycode_for_keysym(lib, dpy, sym)
+            if not code:
+                return {"ok": False, "method": "xsend-event", "error": f"no keycode for {ch!r}"}
+            shift = ch.isupper() or ch in need_shift_chars
+            state = (1 << 0) if shift else 0
+            if shift and shift_code:
+                ok = _send_key_event(lib, dpy, win, shift_code, True, 0) and ok
+            ok = _send_key_event(lib, dpy, win, code, True, state) and ok
+            ok = _send_key_event(lib, dpy, win, code, False, state) and ok
+            if shift and shift_code:
+                ok = _send_key_event(lib, dpy, win, shift_code, False, 0) and ok
+            sent += 1
+            if not ok:
+                break
+        lib.XFlush(dpy)
+        return {"ok": bool(ok), "method": "xsend-event", "window": win, "length": sent}
+    except Exception as exc:
+        return {"ok": False, "method": "xsend-event", "error": str(exc)}
+    finally:
+        try:
+            lib.XCloseDisplay(dpy)
+        except Exception:
+            pass
+
+
+def _send_button(lib: Any, dpy: Any, win: int, x: int, y: int, button: int, press: bool, state: int = 0) -> bool:
+    ev = _XButtonEvent()
+    ev.type = 4 if press else 5
+    ev.serial = 0
+    ev.send_event = 1
+    ev.display = dpy
+    ev.window = int(win)
+    ev.root = 0
+    ev.subwindow = 0
+    ev.time = 0
+    ev.x = int(x)
+    ev.y = int(y)
+    ev.x_root = int(x)
+    ev.y_root = int(y)
+    ev.state = int(state)
+    ev.button = int(button)
+    ev.same_screen = 1
+    u = _XEvent()
+    u.xbutton = ev
+    # XSendEvent event_mask selects the event class, not the held button state.
+    return _xsend_event(lib, dpy, win, u, (1 << 2) if press else (1 << 3))
+
+
+def xsend_scroll(
+    window_id: int,
+    *,
+    x: int,
+    y: int,
+    dx: float = 0.0,
+    dy: float = 0.0,
+    display_name: str | None = None,
+) -> dict[str, Any]:
+    """Send synthetic wheel scroll events directly to a window via XSendEvent."""
+    g = _xopen_lib(display_name)
+    if g is None:
+        return {"ok": False, "method": "xsend-event", "error": "libX11/XOpenDisplay unavailable"}
+    lib, dpy = g
+    try:
+        win = int(window_id, 0) if isinstance(window_id, str) else int(window_id)
+        clicks_y = int(round(abs(float(dy)) / 120.0)) if dy else 0
+        clicks_x = int(round(abs(float(dx)) / 120.0)) if dx else 0
+        if dy and clicks_y == 0:
+            clicks_y = 1
+        if dx and clicks_x == 0:
+            clicks_x = 1
+        vbutton = 4 if dy < 0 else 5
+        hbutton = 6 if dx < 0 else 7
+        ok = True
+        for _ in range(clicks_y):
+            ok = _send_button(lib, dpy, win, int(x), int(y), vbutton, True) and ok
+            ok = _send_button(lib, dpy, win, int(x), int(y), vbutton, False) and ok
+        for _ in range(clicks_x):
+            ok = _send_button(lib, dpy, win, int(x), int(y), hbutton, True) and ok
+            ok = _send_button(lib, dpy, win, int(x), int(y), hbutton, False) and ok
+        lib.XFlush(dpy)
+        return {"ok": bool(ok), "method": "xsend-event", "window": win, "x": int(x), "y": int(y), "dx": float(dx), "dy": float(dy)}
+    except Exception as exc:
+        return {"ok": False, "method": "xsend-event", "error": str(exc)}
+    finally:
+        try:
+            lib.XCloseDisplay(dpy)
+        except Exception:
+            pass
+
+
+def xsend_motion(
+    window_id: int,
+    *,
+    x: int,
+    y: int,
+    state: int = 0,
+    display_name: str | None = None,
+) -> dict[str, Any]:
+    """Send a synthetic MotionNotify event directly to a window via XSendEvent."""
+    g = _xopen_lib(display_name)
+    if g is None:
+        return {"ok": False, "method": "xsend-event", "error": "libX11/XOpenDisplay unavailable"}
+    lib, dpy = g
+    try:
+        win = int(window_id, 0) if isinstance(window_id, str) else int(window_id)
+        ev = _XMotionEvent()
+        ev.type = 6  # MotionNotify
+        ev.serial = 0
+        ev.send_event = 1
+        ev.display = dpy
+        ev.window = win
+        ev.root = 0
+        ev.subwindow = 0
+        ev.time = 0
+        ev.x = int(x)
+        ev.y = int(y)
+        ev.x_root = int(x)
+        ev.y_root = int(y)
+        ev.state = int(state)
+        ev.is_hint = b"\x00"
+        ev.same_screen = 1
+        u = _XEvent()
+        u.xmotion = ev
+        ok = _xsend_event(lib, dpy, win, u, (1 << 6) | ((1 << 8) if (int(state) & (1 << 8)) else 0))
+        lib.XFlush(dpy)
+        return {"ok": bool(ok), "method": "xsend-event", "window": win, "x": int(x), "y": int(y)}
+    except Exception as exc:
+        return {"ok": False, "method": "xsend-event", "error": str(exc)}
+    finally:
+        try:
+            lib.XCloseDisplay(dpy)
+        except Exception:
+            pass
+
+
+def xsend_drag(
+    window_id: int,
+    *,
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    button: int = 1,
+    steps: int = 8,
+    display_name: str | None = None,
+) -> dict[str, Any]:
+    """Send a synthetic press-motion-release drag directly to a window."""
+    g = _xopen_lib(display_name)
+    if g is None:
+        return {"ok": False, "method": "xsend-event", "error": "libX11/XOpenDisplay unavailable"}
+    lib, dpy = g
+    try:
+        win = int(window_id, 0) if isinstance(window_id, str) else int(window_id)
+        state = 1 << (7 + int(button))  # Button1Mask..Button5Mask
+        ok = _send_button(lib, dpy, win, int(x1), int(y1), int(button), True, 0)
+        n = max(1, int(steps))
+        for i in range(1, n + 1):
+            t = i / n
+            mx = int(round(x1 + (x2 - x1) * t))
+            my = int(round(y1 + (y2 - y1) * t))
+            ev = _XMotionEvent()
+            ev.type = 6
             ev.send_event = 1
             ev.display = dpy
             ev.window = win
-            ev.root = 0
-            ev.subwindow = 0
-            ev.time = 0
-            ev.x = int(x)
-            ev.y = int(y)
-            ev.x_root = int(x)
-            ev.y_root = int(y)
-            ev.state = 0
-            ev.button = int(button)
+            ev.x = mx
+            ev.y = my
+            ev.x_root = mx
+            ev.y_root = my
+            ev.state = state
             ev.same_screen = 1
-            ev_u = _XEvent()
-            ev_u.xbutton = ev
-            rc = lib.XSendEvent(dpy, win, 1, button_mask | (1 << 11), ctypes.byref(ev_u))
-            ok = ok and bool(rc)
+            u = _XEvent()
+            u.xmotion = ev
+            ok = _xsend_event(lib, dpy, win, u, 0) and ok
+            time.sleep(0.005)
+        ok = _send_button(lib, dpy, win, int(x2), int(y2), int(button), False, state) and ok
         lib.XFlush(dpy)
-        lib.XCloseDisplay(dpy)
-        return {"ok": ok, "method": "xsend-event", "window": win, "x": int(x), "y": int(y), "button": int(button)}
+        return {"ok": bool(ok), "method": "xsend-event", "window": win, "from": [int(x1), int(y1)], "to": [int(x2), int(y2)], "button": int(button)}
     except Exception as exc:
         return {"ok": False, "method": "xsend-event", "error": str(exc)}
+    finally:
+        try:
+            lib.XCloseDisplay(dpy)
+        except Exception:
+            pass

@@ -10,6 +10,7 @@ import subprocess
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -17,9 +18,11 @@ from skydyve.a11y import ocr as ocr_mod
 from skydyve.a11y.snapshot import RefEntry, SnapshotManager
 from skydyve.a11y.tree import (
     WindowInfo,
+    delete_node_text,
     focus_window,
     get_dbus_a11y_status,
     grab_node_focus,
+    insert_node_text,
     invalidate_dbus_pid_cache,
     invoke_dbus_app_action,
     is_atspi_available,
@@ -29,17 +32,34 @@ from skydyve.a11y.tree import (
     list_windows,
     list_windows_and_app_count,
     mpris_control,
+    node_action_names,
+    node_is_editable,
+    node_supports_actions,
+    node_text_selection,
+    node_text_value,
     perform_node_action,
+    perform_node_action_verified,
+    probe_atspi_capabilities,
     resolve_window,
     scroll_node_into_view,
+    scroll_node_into_view_verified,
     select_node,
+    node_set_text_selection,
     set_node_text,
+    set_node_text_verified,
     set_node_value,
     window_action,
 )
 from skydyve.backends.base import BackendError, DesktopBackend
 from skydyve.backends.uinput import can_type_ascii
-from skydyve.backends.x11 import xsend_button_click
+from skydyve.backends.x11 import (
+    xsend_button_click,
+    xsend_drag,
+    xsend_key_combo,
+    xsend_motion,
+    xsend_scroll,
+    xsend_type_text,
+)
 from skydyve.browser_cdp import BrowserManager
 from skydyve.config import (
     DEFAULT_A11Y_ENV,
@@ -195,7 +215,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "description": (
             "Report Skydyve health: session type (wayland/x11), daemon state, AT-SPI2 & "
             "org.a11y.Status state, optional Tesseract OCR availability, portal/PipeWire "
-            "pairing status, active window (with /proc info), and nextStep."
+            "pairing status, active window (with /proc info), per-window background input "
+            "capabilities (atspiActions, editableText, cdp, xsend), idle-resume policy, and nextStep."
         ),
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
@@ -336,8 +357,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "click",
         "description": (
-            "Click a snapshot ref (e* uses AT-SPI2 action -> pointer -> focus+Enter; "
-            "o* clicks OCR box center) or explicit screen coordinates (x, y)."
+            "Click a snapshot ref or screen coordinates. Bound unfocused targets try focus-free "
+            "routes first (AT-SPI2 action -> per-tab CDP -> XSendEvent) and never raise/focus "
+            "implicitly; they return needsForeground or resume foreground only after the user is "
+            "idle for 10s when resumeWhenIdle:true is passed."
         ),
         "inputSchema": {
             "type": "object",
@@ -351,6 +374,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "pointer": {"type": "boolean", "default": False},
                 "workspace": {"type": "boolean", "default": False},
                 "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
+                "resumeWhenIdle": {"type": "boolean", "default": False, "description": "If focus-free input is impossible, wait for the user to be idle for 10s, then resume foreground input; abort/yield if the user returns."},
+                "requireBackground": {"type": "boolean", "default": False, "description": "Never fall through to explicit raise, idle resume, or foreground input; fail with needsForeground instead."},
+                "windowRelative": {"type": "boolean", "default": False, "description": "Treat x/y as window-relative coordinates."},
                 "raise": {"type": "boolean", "default": False, "description": "Explicitly allow raising/focusing the target (requires user permission under background policy)."},
             },
             "additionalProperties": False,
@@ -397,8 +423,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "fill",
         "description": (
-            "Set text inside an input ref (AT-SPI2 EditableText -> focus + Ctrl+A + type "
-            "or clipboard Ctrl+V paste when paste=true or text is long/multiline)."
+            "Set text inside an input ref. Background routes try AT-SPI2 EditableText -> CDP -> "
+            "XSendEvent; unfocused targets never get an implicit focus lease. Explicit foreground "
+            "requires raise:true or resumeWhenIdle:true after 10s user idle."
         ),
         "inputSchema": {
             "type": "object",
@@ -410,6 +437,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "clear": {"type": "boolean", "default": True},
                 "workspace": {"type": "boolean", "default": False},
                 "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
+                "resumeWhenIdle": {"type": "boolean", "default": False, "description": "If focus-free input is impossible, wait for the user to be idle for 10s, then resume foreground input; abort/yield if the user returns."},
+                "requireBackground": {"type": "boolean", "default": False, "description": "Never fall through to explicit raise, idle resume, or foreground input; fail with needsForeground instead."},
                 "raise": {"type": "boolean", "default": False, "description": "Explicitly allow raising/focusing the target (requires user permission under background policy)."},
             },
             "required": ["ref", "text"],
@@ -418,7 +447,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "type",
-        "description": "Type literal text into the focused control (or optional ref) using keyboard events or paste.",
+        "description": (
+            "Type literal text into an optional ref/window. Background routes try AT-SPI2 "
+            "EditableText -> CDP -> XSendEvent; unfocused targets never get an implicit focus lease."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -428,6 +460,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "paste": {"type": "boolean", "default": False},
                 "workspace": {"type": "boolean", "default": False},
                 "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
+                "resumeWhenIdle": {"type": "boolean", "default": False, "description": "If focus-free input is impossible, wait for the user to be idle for 10s, then resume foreground input; abort/yield if the user returns."},
+                "requireBackground": {"type": "boolean", "default": False, "description": "Never fall through to explicit raise, idle resume, or foreground input; fail with needsForeground instead."},
                 "raise": {"type": "boolean", "default": False, "description": "Explicitly allow raising/focusing the target (requires user permission under background policy)."},
             },
             "required": ["text"],
@@ -436,7 +470,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "press",
-        "description": "Press a key or shortcut combo such as 'Return', 'Escape', 'Control+C', 'Alt+Tab', or 'Super'.",
+        "description": (
+            "Press a key or shortcut combo such as 'Return', 'Escape', 'Control+C', 'Alt+Tab', or 'Super'. "
+            "Bound unfocused targets try CDP/XSendEvent focus-free routes before needsForeground."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -445,6 +482,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "window": {"type": "string"},
                 "workspace": {"type": "boolean", "default": False},
                 "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
+                "resumeWhenIdle": {"type": "boolean", "default": False, "description": "If focus-free input is impossible, wait for the user to be idle for 10s, then resume foreground input; abort/yield if the user returns."},
+                "requireBackground": {"type": "boolean", "default": False, "description": "Never fall through to explicit raise, idle resume, or foreground input; fail with needsForeground instead."},
                 "raise": {"type": "boolean", "default": False, "description": "Explicitly allow raising/focusing the target (requires user permission under background policy)."},
             },
             "required": ["combo"],
@@ -453,7 +492,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "hover",
-        "description": "Move the pointer to a ref (with known coordinates) or explicit screen coordinates.",
+        "description": (
+            "Move the pointer to a ref or screen coordinates. Bound targets try CDP/XSendEvent "
+            "hover without moving the real pointer; occluded targets never get real-pointer moves."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -463,13 +505,20 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "window": {"type": "string"},
                 "workspace": {"type": "boolean", "default": False},
                 "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
+                "resumeWhenIdle": {"type": "boolean", "default": False, "description": "If focus-free input is impossible, wait for the user to be idle for 10s, then resume foreground input; abort/yield if the user returns."},
+                "requireBackground": {"type": "boolean", "default": False, "description": "Never fall through to explicit raise, idle resume, or foreground input; fail with needsForeground instead."},
+                "windowRelative": {"type": "boolean", "default": False, "description": "Treat x/y as window-relative coordinates."},
+                "raise": {"type": "boolean", "default": False, "description": "Explicitly allow raising/focusing the target (requires user permission under background policy)."},
             },
             "additionalProperties": False,
         },
     },
     {
         "name": "drag",
-        "description": "Drag with the mouse from (x1, y1) or fromRef to (x2, y2) or toRef.",
+        "description": (
+            "Drag from (x1, y1)/fromRef to (x2, y2)/toRef. Bound targets try CDP/XSendEvent "
+            "first; occluded targets never get real-pointer drags."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -483,13 +532,20 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "button": {"type": "string", "enum": ["left", "right", "middle"], "default": "left"},
                 "workspace": {"type": "boolean", "default": False},
                 "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
+                "resumeWhenIdle": {"type": "boolean", "default": False, "description": "If focus-free input is impossible, wait for the user to be idle for 10s, then resume foreground input; abort/yield if the user returns."},
+                "requireBackground": {"type": "boolean", "default": False, "description": "Never fall through to explicit raise, idle resume, or foreground input; fail with needsForeground instead."},
+                "windowRelative": {"type": "boolean", "default": False, "description": "Treat x1/y1/x2/y2 as window-relative coordinates."},
+                "raise": {"type": "boolean", "default": False, "description": "Explicitly allow raising/focusing the target (requires user permission under background policy)."},
             },
             "additionalProperties": False,
         },
     },
     {
         "name": "scroll",
-        "description": "Scroll horizontally (dx) or vertically (dy) at optional ref or screen coordinates. With ref and dx=dy=0, uses background-safe AT-SPI2 scroll_to.",
+        "description": (
+            "Scroll horizontally (dx) or vertically (dy) at optional ref or screen coordinates. "
+            "Background routes try AT-SPI2 scroll_to -> CDP -> XSendEvent wheel without stealing focus."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -501,7 +557,61 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "window": {"type": "string"},
                 "workspace": {"type": "boolean", "default": False},
                 "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
+                "resumeWhenIdle": {"type": "boolean", "default": False, "description": "If focus-free input is impossible, wait for the user to be idle for 10s, then resume foreground input; abort/yield if the user returns."},
+                "requireBackground": {"type": "boolean", "default": False, "description": "Never fall through to explicit raise, idle resume, or foreground input; fail with needsForeground instead."},
+                "windowRelative": {"type": "boolean", "default": False, "description": "Treat x/y as window-relative coordinates."},
+                "raise": {"type": "boolean", "default": False, "description": "Explicitly allow raising/focusing the target (requires user permission under background policy)."},
             },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "window_input",
+        "description": (
+            "Focus-free target-directed input on a bound/explicit window and optional snapshot ref. "
+            "Actions: click, fill, type, press, scroll, drag, hover, invoke. Tries AT-SPI2 semantic "
+            "operations -> per-tab CDP -> XSendEvent without raising/focusing the target, moving the "
+            "real pointer, or touching the clipboard. Returns {ok, method, backgroundSafe, "
+            "focusPreserved, targetFocusedByUser, verified, window}; impossible targets return "
+            "{ok:false, needsForeground:true, reason, capabilities:{atspiActions, editableText, cdp, xsend}} "
+            "with idleResume guidance (retry with resumeWhenIdle:true to wait for 10s user idle). "
+            "Coordinates x/y/x1/y1/x2/y2 are window-relative unless windowRelative:false."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["click", "fill", "type", "press", "scroll", "drag", "hover", "invoke"],
+                },
+                "window": {"type": "string", "description": "Optional explicit target window (id/app/title)."},
+                "ref": {"type": "string", "description": "Optional snapshot ref or browser DOM ref."},
+                "selector": {"type": "string", "description": "Optional CSS selector for CDP browser targets."},
+                "text": {"type": "string"},
+                "combo": {"type": "string"},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "x1": {"type": "number"},
+                "y1": {"type": "number"},
+                "x2": {"type": "number"},
+                "y2": {"type": "number"},
+                "fromRef": {"type": "string"},
+                "toRef": {"type": "string"},
+                "dx": {"type": "number", "default": 0},
+                "dy": {"type": "number", "default": 0},
+                "button": {"type": "string", "enum": ["left", "right", "middle"], "default": "left"},
+                "double": {"type": "boolean", "default": False},
+                "clear": {"type": "boolean", "default": True},
+                "paste": {"type": "boolean", "default": False},
+                "pointer": {"type": "boolean", "default": False},
+                "windowRelative": {"type": "boolean", "default": True},
+                "requireBackground": {"type": "boolean", "default": False, "description": "Fail with needsForeground instead of using explicit raise or idle resume."},
+                "resumeWhenIdle": {"type": "boolean", "default": False, "description": "If focus-free input is impossible, wait for 10s user idle then resume foreground input; abort if the user returns."},
+                "raise": {"type": "boolean", "default": False, "description": "Explicitly allow raising/focusing the target (requires user permission)."},
+                "workspace": {"type": "boolean", "default": False},
+                "force": {"type": "boolean", "default": False},
+            },
+            "required": ["action"],
             "additionalProperties": False,
         },
     },
@@ -596,21 +706,42 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "memory",
         "description": (
             "Read or update Skydyve's persistent session memory and rolling redacted action "
-            "history (current task, launched windows, last tab, recent tool actions)."
+            "history, isolated per agent/session/run via MCP _meta or SKYDYVE_AGENT/SESSION/RUN. "
+            "Supports current task, launched windows, origin window, refocus, complete_task, and contexts."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["summary", "list", "set_task", "clear", "target", "set_target", "clear_target"],
+                    "enum": [
+                        "summary",
+                        "list",
+                        "set_task",
+                        "clear",
+                        "target",
+                        "set_target",
+                        "clear_target",
+                        "contexts",
+                        "set_origin",
+                        "clear_origin",
+                        "refocus",
+                        "complete_task",
+                    ],
                     "default": "summary",
                 },
                 "limit": {"type": "integer", "default": 15},
                 "tool": {"type": "string", "description": "Optional tool name filter for action='list'."},
-                "window": {"type": "string", "description": "Optional window filter or active window reference."},
+                "window": {"type": "string", "description": "Optional window filter, target, or origin window reference."},
                 "task": {"type": "string", "description": "Task description for action='set_task'."},
-                "note": {"type": "string", "description": "Short progress note to append for action='set_task'."},
+                "note": {"type": "string", "description": "Short progress note to append for action='set_task' or complete_task."},
+                "refocus": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "For complete_task: attempt to refocus the origin window (false to skip). Only focuses under raise:true or resumeWhenIdle:true policy.",
+                },
+                "raise": {"type": "boolean", "default": False, "description": "Explicitly allow raising/focusing the origin window (requires user permission)."},
+                "resumeWhenIdle": {"type": "boolean", "default": False, "description": "After 10s of user idle, focus the origin window; abort/yield if the user returns."},
             },
             "additionalProperties": False,
         },
@@ -769,6 +900,7 @@ class SkydyveEngine:
     _EFFECT_TOOLS = frozenset(
         {
             "click",
+            "window_input",
             "move",
             "mouse_button",
             "fill",
@@ -860,6 +992,7 @@ class SkydyveEngine:
         self._handoff_lock = threading.Lock()
         self._window_pids: dict[str, int] = {}
         self._window_cache: dict[str, Any] = {}
+        self._atspi_cap_cache: dict[str, tuple[float, dict[str, bool]]] = {}
         self._known_window_ids: set[str] = set()
         self._watch_tokens: list[str] = []
         self._watch_targets: dict[str, str] = {}
@@ -984,8 +1117,56 @@ class SkydyveEngine:
         return f"{entry.name} {entry.role}"
 
     # ------------------------------------------------------------------ dispatch
-    def dispatch(self, tool_name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
+    @staticmethod
+    def _context_meta(meta: dict[str, Any] | None, args: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Resolve per-agent/session/run context metadata from RPC meta, args, or env."""
+        out: dict[str, Any] = {}
+        sources: list[Any] = [meta]
+        if isinstance(args, dict):
+            sources.append(args.get("meta"))
+            sources.append(args.get("_meta"))
+        for src in sources:
+            if not isinstance(src, dict):
+                continue
+            for key in ("agent", "session", "run"):
+                val = src.get(key)
+                if val is not None and str(val).strip():
+                    out[key] = str(val).strip()
+        if not out and isinstance(args, dict):
+            for key in ("agent", "session", "run"):
+                val = args.get(key)
+                if isinstance(val, str) and val.strip():
+                    out[key] = val.strip()
+        env_keys = (("agent", "SKYDYVE_AGENT"), ("session", "SKYDYVE_SESSION"), ("run", "SKYDYVE_RUN"))
+        for key, env_name in env_keys:
+            if key not in out:
+                val = os.environ.get(env_name)
+                if val and val.strip():
+                    out[key] = val.strip()
+        if not out:
+            combined = os.environ.get("SKYDYVE_CONTEXT")
+            if combined and combined.strip():
+                parts = combined.strip().split(":")
+                for key, val in zip(("agent", "session", "run"), parts):
+                    if val.strip():
+                        out[key] = val.strip()
+        return out or None
+
+    def dispatch(
+        self,
+        tool_name: str,
+        args: dict[str, Any] | None = None,
+        *,
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         params = args or {}
+        ctx_meta = self._context_meta(meta, params)
+        if ctx_meta:
+            with self.memory.context(ctx_meta):
+                return self._dispatch_impl(tool_name, params)
+        return self._dispatch_impl(tool_name, params)
+
+    def _dispatch_impl(self, tool_name: str, params: dict[str, Any]) -> dict[str, Any]:
         name = tool_name.replace("-", "_")
         handlers = {
             "status": self._tool_status,
@@ -1005,6 +1186,7 @@ class SkydyveEngine:
             "hover": self._tool_hover,
             "drag": self._tool_drag,
             "scroll": self._tool_scroll,
+            "window_input": self._tool_window_input,
             "context": self._tool_context,
             "system": self._tool_system,
             "wait_for": self._tool_wait_for,
@@ -1201,6 +1383,7 @@ class SkydyveEngine:
                 # Workspace input is isolated and never user focus on the host desktop.
                 win.active = False
                 win.focused = False
+                win.hidden_workspace = True
                 out.append(win)
         return out
 
@@ -1219,12 +1402,13 @@ class SkydyveEngine:
             "occluded": bool(d.get("occluded", False)),
             "wmId": d.get("wmId", d.get("wm_id")),
             "pid": d.get("pid"),
+            "hiddenWorkspace": bool(d.get("hiddenWorkspace", d.get("hidden_workspace", False))),
             "gone": bool(d.get("gone", False)),
         }
 
     def _window_echo(self, window: Any, *, gone: bool = False) -> dict[str, Any]:
         if window is None:
-            return {"id": None, "app": None, "title": None, "focusedByUser": False, "stackIndex": None, "occluded": False, "gone": gone}
+            return {"id": None, "app": None, "title": None, "focusedByUser": False, "stackIndex": None, "occluded": False, "hiddenWorkspace": False, "gone": gone}
         out = self._win_threshold(window)
         if gone:
             out["gone"] = True
@@ -1234,20 +1418,38 @@ class SkydyveEngine:
         win = self._window_cache.get(str(entry.window_id))
         if win is not None:
             return self._window_echo(win)
+        # Never trust snapshot-time window_active: report unknown focus as unfocused.
         return {
             "id": entry.window_id,
             "app": "",
             "title": "",
-            "focusedByUser": bool(entry.window_active),
+            "focusedByUser": False,
             "stackIndex": None,
-            "occluded": not bool(entry.window_active),
+            "occluded": True,
             "wmId": None,
             "pid": None,
+            "hiddenWorkspace": False,
             "gone": False,
         }
 
     def _cached_window_for_entry(self, entry: RefEntry) -> Any:
         return self._window_cache.get(str(entry.window_id))
+
+    def _live_window_for_entry(self, entry: RefEntry) -> Any:
+        """Resolve the live window for a snapshot ref (focus state is never snapshot-stale)."""
+        wid = str(entry.window_id)
+        try:
+            wins = self._list_windows()
+        except Exception:
+            wins = []
+        live = resolve_window(wid, wins) if wins else None
+        if live is not None:
+            self._window_cache[wid] = live
+            pid = getattr(live, "pid", None)
+            if pid:
+                self._window_pids[wid] = int(pid)
+            return live
+        return self._window_cache.get(wid)
 
     def _candidates(self, wins: list[Any], limit: int = 20) -> list[dict[str, Any]]:
         out = []
@@ -1392,6 +1594,141 @@ class SkydyveEngine:
             return {}
 
     # ------------------------------------------------------------------ input ladder helpers
+    _CAPABILITY_KEYS = ("atspiActions", "editableText", "cdp", "xsend")
+
+    def _empty_capabilities(self) -> dict[str, bool]:
+        return {k: False for k in self._CAPABILITY_KEYS}
+
+    def _cdp_pages_once(self) -> list[dict[str, Any]] | None:
+        """Return currently attached CDP page targets once (None when CDP unavailable)."""
+        browser = self.browser
+        if browser is None:
+            return None
+        try:
+            raw = getattr(browser, "_raw_pages", None)
+            if callable(raw):
+                pages = raw()
+                if isinstance(pages, list):
+                    return [p for p in pages if isinstance(p, dict)]
+                return []
+            status = getattr(browser, "status", None)
+            if callable(status):
+                st = status()
+                if not isinstance(st, dict) or not st.get("connected", st.get("ok", False)):
+                    return None
+                pages = st.get("pages") or []
+                return [p for p in pages if isinstance(p, dict)]
+        except Exception:
+            return None
+        return None
+
+    @staticmethod
+    def _match_cdp_tab(win: Any, pages: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+        if win is None or not pages:
+            return None
+        title = str(getattr(win, "title", "") or "").strip().lower()
+        if title:
+            for p in pages:
+                pt = str(p.get("title") or "").strip().lower()
+                if pt and (title in pt or pt in title):
+                    return p
+            for p in pages:
+                pu = str(p.get("url") or "").lower()
+                if title and title in pu:
+                    return p
+        browser_like = is_chromium_or_electron(
+            str(getattr(win, "app", "") or ""),
+            str(getattr(win, "exe", "") or ""),
+            str(getattr(win, "cmdline", "") or ""),
+        )
+        if browser_like and len(pages) == 1:
+            return pages[0]
+        return None
+
+    def _probe_window_atspi_caps(self, win: Any, *, ttl_seconds: float = 5.0) -> dict[str, bool]:
+        """Bounded cached AT-SPI capability probe for window-level reporting."""
+        key = str(getattr(win, "id", None) or getattr(win, "wm_id", None) or id(win))
+        now = time.monotonic()
+        cached = self._atspi_cap_cache.get(key)
+        if cached is not None and now - cached[0] < ttl_seconds:
+            return dict(cached[1])
+        frame = getattr(win, "accessible", None)
+        try:
+            probed = probe_atspi_capabilities(frame)
+        except Exception:
+            probed = {"actions": False, "editable": False}
+        self._atspi_cap_cache[key] = (now, probed)
+        if len(self._atspi_cap_cache) > 200:
+            cutoff = now - ttl_seconds
+            self._atspi_cap_cache = {
+                k: v for k, v in self._atspi_cap_cache.items() if v[0] >= cutoff
+            }
+        return dict(probed)
+
+    def _capabilities_for_window(
+        self,
+        win: Any = None,
+        entry: RefEntry | None = None,
+        *,
+        pages: list[dict[str, Any]] | None = None,
+        window_data: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, bool], dict[str, Any] | None]:
+        caps = self._empty_capabilities()
+        if entry is not None and entry.kind == "atspi" and entry.accessible is not None:
+            caps["atspiActions"] = bool(node_supports_actions(entry.accessible))
+            caps["editableText"] = bool(node_is_editable(entry.accessible))
+        elif win is not None and getattr(win, "accessible", None) is not None:
+            acaps = self._probe_window_atspi_caps(win)
+            caps["atspiActions"] = bool(acaps.get("actions"))
+            caps["editableText"] = bool(acaps.get("editable"))
+        data = window_data
+        if data is None and win is not None:
+            try:
+                data = win.to_dict() if hasattr(win, "to_dict") else dict(win)
+            except Exception:
+                data = None
+        tab: dict[str, Any] | None = None
+        if pages:
+            if win is not None:
+                tab = self._match_cdp_tab(win, pages)
+            elif isinstance(data, dict):
+                # Match stack/target dicts that lack the WindowInfo wrapper.
+                title = str(data.get("title") or "").strip().lower()
+                if title:
+                    for p in pages:
+                        pt = str(p.get("title") or "").strip().lower()
+                        if pt and (title in pt or pt in title):
+                            tab = p
+                            break
+                    if tab is None:
+                        for p in pages:
+                            if title in str(p.get("url") or "").lower():
+                                tab = p
+                                break
+                if tab is None and len(pages) == 1:
+                    app_hint = f"{data.get('app', '')} {data.get('cmdline', '')}"
+                    if is_chromium_or_electron(app_hint):
+                        tab = pages[0]
+        if tab is not None:
+            caps["cdp"] = True
+        if win is not None:
+            caps["xsend"] = bool(self._can_xsend(win))
+        elif isinstance(data, dict):
+            caps["xsend"] = bool(self._can_xsend_data(data))
+        return caps, tab
+
+    def _window_echo_with_caps(
+        self,
+        win: Any,
+        *,
+        pages: list[dict[str, Any]] | None = None,
+        entry: RefEntry | None = None,
+    ) -> dict[str, Any]:
+        echo = self._window_echo(win)
+        caps, _tab = self._capabilities_for_window(win, entry, pages=pages)
+        echo["capabilities"] = caps
+        return echo
+
     def _needs_foreground(
         self,
         action: str,
@@ -1400,14 +1737,40 @@ class SkydyveEngine:
         *,
         ref: str | None = None,
         extra: dict[str, Any] | None = None,
+        capabilities: dict[str, bool] | None = None,
     ) -> dict[str, Any]:
+        caps = self._empty_capabilities()
+        if isinstance(capabilities, dict):
+            for k in self._CAPABILITY_KEYS:
+                if k in capabilities:
+                    caps[k] = bool(capabilities[k])
+        try:
+            active, idle_ms = self.user_guard.is_user_active()
+        except Exception:
+            active, idle_ms = True, None
+        try:
+            idle_info = self.policy.idle_resume_info(idle_ms, user_active=active)
+        except Exception:
+            idle_info = {
+                "allowed": False,
+                "eligible": False,
+                "idleRequiredMs": self.policy.resume_foreground_idle_ms,
+                "maxWaitMs": self.policy.resume_foreground_max_wait_ms,
+            }
         out: dict[str, Any] = {
             "ok": False,
             "needsForeground": True,
             "action": action,
             "window": window,
             "reason": reason,
-            "hint": "use handoff or pass raise:true with user permission",
+            "capabilities": caps,
+            "idleResume": idle_info,
+            "hint": (
+                "Retry with resumeWhenIdle:true to wait until the user is idle for "
+                f"{self.policy.resume_foreground_idle_ms}ms, use handoff, or pass raise:true "
+                "only with user permission. Native Wayland apps without AT-SPI actions/editable "
+                "text or CDP cannot receive focus-free input."
+            ),
         }
         if ref:
             out["ref"] = ref
@@ -1425,41 +1788,6 @@ class SkydyveEngine:
             pass
         return None
 
-    def _try_acquire_lease(
-        self,
-        win: Any,
-        action: str,
-        echo: dict[str, Any],
-        *,
-        ref: str | None = None,
-    ) -> tuple[Any | None, dict[str, Any] | None]:
-        wm_id = getattr(win, "wm_id", None) if win is not None else None
-        if not wm_id:
-            return None, self._needs_foreground(
-                action,
-                echo,
-                "target has no window-manager id for a keyboard focus lease",
-                ref=ref,
-            )
-        previous = self._focus_previous_wm_id()
-        try:
-            grant = self.focus_lease.acquire(str(wm_id), previous=previous)
-            return grant, None
-        except LeaseDenied as exc:
-            extra: dict[str, Any] = {"leaseDenied": exc.code}
-            if exc.code == "user_active":
-                extra["yieldedToUser"] = True
-            return None, self._needs_foreground(action, echo, str(exc), ref=ref, extra=extra)
-
-    def _lease_aborted(self, action: str, echo: dict[str, Any], *, ref: str | None = None) -> dict[str, Any]:
-        return self._needs_foreground(
-            action,
-            echo,
-            "user activity detected or lease expired mid-sequence; aborted",
-            ref=ref,
-            extra={"yieldedToUser": True, "leaseAborted": True},
-        )
-
     def _release_lease(self, grant: Any) -> None:
         try:
             self.focus_lease.release(grant)
@@ -1472,11 +1800,23 @@ class SkydyveEngine:
         except Exception:
             return False
 
+    def _can_xsend_data(self, data: dict[str, Any] | None) -> bool:
+        if not isinstance(data, dict) or not data.get("wmId"):
+            return False
+        provider = str(data.get("wmProvider") or data.get("provider") or "")
+        if provider not in ("x11_ewmh", "x11", "workspace:x11_ewmh"):
+            return False
+        try:
+            int(str(data.get("wmId")), 0)
+            return True
+        except (TypeError, ValueError):
+            return False
+
     def _can_xsend(self, win: Any) -> bool:
         if win is None or not getattr(win, "wm_id", None):
             return False
         provider = str(getattr(win, "wm_provider", "") or "")
-        if provider not in ("x11_ewmh", "x11"):
+        if provider not in ("x11_ewmh", "x11", "workspace:x11_ewmh"):
             return False
         try:
             int(str(win.wm_id), 0)
@@ -1484,11 +1824,23 @@ class SkydyveEngine:
         except (TypeError, ValueError):
             return False
 
+    def _xsend_display(self, win: Any, use_ws: bool = False) -> str | None:
+        if use_ws and self.workspace.is_running():
+            return getattr(self.workspace, "display", None)
+        return None
+
     @staticmethod
     def _entry_window_relative(entry: RefEntry, win: Any) -> tuple[int, int] | None:
         if entry.cx is None or entry.cy is None:
+            try:
+                entry.ensure_extents()
+            except Exception:
+                pass
+        if entry.cx is None or entry.cy is None:
             return None
-        ext = entry.window_extents or getattr(win, "extents", None)
+        ext = getattr(win, "extents", None) if win is not None else None
+        if not ext:
+            ext = entry.window_extents
         if not ext:
             return None
         wx, wy, ww, wh = ext
@@ -1498,29 +1850,947 @@ class SkydyveEngine:
             return None
         return rel_x, rel_y
 
-    def _try_xsend_click(self, entry: RefEntry, win: Any, *, button: str, count: int) -> dict[str, Any] | None:
-        if not self._can_xsend(win):
-            return None
-        rel = self._entry_window_relative(entry, win)
-        if rel is None:
-            return None
+    def _relative_point(
+        self,
+        args: dict[str, Any],
+        entry: RefEntry | None,
+        win: Any,
+        *,
+        default_center: bool = False,
+    ) -> tuple[int, int] | None:
+        """Resolve a window-relative point from a ref entry, window-relative x/y, or screen x/y."""
+        if entry is not None:
+            rel = self._entry_window_relative(entry, win)
+            if rel is not None:
+                return rel
+        x = args.get("x")
+        y = args.get("y")
+        if x is not None and y is not None:
+            window_relative = args.get("windowRelative")
+            if window_relative is None:
+                window_relative = bool(args.get("_windowRelativeDefault", False))
+            if window_relative:
+                return int(round(float(x))), int(round(float(y)))
+            ext = getattr(win, "extents", None) if win is not None else None
+            if not ext and entry is not None:
+                ext = entry.window_extents
+            if ext:
+                return int(round(float(x) - ext[0])), int(round(float(y) - ext[1]))
+            return int(round(float(x))), int(round(float(y)))
+        if default_center:
+            ext = getattr(win, "extents", None) if win is not None else None
+            if ext and ext[2] and ext[3]:
+                return int(ext[2] // 2), int(ext[3] // 2)
+            return 0, 0
+        return None
+
+    def _xsend_click(self, win: Any, rel: tuple[int, int], *, button: str, count: int, use_ws: bool) -> dict[str, Any] | None:
         button_num = {"left": 1, "middle": 2, "right": 3}.get(button.lower(), 1)
+        display = self._xsend_display(win, use_ws)
         res: dict[str, Any] | None = None
         for _ in range(max(1, count)):
-            res = xsend_button_click(int(str(win.wm_id), 0), rel[0], rel[1], button=button_num)
+            res = xsend_button_click(int(str(win.wm_id), 0), rel[0], rel[1], button=button_num, display_name=display)
             if not res.get("ok"):
                 return None
-        return {
+        return res
+
+    # ------------------------------------------------------------------ focus-free input router
+    def _bg_success(
+        self,
+        action: str,
+        method: str,
+        echo: dict[str, Any] | None,
+        *,
+        verified: bool,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        out: dict[str, Any] = {
             "ok": True,
-            "method": "xsend-event",
+            "action": action,
+            "method": method,
             "backgroundSafe": True,
-            "workspace": False,
-            "ref": entry.ref,
-            "x": entry.cx,
-            "y": entry.cy,
+            "focusPreserved": True,
+            "targetFocusedByUser": bool((echo or {}).get("focusedByUser")),
+            "verified": bool(verified),
+            "window": echo,
+        }
+        out.update(extra)
+        return out
+
+    @staticmethod
+    def _observe_node(node: Any) -> Any:
+        if node is None:
+            return None
+        try:
+            text = node_text_value(node)
+        except Exception:
+            text = None
+        try:
+            sel = node_text_selection(node)
+        except Exception:
+            sel = None
+        return (text, sel)
+
+    def _try_cdp_background(
+        self,
+        action: str,
+        args: dict[str, Any],
+        *,
+        entry: RefEntry | None,
+        win: Any,
+        echo: dict[str, Any] | None,
+        tab: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        if tab is None:
+            return None
+        tab_id = str(tab.get("id") or "") or None
+        if not tab_id:
+            return None
+        ref_arg = args.get("ref")
+        selector = args.get("selector")
+        # Only treat a ref as a DOM ref when it is not a desktop snapshot ref.
+        dom_ref = str(ref_arg) if (ref_arg and entry is None) else None
+        window_rel = bool(args.get("windowRelative", args.get("_windowRelativeDefault", False)))
+        x = args.get("x")
+        y = args.get("y")
+        button = str(args.get("button") or "left")
+        double = bool(args.get("double", False))
+        browser = self.browser
+
+        def checked(r: Any) -> dict[str, Any] | None:
+            if not isinstance(r, dict) or r.get("ok") is False:
+                return None
+            return r
+
+        try:
+            if action in ("click", "invoke"):
+                if dom_ref or selector:
+                    r = checked(browser.click(
+                        ref=dom_ref,
+                        selector=selector,
+                        tab_id=tab_id,
+                        button=button,
+                        double=double,
+                    ))
+                    if r is None:
+                        return None
+                    return self._bg_success(
+                        action,
+                        str(r.get("method") or "cdp-mouse"),
+                        echo,
+                        verified=bool(r.get("verified", True)),
+                        tab=r.get("tab") or tab,
+                        focusEmulated=bool(r.get("focusEmulated", False)),
+                        ref=(dom_ref or ref_arg),
+                    )
+                if window_rel and x is not None and y is not None:
+                    r = checked(browser.click(
+                        x=float(x),
+                        y=float(y),
+                        tab_id=tab_id,
+                        button=button,
+                        double=double,
+                    ))
+                    if r is None:
+                        return None
+                    return self._bg_success(
+                        action,
+                        str(r.get("method") or "cdp-mouse"),
+                        echo,
+                        verified=bool(r.get("verified", True)),
+                        tab=r.get("tab") or tab,
+                        focusEmulated=bool(r.get("focusEmulated", False)),
+                    )
+                return None
+            if action == "fill":
+                if not (dom_ref or selector):
+                    return None
+                r = checked(browser.fill(
+                    ref=dom_ref,
+                    selector=selector,
+                    text=str(args.get("text") or ""),
+                    clear=bool(args.get("clear", True)),
+                    tab_id=tab_id,
+                ))
+                if r is None:
+                    return None
+                return self._bg_success(
+                    "fill",
+                    str(r.get("method") or "cdp-fill"),
+                    echo,
+                    verified=bool(r.get("verified", True)),
+                    tab=r.get("tab") or tab,
+                    focusEmulated=bool(r.get("focusEmulated", False)),
+                    ref=(dom_ref or ref_arg),
+                )
+            if action == "type":
+                text = str(args.get("text") or "")
+                if dom_ref or selector:
+                    r = checked(browser.fill(ref=dom_ref, selector=selector, text=text, clear=False, tab_id=tab_id))
+                    if r is None:
+                        return None
+                    return self._bg_success(
+                        "type",
+                        "cdp-type",
+                        echo,
+                        verified=bool(r.get("verified", True)),
+                        tab=r.get("tab") or tab,
+                        focusEmulated=bool(r.get("focusEmulated", False)),
+                        length=len(text),
+                    )
+                insert = getattr(browser, "insert_text", None)
+                if callable(insert):
+                    r = checked(insert(text, tab_id=tab_id))
+                    if r is None:
+                        return None
+                    return self._bg_success(
+                        "type",
+                        str(r.get("method") or "cdp-input-text"),
+                        echo,
+                        verified=bool(r.get("verified", True)),
+                        tab=r.get("tab") or tab,
+                        focusEmulated=bool(r.get("focusEmulated", False)),
+                        length=len(text),
+                    )
+                return None
+            if action == "press":
+                combo = str(args.get("combo") or "")
+                if not combo:
+                    return None
+                r = checked(browser.press(combo, tab_id=tab_id))
+                if r is None:
+                    return None
+                return self._bg_success(
+                    "press",
+                    str(r.get("method") or "cdp-key"),
+                    echo,
+                    verified=bool(r.get("verified", True)),
+                    combo=combo,
+                    tab=r.get("tab") or tab,
+                    focusEmulated=bool(r.get("focusEmulated", False)),
+                )
+            if action == "scroll":
+                dx = float(args.get("dx", 0) or 0)
+                dy = float(args.get("dy", 0) or 0)
+                kwargs: dict[str, Any] = {"dx": dx, "dy": dy, "tab_id": tab_id}
+                if dom_ref or selector:
+                    kwargs["ref"] = dom_ref
+                    kwargs["selector"] = selector
+                elif window_rel and x is not None and y is not None:
+                    kwargs["x"] = float(x)
+                    kwargs["y"] = float(y)
+                r = checked(browser.scroll(**kwargs))
+                if r is None:
+                    return None
+                return self._bg_success(
+                    "scroll",
+                    str(r.get("method") or "cdp-scroll"),
+                    echo,
+                    verified=bool(r.get("verified", True)),
+                    dx=dx,
+                    dy=dy,
+                    tab=r.get("tab") or tab,
+                    position=r.get("position"),
+                    focusEmulated=bool(r.get("focusEmulated", False)),
+                )
+            if action == "hover":
+                kwargs = {"tab_id": tab_id}
+                if dom_ref or selector:
+                    kwargs["ref"] = dom_ref
+                    kwargs["selector"] = selector
+                elif window_rel and x is not None and y is not None:
+                    kwargs["x"] = float(x)
+                    kwargs["y"] = float(y)
+                else:
+                    return None
+                r = checked(browser.hover(**kwargs))
+                if r is None:
+                    return None
+                return self._bg_success(
+                    "hover",
+                    str(r.get("method") or "cdp-hover"),
+                    echo,
+                    verified=bool(r.get("verified", True)),
+                    tab=r.get("tab") or tab,
+                    x=r.get("x"),
+                    y=r.get("y"),
+                    focusEmulated=bool(r.get("focusEmulated", False)),
+                )
+            if action == "drag":
+                kwargs = {"button": button, "tab_id": tab_id}
+                from_ref = args.get("fromRef")
+                to_ref = args.get("toRef")
+                if selector and from_ref:
+                    kwargs["from_ref"] = str(from_ref)
+                    kwargs["to_selector"] = selector
+                elif dom_ref and to_ref:
+                    kwargs["from_selector"] = str(dom_ref)
+                    kwargs["to_ref"] = str(to_ref)
+                elif window_rel:
+                    vals = [args.get(k) for k in ("x1", "y1", "x2", "y2")]
+                    if all(v is not None for v in vals):
+                        kwargs["x1"], kwargs["y1"], kwargs["x2"], kwargs["y2"] = [float(v) for v in vals]
+                    else:
+                        return None
+                else:
+                    return None
+                r = checked(browser.drag(**kwargs))
+                if r is None:
+                    return None
+                return self._bg_success(
+                    "drag",
+                    str(r.get("method") or "cdp-drag"),
+                    echo,
+                    verified=bool(r.get("verified", True)),
+                    tab=r.get("tab") or tab,
+                    **{"from": r.get("from"), "to": r.get("to")},
+                    focusEmulated=bool(r.get("focusEmulated", False)),
+                )
+        except Exception:
+            return None
+        return None
+
+    def _try_xsend_background(
+        self,
+        action: str,
+        args: dict[str, Any],
+        *,
+        entry: RefEntry | None,
+        win: Any,
+        echo: dict[str, Any] | None,
+        use_ws: bool,
+    ) -> dict[str, Any] | None:
+        if win is None or not self._can_xsend(win):
+            return None
+        try:
+            wid = int(str(win.wm_id), 0)
+        except (TypeError, ValueError):
+            return None
+        display = self._xsend_display(win, use_ws)
+        ref_id = entry.ref if entry is not None else args.get("ref")
+        accessible = entry.accessible if entry is not None and entry.kind == "atspi" else None
+        button = str(args.get("button") or "left")
+        button_num = {"left": 1, "middle": 2, "right": 3}.get(button.lower(), 1)
+        count = 2 if args.get("double") else 1
+
+        def deliver(
+            method: str,
+            verified: bool,
+            r: dict[str, Any] | None = None,
+            **extra: Any,
+        ) -> dict[str, Any]:
+            extra.setdefault("delivered", bool((r or {}).get("ok", True)))
+            if ref_id:
+                extra.setdefault("ref", ref_id)
+            return self._bg_success(action, method, echo, verified=verified, **extra)
+
+        if action in ("click", "invoke"):
+            rel = self._relative_point(args, entry, win)
+            if rel is None:
+                return None
+            before = self._observe_node(accessible)
+            r = self._xsend_click(win, rel, button=button, count=count, use_ws=use_ws)
+            if r is None:
+                return None
+            after = self._observe_node(accessible)
+            verified = bool(accessible is not None and before != after)
+            return deliver("xsend-event", verified, r, x=rel[0], y=rel[1], button=button, compatibility=True)
+        if action in ("fill", "type"):
+            text = str(args.get("text") or "")
+            if action == "fill":
+                rel = self._relative_point(args, entry, win)
+                if rel is None:
+                    return None
+                r = self._xsend_click(win, rel, button="left", count=1, use_ws=use_ws)
+                if r is None:
+                    return None
+                if bool(args.get("clear", True)):
+                    r = xsend_key_combo(wid, "Control+a", display_name=display)
+                    if not r.get("ok"):
+                        return None
+            else:
+                rel = self._relative_point(args, entry, win)
+                if entry is not None and entry.kind == "ocr" and rel is None:
+                    return None
+            existing = node_text_value(accessible, redact_password=False) if accessible is not None else None
+            r = xsend_type_text(wid, text, display_name=display)
+            if not r.get("ok"):
+                return None
+            verified = False
+            note = "xsend-event-delivered; verify effect with snapshot/context"
+            if accessible is not None and existing is not None:
+                expected = text if (action == "fill" and bool(args.get("clear", True))) else (existing + text)
+                actual = node_text_value(accessible, redact_password=False)
+                role = str(getattr(entry, "role", "") or "").lower()
+                if actual is not None and "password" not in role:
+                    verified = actual == expected
+                    note = "readback-verified" if verified else "readback-mismatch"
+                else:
+                    note = "readback-unavailable"
+            extra: dict[str, Any] = {"length": len(text)}
+            if rel is not None:
+                extra["x"], extra["y"] = rel
+            return deliver("xsend-event", verified, r, note=note, compatibility=True, **extra)
+        if action == "press":
+            combo = str(args.get("combo") or "")
+            if not combo:
+                return None
+            before = self._observe_node(accessible)
+            r = xsend_key_combo(wid, combo, display_name=display)
+            if not r.get("ok"):
+                return None
+            after = self._observe_node(accessible)
+            verified = bool(accessible is not None and before != after)
+            return deliver("xsend-event", verified, r, combo=combo, compatibility=True)
+        if action == "scroll":
+            rel = self._relative_point(args, entry, win, default_center=True)
+            if rel is None:
+                return None
+            before = self._observe_node(accessible)
+            r = xsend_scroll(
+                wid,
+                x=rel[0],
+                y=rel[1],
+                dx=float(args.get("dx", 0) or 0),
+                dy=float(args.get("dy", 0) or 0),
+                display_name=display,
+            )
+            if not r.get("ok"):
+                return None
+            after = self._observe_node(accessible)
+            verified = bool(accessible is not None and before != after)
+            return deliver(
+                "xsend-event",
+                verified,
+                r,
+                x=rel[0],
+                y=rel[1],
+                dx=float(args.get("dx", 0) or 0),
+                dy=float(args.get("dy", 0) or 0),
+                compatibility=True,
+            )
+        if action == "hover":
+            rel = self._relative_point(args, entry, win, default_center=True)
+            if rel is None:
+                return None
+            r = xsend_motion(wid, x=rel[0], y=rel[1], display_name=display)
+            if not r.get("ok"):
+                return None
+            return deliver("xsend-event", False, r, x=rel[0], y=rel[1], compatibility=True)
+        if action == "drag":
+            from_ref = args.get("fromRef")
+            to_ref = args.get("toRef")
+            from_entry = entry if entry is not None and (from_ref is None or str(from_ref) == entry.ref) else None
+            to_entry = entry if entry is not None and (to_ref is None or str(to_ref) == entry.ref) else None
+            if from_ref is not None or to_ref is not None:
+                try:
+                    if from_ref is not None:
+                        from_entry = self.snapshots.lookup_ref(str(from_ref), args.get("window")) or from_entry
+                    if to_ref is not None:
+                        to_entry = self.snapshots.lookup_ref(str(to_ref), args.get("window")) or to_entry
+                except Exception:
+                    pass
+            p1 = self._relative_point(
+                {"x": args.get("x1"), "y": args.get("y1"), "windowRelative": args.get("windowRelative"), "_windowRelativeDefault": args.get("_windowRelativeDefault", False)},
+                from_entry,
+                win,
+            )
+            p2 = self._relative_point(
+                {"x": args.get("x2"), "y": args.get("y2"), "windowRelative": args.get("windowRelative"), "_windowRelativeDefault": args.get("_windowRelativeDefault", False)},
+                to_entry,
+                win,
+            )
+            if p1 is None or p2 is None:
+                return None
+            r = xsend_drag(
+                wid,
+                x1=p1[0],
+                y1=p1[1],
+                x2=p2[0],
+                y2=p2[1],
+                button=button_num,
+                display_name=display,
+            )
+            if not r.get("ok"):
+                return None
+            return deliver(
+                "xsend-event",
+                False,
+                r,
+                **{"from": list(p1), "to": list(p2), "button": button, "compatibility": True},
+            )
+        return None
+
+    def _try_background_input(
+        self,
+        action: str,
+        args: dict[str, Any],
+        *,
+        entry: RefEntry | None,
+        win: Any,
+        echo: dict[str, Any] | None,
+        use_ws: bool,
+        backend: DesktopBackend,
+        capabilities: dict[str, bool],
+        tab: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        """Attempt focus-free target-directed routes in priority order: AT-SPI -> CDP -> XSendEvent."""
+        caps = capabilities or self._empty_capabilities()
+        accessible = entry.accessible if entry is not None and entry.kind == "atspi" else None
+        force_pointer = bool(args.get("pointer", False))
+        button = str(args.get("button") or "left")
+        count = 2 if args.get("double") else 1
+        ref_id = entry.ref if entry is not None else args.get("ref")
+
+        # 1) AT-SPI2 semantic actions / editable text / selection / scroll (zero focus/pointer)
+        if accessible is not None and not force_pointer:
+            if action in ("click", "invoke") and button == "left" and count == 1 and caps.get("atspiActions"):
+                verified = perform_node_action_verified(accessible)
+                if verified.get("ok"):
+                    return self._bg_success(
+                        action,
+                        "atspi-action",
+                        echo,
+                        verified=bool(verified.get("verified", True)),
+                        actionName=verified.get("action"),
+                        ref=ref_id,
+                    )
+            if action == "fill" and caps.get("editableText") and not args.get("paste"):
+                r = set_node_text_verified(
+                    accessible,
+                    str(args.get("text") or ""),
+                    clear=bool(args.get("clear", True)),
+                )
+                if r.get("ok"):
+                    return self._bg_success(
+                        action,
+                        "atspi-editable-text",
+                        echo,
+                        verified=bool(r.get("verified", False)),
+                        ref=ref_id,
+                        length=len(str(args.get("text") or "")),
+                        note=r.get("reason") or ("readback-verified" if r.get("verified") else None),
+                    )
+            if action == "type" and caps.get("editableText"):
+                r = set_node_text_verified(accessible, str(args.get("text") or ""), clear=False)
+                if r.get("ok"):
+                    return self._bg_success(
+                        action,
+                        "atspi-editable-text",
+                        echo,
+                        verified=bool(r.get("verified", False)),
+                        ref=ref_id,
+                        length=len(str(args.get("text") or "")),
+                        note=r.get("reason") or ("readback-verified" if r.get("verified") else None),
+                    )
+            if action == "scroll" and float(args.get("dx", 0) or 0) == 0.0 and float(args.get("dy", 0) or 0) == 0.0:
+                r = scroll_node_into_view_verified(accessible)
+                if r.get("ok"):
+                    return self._bg_success(
+                        action,
+                        "atspi-scroll-to",
+                        echo,
+                        verified=bool(r.get("verified", False)),
+                        ref=ref_id,
+                    )
+
+        # 2) Per-tab CDP input (never activates tabs/windows; focus emulation only)
+        cdp = self._try_cdp_background(action, args, entry=entry, win=win, echo=echo, tab=tab)
+        if cdp is not None:
+            return cdp
+
+        # 3) X11/XWayland XSendEvent compatibility route (window-relative synthetic events)
+        xres = self._try_xsend_background(action, args, entry=entry, win=win, echo=echo, use_ws=use_ws)
+        if xres is not None:
+            return xres
+        return None
+
+    def _target_foreground(self, win: Any, entry: RefEntry | None = None) -> bool:
+        """Whether a real-pointer/foreground operation can run on an already focused visible target."""
+        if win is None:
+            return False
+        if getattr(win, "hidden_workspace", False):
+            return False
+        focused = getattr(win, "focused", None)
+        if focused is None:
+            focused = getattr(win, "active", False)
+        return bool(focused) and not bool(getattr(win, "occluded", False)) and not bool(getattr(win, "minimized", False))
+
+    def _wait_for_idle_resume(self, win: Any, echo: dict[str, Any], action: str, args: dict[str, Any]) -> dict[str, Any] | None:
+        if not self.policy.allows_idle_resume(args):
+            return None
+        required = self.policy.resume_foreground_idle_ms
+        max_wait_s = self.policy.resume_foreground_max_wait_ms / 1000.0
+        try:
+            ready, idle_ms, active = self.user_guard.wait_until_idle(
+                required,
+                timeout_seconds=max_wait_s,
+                poll_seconds=0.1,
+            )
+        except Exception:
+            return {"ready": False, "idleMs": None, "userActive": True, "aborted": False}
+        if ready and not active:
+            try:
+                active2, idle2 = self.user_guard.is_user_active()
+            except Exception:
+                active2, idle2 = True, idle_ms
+            if active2 or (idle2 is not None and idle2 < required):
+                return {"ready": False, "idleMs": idle2, "userActive": True, "aborted": True}
+            return {"ready": True, "idleMs": idle_ms, "userActive": False, "aborted": False}
+        return {
+            "ready": False,
+            "idleMs": idle_ms,
+            "userActive": bool(active),
+            "aborted": bool(active),
         }
 
-    def _focus_window_explicit(self, win: Any, echo: dict[str, Any], *, action: str) -> dict[str, Any] | None:
+    def _execute_foreground(
+        self,
+        action: str,
+        args: dict[str, Any],
+        *,
+        entry: RefEntry | None,
+        win: Any,
+        echo: dict[str, Any] | None,
+        use_ws: bool,
+        backend: DesktopBackend,
+        explicit: bool,
+        idle_resume: bool = False,
+        capabilities: dict[str, bool] | None = None,
+        ref_id: str | None = None,
+        lease: Any | None = None,
+    ) -> dict[str, Any]:
+        """Run foreground input (explicit raise, idle-resumed, active target, or hidden workspace)."""
+        caps = capabilities or self._empty_capabilities()
+        force = bool(args.get("force", False))
+        button = str(args.get("button") or "left")
+        count = 2 if args.get("double") else 1
+        echo = echo or {}
+        if not use_ws:
+            if explicit:
+                self._guard_if_foreground(False, force=False)
+            else:
+                self._guard_if_foreground(False, force=force)
+
+        def fg_point(xv: Any, yv: Any) -> tuple[float, float]:
+            fx, fy = float(xv), float(yv)
+            window_rel = args.get("windowRelative")
+            if window_rel is None:
+                window_rel = bool(args.get("_windowRelativeDefault", False))
+            if window_rel and not use_ws:
+                ext = getattr(win, "extents", None) if win is not None else None
+                if ext:
+                    return fx + ext[0], fy + ext[1]
+            return fx, fy
+
+        def lease_ok() -> bool:
+            if lease is None:
+                return True
+            return self._lease_valid(lease)
+
+        def aborted() -> dict[str, Any]:
+            return self._needs_foreground(
+                action,
+                echo,
+                "user activity detected during foreground sequence; aborted",
+                capabilities=caps,
+                ref=ref_id,
+                extra={"yieldedToUser": True, "leaseAborted": True},
+            )
+
+        def done(method: str, verified: bool = True, **extra: Any) -> dict[str, Any]:
+            out: dict[str, Any] = {
+                "ok": True,
+                "action": action,
+                "method": method,
+                "backgroundSafe": bool(use_ws),
+                "focusPreserved": bool(use_ws) or not explicit,
+                "targetFocusedByUser": bool(echo.get("focusedByUser")) if not use_ws else False,
+                "verified": bool(verified),
+            }
+            if use_ws:
+                out["workspace"] = True
+            if echo:
+                out["window"] = echo
+            if explicit and not use_ws:
+                out["explicitRaise"] = True
+            if idle_resume:
+                out["idleResume"] = True
+                out["backgroundSafe"] = False
+                out["focusPreserved"] = False
+            if ref_id:
+                out["ref"] = ref_id
+            out.update(extra)
+            return out
+
+        if action in ("click", "invoke"):
+            if entry is not None:
+                if entry.kind == "ocr":
+                    if entry.cx is None or entry.cy is None:
+                        raise ValueError("OCR ref has no coordinates.")
+                    if not lease_ok():
+                        return aborted()
+                    backend.pointer_click(entry.cx, entry.cy, button=button, count=count)
+                    self._mark_if_foreground(use_ws)
+                    return done("ocr-pointer", True, x=entry.cx, y=entry.cy)
+                if entry.accessible is not None and button == "left" and count == 1:
+                    if not lease_ok():
+                        return aborted()
+                    grab_node_focus(entry.accessible, allow_raise=True)
+                    if not lease_ok():
+                        return aborted()
+                    if action == "click":
+                        backend.key_combo("Return")
+                        self._mark_if_foreground(use_ws)
+                        return done("focus+return", True)
+                    r = perform_node_action_verified(entry.accessible)
+                    return done("focus+action", bool(r.get("verified", r.get("ok"))), actionName=r.get("action"))
+                if entry.cx is not None and entry.cy is not None:
+                    if not lease_ok():
+                        return aborted()
+                    backend.pointer_click(entry.cx, entry.cy, button=button, count=count)
+                    self._mark_if_foreground(use_ws)
+                    return done("pointer", True, x=entry.cx, y=entry.cy)
+                return self._needs_foreground(action, echo, "no actionable AT-SPI or coordinates for foreground click", ref=ref_id, capabilities=caps)
+            x = args.get("x")
+            y = args.get("y")
+            if x is not None and y is not None:
+                ptx, pty = fg_point(x, y)
+                backend.pointer_click(ptx, pty, button=button, count=count)
+                self._mark_if_foreground(use_ws)
+                return done("pointer", True, x=ptx, y=pty)
+            return self._needs_foreground(action, echo, "no ref or coordinates for click", ref=ref_id, capabilities=caps)
+        if action == "fill":
+            text = str(args.get("text") or "")
+            clear = bool(args.get("clear", True))
+            paste = bool(args.get("paste", False))
+            if entry is not None:
+                if entry.kind == "ocr" and entry.cx is not None and entry.cy is not None:
+                    backend.pointer_click(entry.cx, entry.cy, button="left", count=1)
+                elif entry.accessible is not None:
+                    if not grab_node_focus(entry.accessible, allow_raise=True):
+                        if entry.cx is not None and entry.cy is not None:
+                            backend.pointer_click(entry.cx, entry.cy, button="left", count=1)
+                        else:
+                            perform_node_action(entry.accessible)
+            time.sleep(0.05)
+            if clear:
+                backend.key_combo("Control+a")
+                time.sleep(0.03)
+            if not lease_ok():
+                return aborted()
+            mode = self._enter_text(text, paste=paste, backend=backend, use_ws=use_ws)
+            if not lease_ok():
+                return aborted()
+            return done(f"{'idle-resume' if idle_resume else 'focus+' if explicit else 'pointer+'}{mode}", False)
+        if action == "type":
+            text = str(args.get("text") or "")
+            paste = bool(args.get("paste", False))
+            if entry is not None:
+                if entry.kind == "ocr" and entry.cx is not None and entry.cy is not None:
+                    backend.pointer_click(entry.cx, entry.cy)
+                elif entry.accessible is not None:
+                    grab_node_focus(entry.accessible, allow_raise=True)
+                time.sleep(0.05)
+            if not lease_ok():
+                return aborted()
+            mode = self._enter_text(text, paste=paste, backend=backend, use_ws=use_ws)
+            if not lease_ok():
+                return aborted()
+            return done(f"{'idle-resume+' if idle_resume else ''}{mode}", False, length=len(text))
+        if action == "press":
+            combo = str(args.get("combo") or "")
+            if entry is not None and entry.accessible is not None:
+                grab_node_focus(entry.accessible, allow_raise=True)
+                time.sleep(0.04)
+            if not lease_ok():
+                return aborted()
+            backend.key_combo(combo)
+            self._mark_if_foreground(use_ws)
+            if not lease_ok():
+                return aborted()
+            return done("key-combo", False, combo=combo)
+        if action == "hover":
+            if entry is not None:
+                if not self._entry_has_valid_global_coords(entry, backend=backend):
+                    raise ValueError(
+                        f"Ref {ref_id!r} has no reliable global screen coordinates on this session. "
+                        "Use OCR refs from a visible target or explicit x/y coordinates."
+                    )
+                ptx, pty = float(entry.cx), float(entry.cy)
+            else:
+                x, y = args.get("x"), args.get("y")
+                if x is None or y is None:
+                    raise ValueError("Provide ref or x/y for hover.")
+                ptx, pty = fg_point(x, y)
+            backend.pointer_move(ptx, pty)
+            self._mark_if_foreground(use_ws)
+            return done("pointer", True, x=ptx, y=pty)
+        if action == "drag":
+            pts: list[tuple[float, float]] = []
+            for rk, xk, yk, allow_entry_ref in (
+                ("fromRef", "x1", "y1", True),
+                ("toRef", "x2", "y2", False),
+            ):
+                rid = args.get(rk)
+                if not rid and allow_entry_ref and ref_id and entry is not None:
+                    rid = ref_id
+                if rid:
+                    e = self.snapshots.lookup_ref(str(rid), args.get("window"))
+                    if e is None or not self._entry_has_valid_global_coords(e, backend=backend):
+                        raise ValueError(f"Ref {rid!r} has no reliable global screen coordinates.")
+                    # Ref coordinates are already global screen coordinates.
+                    pts.append((float(e.cx), float(e.cy)))
+                else:
+                    xv, yv = args.get(xk), args.get(yk)
+                    if xv is None or yv is None:
+                        raise ValueError("Provide fromRef/toRef or x1,y1 and x2,y2 coordinates.")
+                    pts.append(fg_point(xv, yv))
+            (x1, y1), (x2, y2) = pts[0], pts[1]
+            backend.pointer_drag(x1, y1, x2, y2, button=button)
+            self._mark_if_foreground(use_ws)
+            return done("pointer-drag", True, **{"from": [x1, y1], "to": [x2, y2], "button": button})
+        if action == "scroll":
+            dx = float(args.get("dx", 0) or 0)
+            dy = float(args.get("dy", 0) or 0)
+            x = args.get("x")
+            y = args.get("y")
+            ptx = pty = None
+            if entry is not None:
+                if not self._entry_has_valid_global_coords(entry, backend=backend):
+                    raise ValueError(f"Ref {ref_id!r} has no reliable global screen coordinates.")
+                ptx, pty = float(entry.cx), float(entry.cy)
+            elif x is not None and y is not None:
+                ptx, pty = fg_point(x, y)
+            backend.pointer_scroll(dx=dx, dy=dy, x=ptx, y=pty)
+            self._mark_if_foreground(use_ws)
+            return done("pointer-scroll", True, dx=dx, dy=dy)
+        if action == "move":
+            x = args.get("x")
+            y = args.get("y")
+            if x is not None and y is not None:
+                backend.pointer_move(float(x), float(y))
+            elif args.get("dx") is not None or args.get("dy") is not None:
+                backend.pointer_move_relative(float(args.get("dx") or 0.0), float(args.get("dy") or 0.0))
+            elif entry is not None and self._entry_has_valid_global_coords(entry, backend=backend):
+                backend.pointer_move(float(entry.cx), float(entry.cy))
+            if args.get("smooth"):
+                backend.pointer_move_smooth(float(x or 0), float(y or 0), steps=int(args.get("steps", 12)), duration_ms=int(args.get("durationMs", 180)))
+            self._mark_if_foreground(use_ws)
+            return done("move-smooth" if args.get("smooth") else "move", True)
+        return self._needs_foreground(action, echo, f"unsupported foreground action: {action}", ref=ref_id, capabilities=caps)
+
+    def _maybe_idle_resume(
+        self,
+        action: str,
+        args: dict[str, Any],
+        *,
+        entry: RefEntry | None,
+        win: Any,
+        echo: dict[str, Any] | None,
+        use_ws: bool,
+        backend: DesktopBackend,
+        capabilities: dict[str, bool],
+        ref_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        if use_ws or not self.policy.allows_idle_resume(args):
+            return None
+        wait = self._wait_for_idle_resume(win, echo or {}, action, args)
+        if wait is None:
+            return None
+        if not wait.get("ready"):
+            extra: dict[str, Any] = {"idleResume": wait}
+            if wait.get("aborted") or wait.get("userActive"):
+                extra["yieldedToUser"] = True
+            reason = (
+                "user returned during idle-resume wait; aborted"
+                if wait.get("aborted")
+                else "user did not remain idle long enough to resume foreground work"
+            )
+            return self._needs_foreground(action, echo, reason, ref=ref_id, capabilities=capabilities, extra=extra)
+        lease = None
+        wm_id = getattr(win, "wm_id", None) if win is not None else None
+        if wm_id:
+            try:
+                lease = self.focus_lease.acquire(str(wm_id), previous=self._focus_previous_wm_id())
+            except LeaseDenied as exc:
+                if exc.code == "user_active":
+                    return self._needs_foreground(
+                        action,
+                        echo,
+                        "user became active before idle-resume focus; yielded",
+                        ref=ref_id,
+                        capabilities=capabilities,
+                        extra={"yieldedToUser": True, "leaseDenied": exc.code},
+                    )
+                lease = None
+            except Exception:
+                lease = None
+        if lease is None:
+            try:
+                refusal = self._focus_window_explicit(win, echo or {}, action=action, capabilities=capabilities)
+            except UserActiveError as exc:
+                aborted_wait = dict(wait) if isinstance(wait, dict) else {}
+                aborted_wait["aborted"] = True
+                aborted_wait["userActive"] = True
+                return self._needs_foreground(
+                    action,
+                    echo,
+                    str(exc) or "user became active before idle-resume focus; yielded",
+                    ref=ref_id,
+                    capabilities=capabilities,
+                    extra={"yieldedToUser": True, "idleResume": aborted_wait},
+                )
+            if refusal is not None:
+                if isinstance(refusal, dict) and "capabilities" not in refusal:
+                    refusal["capabilities"] = dict(capabilities or {})
+                return refusal
+        try:
+            try:
+                res = self._execute_foreground(
+                    action,
+                    args,
+                    entry=entry,
+                    win=win,
+                    echo=echo,
+                    use_ws=False,
+                    backend=backend,
+                    explicit=True,
+                    idle_resume=True,
+                    capabilities=capabilities,
+                    ref_id=ref_id,
+                    lease=lease,
+                )
+            except UserActiveError as exc:
+                aborted_wait = dict(wait) if isinstance(wait, dict) else {}
+                aborted_wait["aborted"] = True
+                aborted_wait["userActive"] = True
+                return self._needs_foreground(
+                    action,
+                    echo,
+                    str(exc) or "user became active during idle-resumed input; yielded",
+                    ref=ref_id,
+                    capabilities=capabilities,
+                    extra={"yieldedToUser": True, "idleResume": aborted_wait},
+                )
+            if isinstance(res, dict) and res.get("yieldedToUser") and isinstance(wait, dict):
+                aborted_wait = dict(wait)
+                aborted_wait["aborted"] = True
+                aborted_wait["userActive"] = True
+                res["idleResume"] = aborted_wait
+            return res
+        finally:
+            if lease is not None:
+                self._release_lease(lease)
+
+    def _focus_window_explicit(
+        self,
+        win: Any,
+        echo: dict[str, Any],
+        *,
+        action: str,
+        capabilities: dict[str, bool] | None = None,
+    ) -> dict[str, Any] | None:
         """Focus/raise a window because the caller explicitly allowed it."""
         try:
             self._guard_if_foreground(False, False)
@@ -1536,7 +2806,13 @@ class SkydyveEngine:
         if not ok and win is not None:
             ok = window_action(win, "focus", session_type=self.backend.session_type, allow_raise=True)
         if not ok:
-            return self._needs_foreground(action, echo, "could not raise/focus target explicitly", extra={"focusFailed": True})
+            return self._needs_foreground(
+                action,
+                echo,
+                "could not raise/focus target explicitly",
+                capabilities=capabilities,
+                extra={"focusFailed": True},
+            )
         if wm_id:
             self._release_watches_for(str(wm_id))
         self._mark_if_foreground(False)
@@ -1564,6 +2840,7 @@ class SkydyveEngine:
     def _tool_status(self, _args: dict[str, Any]) -> dict[str, Any]:
         bstatus = self.backend.status()
         wins, apps_count = self._enumerate_windows()
+        pages = self._cdp_pages_once()
         active = next((w for w in wins if getattr(w, "focused", False) or getattr(w, "active", False)), None)
         ocr_ok = ocr_mod.is_available()
         dbus_a11y = get_dbus_a11y_status()
@@ -1589,6 +2866,32 @@ class SkydyveEngine:
             target = self.memory.get_target()
         except Exception:
             target = None
+        if isinstance(target, dict) and target.get("id"):
+            live_target = resolve_window(str(target.get("id")), wins)
+            if live_target is not None:
+                echo = self._window_echo_with_caps(live_target, pages=pages)
+                merged_target = {**live_target.to_dict(), **echo}
+                merged_target["boundBy"] = target.get("boundBy")
+                if target.get("boundAt"):
+                    merged_target["boundAt"] = target.get("boundAt")
+                target = merged_target
+            else:
+                target = {**target, "gone": True, "focusedByUser": False}
+        active_window: dict[str, Any] | None = None
+        if active is not None:
+            active_window = active.to_dict()
+            active_window["capabilities"] = self._capabilities_for_window(active, pages=pages)[0]
+        try:
+            u_status = self.user_guard.status()
+            idle_ms_now = u_status.get("idleMs")
+            user_active_now = bool(u_status.get("userActive"))
+        except Exception:
+            idle_ms_now = None
+            user_active_now = True
+        try:
+            idle_info = self.policy.idle_resume_info(idle_ms_now, user_active=user_active_now)
+        except Exception:
+            idle_info = {"allowed": False, "eligible": False}
         session_type = detect_session_type()
         bridge = wm_status.get("bridge") if isinstance(wm_status, dict) else None
         bridge_connected = bool(isinstance(bridge, dict) and bridge.get("connected"))
@@ -1617,6 +2920,15 @@ class SkydyveEngine:
                 "lagMs": ctx_status.get("lagMs"),
             },
             "focusLease": self.focus_lease.status(),
+            "backgroundInput": {
+                "routes": ["atspi", "cdp", "xsend"],
+                "nativeWaylandLimit": (
+                    "Accessible apps and attached CDP tabs can receive focus-free input; native Wayland "
+                    "surfaces without AT-SPI actions/editable text or CDP cannot and report needsForeground "
+                    "with handoff, hidden-workspace, or idle-resume options."
+                ),
+                "idleResume": idle_info,
+            },
             "atspi": {
                 "available": is_atspi_available(),
                 "appsCount": apps_count,
@@ -1628,18 +2940,23 @@ class SkydyveEngine:
                 "engine": "tesseract" if ocr_ok else None,
             },
             "userPriority": self.user_guard.status(),
-            "activeWindow": active.to_dict() if active is not None else None,
+            "activeWindow": active_window,
             "nextStep": next_step,
         }
 
     def _tool_windows(self, args: dict[str, Any]) -> dict[str, Any]:
         action = str(args.get("action") or "list").lower()
         wins = self._list_windows()
+        pages = self._cdp_pages_once()
         if action == "list":
             ws_running = self.workspace.is_running()
             out = []
             for w in wins:
                 d = w.to_dict()
+                caps, tab = self._capabilities_for_window(w, pages=pages)
+                d["capabilities"] = caps
+                if tab is not None:
+                    d["cdpTab"] = {"id": tab.get("id"), "title": tab.get("title"), "url": tab.get("url")}
                 if ws_running:
                     d["inWorkspace"] = self.workspace.owns_pid(w.pid)
                 out.append(d)
@@ -1653,7 +2970,7 @@ class SkydyveEngine:
                     live = resolve_window(str(tgt.get("id")), wins)
                     if live is None:
                         return self._gone_result(tgt)
-                    echo = self._window_echo(live)
+                    echo = self._window_echo_with_caps(live, pages=pages)
                     return {"ok": True, "action": "target", "target": echo, "window": echo, "boundBy": tgt.get("boundBy")}
                 return self._needs_target(wins)
             win = resolve_window(str(query), wins)
@@ -1669,7 +2986,7 @@ class SkydyveEngine:
                     "candidates": self._candidates(wins),
                 }
             target = self._bind_target(win, by="windows")
-            echo = self._window_echo(win)
+            echo = self._window_echo_with_caps(win, pages=pages)
             return {
                 "ok": True,
                 "action": "target",
@@ -2202,169 +3519,492 @@ class SkydyveEngine:
         return False
 
     # ------------------------------------------------------------------ input ladder
+    # ------------------------------------------------------------------ target-directed input pipeline
+    @staticmethod
+    def _origin_candidate(wins: list[Any]) -> Any | None:
+        env_q = os.environ.get("SKYDYVE_AGENT_WINDOW")
+        chosen = resolve_window(env_q.strip(), wins) if env_q and env_q.strip() else None
+        if chosen is None:
+            for w in wins:
+                if getattr(w, "hidden_workspace", False):
+                    continue
+                if getattr(w, "focused", False) or getattr(w, "active", False):
+                    return w
+        return chosen
+
+    def _capture_origin(self, wins: list[Any], *, force: bool = False) -> None:
+        """Record the agent's own window once per session/run for post-task refocus."""
+        try:
+            if not wins or (self.memory.get_origin() and not force):
+                return
+            chosen = self._origin_candidate(wins)
+            if chosen is not None:
+                self.memory.set_origin(chosen.to_dict(), auto=True)
+        except Exception:
+            pass
+
+    def _refocus_origin(self, args: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Focus back the window where the agent runs, only under explicit raise or idle-resume policy."""
+        a = args if isinstance(args, dict) else {}
+        wins = self._list_windows()
+        origin = self.memory.get_origin()
+        live: Any = None
+        if isinstance(origin, dict) and origin.get("id"):
+            live = resolve_window(str(origin.get("id")), wins)
+        if live is None:
+            live = self._origin_candidate(wins)
+            if live is not None:
+                origin = self.memory.set_origin(live.to_dict(), auto=True)
+        if live is None:
+            return {
+                "ok": False,
+                "attempted": True,
+                "done": False,
+                "reason": "no origin window recorded or resolved",
+                "hint": (
+                    "Set SKYDYVE_AGENT_WINDOW to the agent window, or call "
+                    "memory {action:'set_origin', window:'...'} while it is visible."
+                ),
+            }
+        pages = self._cdp_pages_once()
+        echo = self._window_echo_with_caps(live, pages=pages)
+        if self._target_foreground(live):
+            return {
+                "ok": True,
+                "attempted": True,
+                "done": True,
+                "method": "already-focused",
+                "backgroundSafe": True,
+                "focusPreserved": True,
+                "targetFocusedByUser": True,
+                "verified": True,
+                "window": echo,
+                "originWindow": origin,
+            }
+        if self.policy.allows_explicit_raise(a):
+            try:
+                refusal = self._focus_window_explicit(live, echo, action="refocus")
+            except UserActiveError as exc:
+                return {
+                    "ok": False,
+                    "attempted": True,
+                    "done": False,
+                    "yieldedToUser": True,
+                    "reason": str(exc),
+                    "window": echo,
+                }
+            if refusal is not None:
+                return {
+                    "ok": False,
+                    "attempted": True,
+                    "done": False,
+                    "reason": refusal.get("reason") or "could not focus origin window",
+                    "refusal": refusal,
+                    "window": echo,
+                }
+            return {
+                "ok": True,
+                "attempted": True,
+                "done": True,
+                "method": "explicit-raise",
+                "backgroundSafe": False,
+                "focusPreserved": False,
+                "explicitRaise": True,
+                "verified": True,
+                "window": echo,
+                "originWindow": origin,
+            }
+        if self.policy.allows_idle_resume(a):
+            wait = self._wait_for_idle_resume(live, echo, "refocus", a)
+            if not (isinstance(wait, dict) and wait.get("ready")):
+                out: dict[str, Any] = {
+                    "ok": False,
+                    "attempted": True,
+                    "done": False,
+                    "method": "idle-resume",
+                    "idleResume": wait,
+                    "reason": "user did not remain idle for the required interval; refocus aborted",
+                    "window": echo,
+                    "originWindow": origin,
+                }
+                if isinstance(wait, dict) and (wait.get("aborted") or wait.get("userActive")):
+                    out["yieldedToUser"] = True
+                return out
+            try:
+                refusal = self._focus_window_explicit(live, echo, action="refocus")
+            except UserActiveError as exc:
+                return {
+                    "ok": False,
+                    "attempted": True,
+                    "done": False,
+                    "yieldedToUser": True,
+                    "method": "idle-resume",
+                    "idleResume": wait,
+                    "reason": str(exc),
+                    "window": echo,
+                }
+            if refusal is not None:
+                return {
+                    "ok": False,
+                    "attempted": True,
+                    "done": False,
+                    "method": "idle-resume",
+                    "idleResume": wait,
+                    "reason": refusal.get("reason") or "could not focus origin window",
+                    "refusal": refusal,
+                    "window": echo,
+                }
+            return {
+                "ok": True,
+                "attempted": True,
+                "done": True,
+                "method": "idle-resume",
+                "backgroundSafe": False,
+                "focusPreserved": False,
+                "idleResume": wait,
+                "verified": True,
+                "window": echo,
+                "originWindow": origin,
+            }
+        try:
+            active, idle_ms = self.user_guard.is_user_active()
+            idle_info = self.policy.idle_resume_info(idle_ms, user_active=active)
+        except Exception:
+            idle_info = self.policy.idle_resume_info()
+        return {
+            "ok": False,
+            "attempted": True,
+            "done": False,
+            "needsForeground": True,
+            "reason": "refocus requires explicit raise:true or resumeWhenIdle:true",
+            "hint": (
+                "Retry with raise:true (only with user permission) or resumeWhenIdle:true to wait "
+                f"for {self.policy.resume_foreground_idle_ms}ms of user idle; never focus while the user is active."
+            ),
+            "idleResume": idle_info,
+            "window": echo,
+            "originWindow": origin,
+        }
+
+    def _prepare_target_input(
+        self,
+        action: str,
+        args: dict[str, Any],
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        ref_id = args.get("ref")
+        win_query = args.get("window")
+        entry: RefEntry | None = None
+        if ref_id:
+            entry = self.snapshots.lookup_ref(str(ref_id), win_query)
+            if (
+                entry is None
+                and not args.get("selector")
+                and not (win_query is not None and str(win_query).strip())
+            ):
+                target = self.memory.get_target()
+                if not isinstance(target, dict) or not target.get("id"):
+                    raise ValueError(f"Unknown ref: {ref_id!r}. Run snapshot first.")
+        win: Any = None
+        wins: list[Any] = []
+        if win_query is not None and str(win_query).strip():
+            wins = self._list_windows()
+            self._capture_origin(wins)
+            win = resolve_window(str(win_query), wins)
+            if win is None:
+                target = self.memory.get_target()
+                q = str(win_query).strip()
+                if isinstance(target, dict) and str(target.get("id")) == q:
+                    return None, self._gone_result(target)
+                return None, {
+                    "ok": False,
+                    "error": f"Window not found: {win_query!r}",
+                    "needsTarget": True,
+                    "candidates": self._candidates(wins),
+                }
+        elif entry is not None:
+            win = self._live_window_for_entry(entry)
+        else:
+            target = self.memory.get_target()
+            if not isinstance(target, dict) or not target.get("id"):
+                pages0 = self._cdp_pages_once()
+                if args.get("selector") and isinstance(pages0, list) and len(pages0) == 1:
+                    # Allow a selector-only window_input against one attached CDP page.
+                    win = None
+                else:
+                    wins = self._list_windows()
+                    self._capture_origin(wins)
+                    return None, self._needs_target(wins)
+            else:
+                wins = self._list_windows()
+                self._capture_origin(wins)
+                win = resolve_window(str(target.get("id")), wins)
+                if win is None:
+                    return None, self._gone_result(target)
+        if ref_id and entry is None and not args.get("selector"):
+            # A DOM ref without a desktop snapshot entry is valid only when a CDP tab resolves.
+            pages = self._cdp_pages_once()
+            tab_guess = self._match_cdp_tab(win, pages) if (win is not None and pages) else None
+            if tab_guess is None and not (pages and len(pages) == 1 and win is not None and is_chromium_or_electron(str(getattr(win, "app", "") or ""))):
+                raise ValueError(f"Unknown ref: {ref_id!r}. Run snapshot first.")
+        if win is not None:
+            wid = getattr(win, "id", None)
+            if wid:
+                self._window_cache[str(wid)] = win
+                pid = getattr(win, "pid", None)
+                if pid:
+                    self._window_pids[str(wid)] = int(pid)
+            self._set_effect_target(win)
+        use_ws = self._use_workspace(
+            args,
+            window_id=getattr(win, "id", None),
+            pid=getattr(win, "pid", None),
+        )
+        if win is not None and getattr(win, "hidden_workspace", False):
+            use_ws = True
+        pages = self._cdp_pages_once()
+        caps, tab = self._capabilities_for_window(win, entry, pages=pages)
+        if tab is None and self.browser is not None:
+            try:
+                if win is not None and is_chromium_or_electron(
+                    str(getattr(win, "app", "") or ""),
+                    str(getattr(win, "exe", "") or ""),
+                    str(getattr(win, "cmdline", "") or ""),
+                ):
+                    tab = self.browser.resolve_tab_for_window(
+                        title=str(getattr(win, "title", "") or ""),
+                        app=str(getattr(win, "app", "") or ""),
+                    )
+                elif args.get("selector") or (ref_id and entry is None):
+                    tab = self.browser.resolve_tab_for_window()
+            except Exception:
+                tab = None
+            if tab is not None:
+                caps["cdp"] = True
+        echo = self._window_echo(win) if win is not None else (self._entry_echo(entry) if entry is not None else None)
+        if echo is not None:
+            echo["capabilities"] = dict(caps)
+            try:
+                self.memory.note_window(echo)
+            except Exception:
+                pass
+        return {
+            "entry": entry,
+            "win": win,
+            "echo": echo,
+            "use_ws": use_ws,
+            "backend": self._select_backend(use_ws),
+            "capabilities": caps,
+            "tab": tab,
+            "ref_id": ref_id,
+        }, None
+
+    @staticmethod
+    def _occluded_reason(action: str, echo: dict[str, Any] | None) -> str:
+        if isinstance(echo, dict) and echo.get("minimized"):
+            return f"target window is minimized/unfocused; {action} needs foreground or a background-safe route"
+        verb = {
+            "click": "a real pointer click",
+            "invoke": "a real pointer click",
+            "fill": "a real keyboard/mouse sequence",
+            "type": "a real keyboard sequence",
+            "press": "a real keyboard sequence",
+            "scroll": "a real pointer scroll",
+            "hover": "moving the real pointer",
+            "drag": "a real pointer drag",
+        }.get(action, "foreground input")
+        if isinstance(echo, dict) and (echo.get("occluded") or not echo.get("focusedByUser")):
+            return (
+                f"target window is occluded/unfocused; {verb} would hit the foreground window "
+                "or steal focus, and no focus-free AT-SPI/CDP/XSendEvent route succeeded"
+            )
+        return f"target window is not foreground; {verb} requires foreground input or a background-safe route"
+
+    def _execute_untargeted(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Legacy focused-window keyboard input when no target/ref is supplied."""
+        use_ws = self._use_workspace(args)
+        backend = self._select_backend(use_ws)
+        self._guard_if_foreground(use_ws, force=bool(args.get("force", False)))
+        if action == "type":
+            text = str(args.get("text") or "")
+            mode = self._enter_text(
+                text,
+                paste=bool(args.get("paste", False)),
+                backend=backend,
+                use_ws=use_ws,
+            )
+            return {
+                "ok": True,
+                "action": "type",
+                "method": mode,
+                "backgroundSafe": use_ws,
+                "focusPreserved": bool(use_ws),
+                "workspace": use_ws,
+                "verified": False,
+                "length": len(text),
+            }
+        if action == "press":
+            combo = str(args.get("combo") or "")
+            backend.key_combo(combo)
+            self._mark_if_foreground(use_ws)
+            return {
+                "ok": True,
+                "action": "press",
+                "method": "key-combo",
+                "combo": combo,
+                "backgroundSafe": use_ws,
+                "focusPreserved": bool(use_ws),
+                "workspace": use_ws,
+                "verified": False,
+            }
+        raise ValueError(f"Unsupported untargeted action: {action!r}")
+
+    def _handle_target_input(
+        self,
+        action: str,
+        args: dict[str, Any],
+        *,
+        untargeted_ok: bool = False,
+    ) -> dict[str, Any]:
+        prep, err = self._prepare_target_input(action, args)
+        if err is not None:
+            if untargeted_ok and err.get("needsTarget"):
+                return self._execute_untargeted(action, args)
+            return err
+        assert prep is not None
+        entry = prep["entry"]
+        win = prep["win"]
+        echo = prep["echo"]
+        use_ws = prep["use_ws"]
+        backend = prep["backend"]
+        caps = prep["capabilities"]
+        tab = prep["tab"]
+        ref_id = prep["ref_id"]
+
+        force_pointer = bool(args.get("pointer", False))
+        require_bg = bool(args.get("requireBackground", False))
+
+        # 1) Target-directed focus-free routes in priority order: AT-SPI -> CDP -> XSendEvent
+        bg: dict[str, Any] | None = None
+        if not force_pointer and action != "move":
+            bg = self._try_background_input(
+                action,
+                args,
+                entry=entry,
+                win=win,
+                echo=echo,
+                use_ws=use_ws,
+                backend=backend,
+                capabilities=caps,
+                tab=tab,
+            )
+        if bg is not None:
+            if use_ws:
+                bg["workspace"] = True
+            return bg
+
+        # 2) requireBackground never falls through to focus/raise/idle-resume
+        if require_bg and not use_ws:
+            return self._needs_foreground(
+                action,
+                echo,
+                "background-safe target-directed route unavailable (requireBackground=true)",
+                ref=ref_id,
+                capabilities=caps,
+                extra={"requireBackground": True},
+            )
+
+        # 3) If target is not already focused/visible (and not the isolated workspace), never steal focus implicitly
+        target_fg = use_ws or self._target_foreground(win, entry)
+        if not target_fg:
+            if self.policy.allows_explicit_raise(args):
+                refusal = self._focus_window_explicit(win, echo or {}, action=action, capabilities=caps)
+                if refusal is not None:
+                    if isinstance(refusal, dict) and "capabilities" not in refusal:
+                        refusal["capabilities"] = dict(caps)
+                    return refusal
+                try:
+                    return self._execute_foreground(
+                        action,
+                        args,
+                        entry=entry,
+                        win=win,
+                        echo=echo,
+                        use_ws=False,
+                        backend=backend,
+                        explicit=True,
+                        capabilities=caps,
+                        ref_id=ref_id,
+                    )
+                except UserActiveError as exc:
+                    return self._needs_foreground(
+                        action,
+                        echo,
+                        str(exc) or "user became active before foreground input; yielded",
+                        ref=ref_id,
+                        capabilities=caps,
+                        extra={"yieldedToUser": True},
+                    )
+            if self.policy.allows_idle_resume(args):
+                res = self._maybe_idle_resume(
+                    action,
+                    args,
+                    entry=entry,
+                    win=win,
+                    echo=echo,
+                    use_ws=use_ws,
+                    backend=backend,
+                    capabilities=caps,
+                    ref_id=ref_id,
+                )
+                if res is not None:
+                    return res
+            return self._needs_foreground(
+                action,
+                echo,
+                self._occluded_reason(action, echo),
+                ref=ref_id,
+                capabilities=caps,
+            )
+
+        # 4) Already focused/visible target (or isolated hidden workspace): foreground input is safe.
+        explicit = (not use_ws) and bool(self.policy.allows_explicit_raise(args))
+        return self._execute_foreground(
+            action,
+            args,
+            entry=entry,
+            win=win,
+            echo=echo,
+            use_ws=use_ws,
+            backend=backend,
+            explicit=explicit,
+            capabilities=caps,
+            ref_id=ref_id,
+        )
+
+    # ------------------------------------------------------------------ input tools
+    def _tool_window_input(self, args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action") or "").strip().lower()
+        if action not in ("click", "fill", "type", "press", "scroll", "drag", "hover", "invoke"):
+            raise ValueError(
+                "window_input action must be one of: click, fill, type, press, scroll, drag, hover, invoke."
+            )
+        norm = dict(args)
+        if "windowRelative" not in norm:
+            norm["windowRelative"] = True
+        if action == "fill" and not (norm.get("ref") or norm.get("selector")):
+            raise ValueError("window_input fill requires `ref` or `selector`.")
+        if action == "press" and not str(norm.get("combo") or ""):
+            raise ValueError("window_input press requires `combo`.")
+        if action in ("type", "fill") and norm.get("text") is None:
+            raise ValueError(f"window_input {action} requires `text`.")
+        return self._handle_target_input(action, norm)
+
     def _tool_click(self, args: dict[str, Any]) -> dict[str, Any]:
+        if args.get("ref") or (args.get("window") is not None and str(args.get("window")).strip()):
+            return self._handle_target_input("click", args)
         button = str(args.get("button") or "left")
         count = 2 if args.get("double") else 1
-        force_pointer = bool(args.get("pointer", False))
         force = bool(args.get("force", False))
-        ref_id = args.get("ref")
-
-        if ref_id:
-            entry = self.snapshots.lookup_ref(str(ref_id), args.get("window"))
-            if entry is None:
-                raise ValueError(f"Unknown ref: {ref_id!r}. Run snapshot first.")
-            use_ws = self._use_workspace(args, window_id=entry.window_id)
-            target_backend = self._select_backend(use_ws)
-            win = self._cached_window_for_entry(entry)
-            self._set_effect_target(win)
-            echo = self._entry_echo(entry)
-
-            if entry.kind == "ocr":
-                if entry.cx is None or entry.cy is None:
-                    raise ValueError(f"OCR ref {ref_id!r} has no coordinates.")
-                if not use_ws and not entry.window_active:
-                    return self._needs_foreground(
-                        "click",
-                        echo,
-                        "OCR target is occluded/unfocused; pointer click would hit another window",
-                        ref=ref_id,
-                    )
-                self._guard_if_foreground(use_ws, force=force)
-                target_backend.pointer_click(entry.cx, entry.cy, button=button, count=count)
-                self._mark_if_foreground(use_ws)
-                return {
-                    "ok": True,
-                    "method": "ocr-pointer",
-                    "backgroundSafe": use_ws,
-                    "workspace": use_ws,
-                    "ref": ref_id,
-                    "x": entry.cx,
-                    "y": entry.cy,
-                    "window": echo,
-                }
-
-            # Tier 1: AT-SPI2 direct action (zero cursor, background-safe)
-            if not force_pointer and button == "left" and count == 1 and entry.accessible is not None:
-                ok, action_name = perform_node_action(entry.accessible)
-                if ok:
-                    return {
-                        "ok": True,
-                        "method": "atspi-action",
-                        "backgroundSafe": True,
-                        "action": action_name,
-                        "ref": ref_id,
-                        "window": echo,
-                    }
-
-            # Tier 4: X11/XWayland synthetic XSendEvent directly to the target window
-            if not use_ws and win is not None and not force_pointer:
-                xres = self._try_xsend_click(entry, win, button=button, count=count)
-                if xres is not None:
-                    xres["window"] = echo
-                    return xres
-
-            target_foreground = use_ws or (
-                entry.window_active and not bool(getattr(win, "occluded", False)) if win is not None else entry.window_active
-            )
-            if not target_foreground:
-                if self.policy.allows_explicit_raise(args):
-                    refusal = None if use_ws else self._focus_window_explicit(win, echo, action="click") if win is not None else self._needs_foreground("click", echo, "no window metadata for explicit raise", ref=ref_id)
-                    if refusal is not None:
-                        return refusal
-                    if entry.accessible is not None and button == "left" and count == 1:
-                        grab_node_focus(entry.accessible, allow_raise=True)
-                        target_backend.key_combo("Return")
-                        self._mark_if_foreground(use_ws)
-                        return {
-                            "ok": True,
-                            "method": "focus+return",
-                            "backgroundSafe": False,
-                            "workspace": use_ws,
-                            "explicitRaise": True,
-                            "ref": ref_id,
-                            "window": echo,
-                        }
-                    if entry.cx is not None and entry.cy is not None:
-                        target_backend.pointer_click(entry.cx, entry.cy, button=button, count=count)
-                        self._mark_if_foreground(use_ws)
-                        return {
-                            "ok": True,
-                            "method": "pointer",
-                            "backgroundSafe": False,
-                            "workspace": use_ws,
-                            "explicitRaise": True,
-                            "ref": ref_id,
-                            "x": entry.cx,
-                            "y": entry.cy,
-                            "window": echo,
-                        }
-                if win is not None and entry.accessible is not None and not force_pointer:
-                    grant, fail = self._try_acquire_lease(win, "click", echo, ref=ref_id)
-                    if fail is not None:
-                        return fail
-                    try:
-                        if not self._lease_valid(grant):
-                            return self._lease_aborted("click", echo, ref=ref_id)
-                        grab_node_focus(entry.accessible, allow_raise=True)
-                        target_backend.key_combo("Return")
-                        if not self._lease_valid(grant):
-                            return self._lease_aborted("click", echo, ref=ref_id)
-                        return {
-                            "ok": True,
-                            "method": "focus-lease",
-                            "backgroundSafe": True,
-                            "workspace": use_ws,
-                            "ref": ref_id,
-                            "window": echo,
-                        }
-                    finally:
-                        self._release_lease(grant)
-                return self._needs_foreground(
-                    "click",
-                    echo,
-                    "target window is occluded/unfocused; a real pointer click would hit the foreground window or steal focus",
-                    ref=ref_id,
-                )
-
-            # Tier pointer on visible/active target or workspace
-            if self._entry_has_valid_global_coords(entry, backend=target_backend):
-                self._guard_if_foreground(use_ws, force=force)
-                target_backend.pointer_click(entry.cx, entry.cy, button=button, count=count)
-                self._mark_if_foreground(use_ws)
-                return {
-                    "ok": True,
-                    "method": "pointer",
-                    "backgroundSafe": use_ws,
-                    "workspace": use_ws,
-                    "ref": ref_id,
-                    "x": entry.cx,
-                    "y": entry.cy,
-                    "window": echo,
-                }
-
-            # Fallback focus + Return (gated under background policy)
-            refusal = self.policy.gate_raise("click", args, echo)
-            if refusal is not None:
-                return {**refusal, "window": echo, "ref": ref_id}
-            self._guard_if_foreground(use_ws, force=force)
-            if entry.accessible is not None and grab_node_focus(entry.accessible, allow_raise=True):
-                target_backend.key_combo("Return")
-                self._mark_if_foreground(use_ws)
-                return {
-                    "ok": True,
-                    "method": "focus+return",
-                    "backgroundSafe": use_ws,
-                    "workspace": use_ws,
-                    "ref": ref_id,
-                    "window": echo,
-                }
-            return self._needs_foreground(
-                "click",
-                echo,
-                "no direct AT-SPI action and no reliable global coordinates for pointer click",
-                ref=ref_id,
-            )
-
         x = args.get("x")
         y = args.get("y")
         if x is None or y is None:
@@ -2376,8 +4016,12 @@ class SkydyveEngine:
         self._mark_if_foreground(use_ws)
         return {
             "ok": True,
+            "action": "click",
             "method": "pointer",
             "backgroundSafe": use_ws,
+            "focusPreserved": bool(use_ws),
+            "targetFocusedByUser": False,
+            "verified": True,
             "workspace": use_ws,
             "x": float(x),
             "y": float(y),
@@ -2413,10 +4057,10 @@ class SkydyveEngine:
                 raise ValueError(f"Unknown ref: {ref_id!r}. Run snapshot first.")
             use_ws = self._use_workspace(args, window_id=entry.window_id)
             target_backend = self._select_backend(use_ws)
-            win = self._cached_window_for_entry(entry)
+            win = self._live_window_for_entry(entry)
             self._set_effect_target(win)
-            echo = self._entry_echo(entry)
-            if not use_ws and not entry.window_active:
+            echo = self._window_echo(win) if win is not None else self._entry_echo(entry)
+            if not use_ws and not self._target_foreground(win, entry):
                 return self._needs_foreground(
                     "move",
                     echo,
@@ -2508,265 +4152,41 @@ class SkydyveEngine:
         return "type"
 
     def _tool_fill(self, args: dict[str, Any]) -> dict[str, Any]:
-        ref_id = str(args["ref"])
-        text = str(args["text"])
-        paste = bool(args.get("paste", False))
-        clear = bool(args.get("clear", True))
-        force = bool(args.get("force", False))
-
-        entry = self.snapshots.lookup_ref(ref_id, args.get("window"))
-        if entry is None:
-            raise ValueError(f"Unknown ref: {ref_id!r}. Run snapshot first.")
-        use_ws = self._use_workspace(args, window_id=entry.window_id)
-        win = self._cached_window_for_entry(entry)
-        self._set_effect_target(win)
-        echo = self._entry_echo(entry)
-
-        # Tier 1: direct AT-SPI2 EditableText (zero focus/pointer change)
-        if entry.kind == "atspi" and entry.accessible is not None and not paste:
-            if set_node_text(entry.accessible, text):
-                return {
-                    "ok": True,
-                    "method": "atspi-editable-text",
-                    "backgroundSafe": True,
-                    "ref": ref_id,
-                    "window": echo,
-                }
-
-        target_backend = self._select_backend(use_ws)
-        target_foreground = use_ws or (
-            entry.window_active and not bool(getattr(win, "occluded", False)) if win is not None else entry.window_active
-        )
-        if not target_foreground and not self.policy.allows_explicit_raise(args):
-            if win is None:
-                return self._needs_foreground(
-                    "fill",
-                    echo,
-                    "target window is occluded/unfocused and has no window-manager id for a focus lease",
-                    ref=ref_id,
-                )
-            grant, fail = self._try_acquire_lease(win, "fill", echo, ref=ref_id)
-            if fail is not None:
-                return fail
-            try:
-                if not self._lease_valid(grant):
-                    return self._lease_aborted("fill", echo, ref=ref_id)
-                if entry.accessible is not None:
-                    grab_node_focus(entry.accessible, allow_raise=True)
-                time.sleep(0.05)
-                if clear:
-                    target_backend.key_combo("Control+a")
-                    time.sleep(0.03)
-                if not self._lease_valid(grant):
-                    return self._lease_aborted("fill", echo, ref=ref_id)
-                mode = self._enter_text(text, paste=paste, backend=target_backend, use_ws=True)
-                if not self._lease_valid(grant):
-                    return self._lease_aborted("fill", echo, ref=ref_id)
-                return {
-                    "ok": True,
-                    "method": f"focus-lease+{mode}",
-                    "backgroundSafe": True,
-                    "workspace": use_ws,
-                    "ref": ref_id,
-                    "window": echo,
-                }
-            finally:
-                self._release_lease(grant)
-        if not target_foreground and self.policy.allows_explicit_raise(args) and win is not None:
-            refusal = self._focus_window_explicit(win, echo, action="fill")
-            if refusal is not None:
-                return refusal
-            target_foreground = True
-
-        self._guard_if_foreground(use_ws, force=force)
-        if entry.kind == "ocr" and entry.cx is not None and entry.cy is not None:
-            target_backend.pointer_click(entry.cx, entry.cy, button="left", count=1)
-        elif entry.accessible is not None:
-            if not grab_node_focus(entry.accessible, allow_raise=True):
-                if self._entry_has_valid_global_coords(entry, backend=target_backend):
-                    target_backend.pointer_click(entry.cx, entry.cy, button="left", count=1)
-                else:
-                    perform_node_action(entry.accessible)
-
-        time.sleep(0.05)
-        if clear:
-            target_backend.key_combo("Control+a")
-            time.sleep(0.03)
-        mode = self._enter_text(text, paste=paste, backend=target_backend, use_ws=use_ws)
-        return {
-            "ok": True,
-            "method": f"focus+{mode}" if not target_foreground else f"pointer+{mode}",
-            "backgroundSafe": use_ws,
-            "workspace": use_ws,
-            "ref": ref_id,
-            "window": echo,
-        }
+        if not args.get("ref"):
+            raise ValueError("Provide `ref` for fill.")
+        return self._handle_target_input("fill", args)
 
     def _tool_type(self, args: dict[str, Any]) -> dict[str, Any]:
-        text = str(args["text"])
-        ref_id = args.get("ref")
-        paste = bool(args.get("paste", False))
-        force = bool(args.get("force", False))
-        entry = self.snapshots.lookup_ref(str(ref_id), args.get("window")) if ref_id else None
-        if ref_id and entry is None:
-            raise ValueError(f"Unknown ref: {ref_id!r}")
-        use_ws = self._use_workspace(args, window_id=entry.window_id if entry else None)
-        target_backend = self._select_backend(use_ws)
-        win = self._cached_window_for_entry(entry) if entry is not None else None
-        self._set_effect_target(win)
-        echo = self._entry_echo(entry) if entry is not None else None
-
-        if entry is not None and not use_ws and not entry.window_active and not self.policy.allows_explicit_raise(args):
-            if win is None:
-                return self._needs_foreground(
-                    "type",
-                    echo,
-                    "target window is occluded/unfocused and has no window-manager id for a focus lease",
-                    ref=str(ref_id) if ref_id else None,
-                )
-            grant, fail = self._try_acquire_lease(win, "type", echo or {}, ref=str(ref_id) if ref_id else None)
-            if fail is not None:
-                return fail
-            try:
-                if not self._lease_valid(grant):
-                    return self._lease_aborted("type", echo or {}, ref=str(ref_id) if ref_id else None)
-                if entry.kind == "ocr" and entry.cx is not None and entry.cy is not None:
-                    target_backend.pointer_click(entry.cx, entry.cy)
-                elif entry.accessible is not None:
-                    grab_node_focus(entry.accessible, allow_raise=True)
-                time.sleep(0.05)
-                mode = self._enter_text(text, paste=paste, backend=target_backend, use_ws=True)
-                if not self._lease_valid(grant):
-                    return self._lease_aborted("type", echo or {}, ref=str(ref_id) if ref_id else None)
-                return {
-                    "ok": True,
-                    "method": f"focus-lease+{mode}",
-                    "backgroundSafe": True,
-                    "workspace": use_ws,
-                    "length": len(text),
-                    "window": echo,
-                }
-            finally:
-                self._release_lease(grant)
-
-        self._guard_if_foreground(use_ws, force=force)
-        if entry is not None:
-            if not entry.window_active and self.policy.allows_explicit_raise(args) and win is not None:
-                refusal = self._focus_window_explicit(win, echo or {}, action="type")
-                if refusal is not None:
-                    return refusal
-            if entry.kind == "ocr" and entry.cx is not None and entry.cy is not None:
-                target_backend.pointer_click(entry.cx, entry.cy)
-            elif entry.accessible is not None:
-                grab_node_focus(entry.accessible, allow_raise=True)
-            time.sleep(0.05)
-        mode = self._enter_text(text, paste=paste, backend=target_backend, use_ws=use_ws)
-        out = {
-            "ok": True,
-            "method": mode,
-            "backgroundSafe": use_ws,
-            "workspace": use_ws,
-            "length": len(text),
-        }
-        if echo is not None:
-            out["window"] = echo
-        return out
+        if "text" not in args:
+            raise ValueError("Provide `text` for type.")
+        has_target = bool(args.get("ref") or args.get("selector") or str(args.get("window") or "").strip())
+        return self._handle_target_input("type", args, untargeted_ok=not has_target)
 
     def _tool_press(self, args: dict[str, Any]) -> dict[str, Any]:
-        combo = str(args["combo"])
-        ref_id = args.get("ref")
-        entry = self.snapshots.lookup_ref(str(ref_id), args.get("window")) if ref_id else None
-        use_ws = self._use_workspace(args, window_id=entry.window_id if entry else None)
-        target_backend = self._select_backend(use_ws)
-        win = self._cached_window_for_entry(entry) if entry is not None else None
-        self._set_effect_target(win)
-        echo = self._entry_echo(entry) if entry is not None else None
-
-        if entry is not None and not use_ws and not entry.window_active and not self.policy.allows_explicit_raise(args):
-            if win is None:
-                return self._needs_foreground(
-                    "press",
-                    echo,
-                    "target window is occluded/unfocused and has no window-manager id for a focus lease",
-                    ref=str(ref_id) if ref_id else None,
-                )
-            grant, fail = self._try_acquire_lease(win, "press", echo or {}, ref=str(ref_id) if ref_id else None)
-            if fail is not None:
-                return fail
-            try:
-                if not self._lease_valid(grant):
-                    return self._lease_aborted("press", echo or {}, ref=str(ref_id) if ref_id else None)
-                target_backend.key_combo(combo)
-                if not self._lease_valid(grant):
-                    return self._lease_aborted("press", echo or {}, ref=str(ref_id) if ref_id else None)
-                return {
-                    "ok": True,
-                    "method": "focus-lease+key",
-                    "combo": combo,
-                    "backgroundSafe": True,
-                    "workspace": use_ws,
-                    "window": echo,
-                }
-            finally:
-                self._release_lease(grant)
-
-        self._guard_if_foreground(use_ws, force=bool(args.get("force", False)))
-        if entry is not None:
-            if not entry.window_active and self.policy.allows_explicit_raise(args) and win is not None:
-                refusal = self._focus_window_explicit(win, echo or {}, action="press")
-                if refusal is not None:
-                    return refusal
-            if entry.accessible is not None:
-                grab_node_focus(entry.accessible, allow_raise=True)
-                time.sleep(0.04)
-        target_backend.key_combo(combo)
-        self._mark_if_foreground(use_ws)
-        out = {
-            "ok": True,
-            "method": "key-combo",
-            "combo": combo,
-            "backgroundSafe": use_ws,
-            "workspace": use_ws,
-        }
-        if echo is not None:
-            out["window"] = echo
-        return out
+        if not str(args.get("combo") or ""):
+            raise ValueError("Provide `combo` for press.")
+        has_target = bool(args.get("ref") or args.get("selector") or str(args.get("window") or "").strip())
+        return self._handle_target_input("press", args, untargeted_ok=not has_target)
 
     def _tool_hover(self, args: dict[str, Any]) -> dict[str, Any]:
         force = bool(args.get("force", False))
         ref_id = args.get("ref")
-        if ref_id:
-            entry = self.snapshots.lookup_ref(str(ref_id), args.get("window"))
-            if entry is None:
-                raise ValueError(f"Unknown ref: {ref_id!r}. Run snapshot first.")
-            use_ws = self._use_workspace(args, window_id=entry.window_id)
-            target_backend = self._select_backend(use_ws)
-            win = self._cached_window_for_entry(entry)
-            self._set_effect_target(win)
-            echo = self._entry_echo(entry)
-            if not use_ws and not entry.window_active:
-                return self._needs_foreground(
-                    "hover",
-                    echo,
-                    "target window is occluded/unfocused; moving the real pointer would interact with the user's window",
-                    ref=str(ref_id),
-                )
-            if not self._entry_has_valid_global_coords(entry, backend=target_backend):
-                raise ValueError(
-                    f"Ref {ref_id!r} has no reliable global screen coordinates on this session. "
-                    "Use OCR refs from a visible target or explicit x/y coordinates."
-                )
-            self._guard_if_foreground(use_ws, force=force)
-            target_backend.pointer_move(entry.cx, entry.cy)
-            self._mark_if_foreground(use_ws)
-            return {
-                "ok": True,
-                "x": entry.cx,
-                "y": entry.cy,
-                "backgroundSafe": use_ws,
-                "workspace": use_ws,
-                "window": echo,
-            }
+        if ref_id or (args.get("window") is not None and str(args.get("window")).strip()):
+            if ref_id:
+                entry = self.snapshots.lookup_ref(str(ref_id), args.get("window"))
+                if entry is None:
+                    raise ValueError(f"Unknown ref: {ref_id!r}. Run snapshot first.")
+                use_ws = self._use_workspace(args, window_id=entry.window_id)
+                target_backend = self._select_backend(use_ws)
+                win = self._live_window_for_entry(entry)
+                if not use_ws and not self._entry_has_valid_global_coords(entry, backend=target_backend):
+                    can_bg = win is not None and (self._can_xsend(win) or self._cdp_pages_once() is not None)
+                    if not can_bg:
+                        raise ValueError(
+                            f"Ref {ref_id!r} has no reliable global screen coordinates on this session. "
+                            "Use OCR refs from a visible target or explicit x/y coordinates."
+                        )
+            return self._handle_target_input("hover", args)
         x, y = args.get("x"), args.get("y")
         if x is None or y is None:
             raise ValueError("Provide either `ref` or `x` and `y`.")
@@ -2777,6 +4197,7 @@ class SkydyveEngine:
         self._mark_if_foreground(use_ws)
         return {
             "ok": True,
+            "method": "pointer",
             "x": float(x),
             "y": float(y),
             "backgroundSafe": use_ws,
@@ -2805,20 +4226,11 @@ class SkydyveEngine:
         return float(x), float(y)
 
     def _tool_drag(self, args: dict[str, Any]) -> dict[str, Any]:
+        if args.get("fromRef") or args.get("toRef") or (args.get("window") is not None and str(args.get("window")).strip()):
+            return self._handle_target_input("drag", args)
         win_query = args.get("window")
         use_ws = self._use_workspace(args)
         target_backend = self._select_backend(use_ws)
-        for ref_key in ("fromRef", "toRef"):
-            rid = args.get(ref_key)
-            if rid and not use_ws:
-                entry = self.snapshots.lookup_ref(str(rid), win_query)
-                if entry is not None and not entry.window_active:
-                    return self._needs_foreground(
-                        "drag",
-                        self._entry_echo(entry),
-                        "drag target is occluded/unfocused; real pointer drag would interact with the user's window",
-                        ref=str(rid),
-                    )
         x1, y1 = self._resolve_point(args.get("fromRef"), args.get("x1"), args.get("y1"), win_query, backend=target_backend)
         x2, y2 = self._resolve_point(args.get("toRef"), args.get("x2"), args.get("y2"), win_query, backend=target_backend)
         button = str(args.get("button") or "left")
@@ -2836,35 +4248,14 @@ class SkydyveEngine:
         }
 
     def _tool_scroll(self, args: dict[str, Any]) -> dict[str, Any]:
+        if args.get("ref") or (args.get("window") is not None and str(args.get("window")).strip()):
+            return self._handle_target_input("scroll", args)
         dx = float(args.get("dx", 0))
         dy = float(args.get("dy", 0))
         x = args.get("x")
         y = args.get("y")
-        ref_id = args.get("ref")
-        entry = self.snapshots.lookup_ref(str(ref_id), args.get("window")) if ref_id else None
-        if entry is not None and dx == 0.0 and dy == 0.0 and entry.accessible is not None:
-            if scroll_node_into_view(entry.accessible):
-                return {
-                    "ok": True,
-                    "method": "atspi-scroll-to",
-                    "backgroundSafe": True,
-                    "ref": ref_id,
-                    "window": self._entry_echo(entry),
-                }
-
-        use_ws = self._use_workspace(args, window_id=entry.window_id if entry else None)
+        use_ws = self._use_workspace(args)
         target_backend = self._select_backend(use_ws)
-        win = self._cached_window_for_entry(entry) if entry is not None else None
-        self._set_effect_target(win)
-        if entry is not None and not use_ws and not entry.window_active:
-            return self._needs_foreground(
-                "scroll",
-                self._entry_echo(entry),
-                "target window is occluded/unfocused; pointer scroll would hit the foreground window",
-                ref=str(ref_id) if ref_id else None,
-            )
-        if entry is not None and self._entry_has_valid_global_coords(entry, backend=target_backend):
-            x, y = entry.cx, entry.cy
         self._guard_if_foreground(use_ws, force=bool(args.get("force", False)))
         target_backend.pointer_scroll(
             dx=dx,
@@ -2891,9 +4282,11 @@ class SkydyveEngine:
         max_events = int(args.get("maxEvents", 50) or 50)
         explicit = args.get("window")
         target_for_query: dict[str, Any] | None = None
+        live_wins: list[Any] | None = None
+        pages = self._cdp_pages_once()
         if explicit is not None and str(explicit).strip():
-            wins = self._list_windows()
-            win = resolve_window(str(explicit), wins)
+            live_wins = self._list_windows()
+            win = resolve_window(str(explicit), live_wins)
             if win is None:
                 q = str(explicit).strip()
                 bound = self.memory.get_target()
@@ -2903,13 +4296,22 @@ class SkydyveEngine:
                     "ok": False,
                     "error": f"Window not found: {explicit!r}",
                     "needsTarget": True,
-                    "candidates": self._candidates(wins),
+                    "candidates": self._candidates(live_wins),
                 }
-            target_for_query = {**win.to_dict(), **self._window_echo(win)}
+            target_for_query = {**win.to_dict(), **self._window_echo_with_caps(win, pages=pages)}
         else:
             bound = self.memory.get_target()
             if bound:
-                target_for_query = dict(bound)
+                live_wins = self._list_windows()
+                live_bound = resolve_window(str(bound.get("id")), live_wins) if bound.get("id") else None
+                if live_bound is not None:
+                    target_for_query = {
+                        **bound,
+                        **live_bound.to_dict(),
+                        **self._window_echo_with_caps(live_bound, pages=pages),
+                    }
+                else:
+                    target_for_query = {**bound, "gone": True, "focusedByUser": False}
                 try:
                     setter = getattr(self.context, "set_target", None)
                     if callable(setter):
@@ -2917,7 +4319,7 @@ class SkydyveEngine:
                 except Exception:
                     pass
         try:
-            return self.context.context_snapshot(
+            snap = self.context.context_snapshot(
                 since=since_int,
                 include=include,
                 max_events=max_events,
@@ -2925,6 +4327,51 @@ class SkydyveEngine:
             )
         except Exception as exc:
             return {"ok": False, "error": f"context unavailable: {exc}", "cursor": 0}
+        if isinstance(snap, dict):
+            win_by_id: dict[str, Any] = {}
+            if live_wins is None:
+                try:
+                    live_wins = self._list_windows()
+                except Exception:
+                    live_wins = []
+            for w in live_wins or []:
+                wid = getattr(w, "id", None)
+                if wid:
+                    win_by_id[str(wid)] = w
+            target_data = snap.get("target")
+            if isinstance(target_data, dict):
+                tw = win_by_id.get(str(target_data.get("id")))
+                if tw is not None:
+                    caps, tab = self._capabilities_for_window(tw, pages=pages)
+                    target_data["capabilities"] = caps
+                    target_data["focusedByUser"] = bool(
+                        getattr(tw, "focused", None)
+                        if getattr(tw, "focused", None) is not None
+                        else getattr(tw, "active", False)
+                    )
+                    target_data["hiddenWorkspace"] = bool(getattr(tw, "hidden_workspace", False))
+                    if tab is not None:
+                        target_data["cdpTab"] = {"id": tab.get("id"), "title": tab.get("title"), "url": tab.get("url")}
+            stack = snap.get("stack")
+            if isinstance(stack, list):
+                for entry in stack:
+                    if not isinstance(entry, dict):
+                        continue
+                    ew = win_by_id.get(str(entry.get("id")))
+                    if ew is None:
+                        ew = self._window_cache.get(str(entry.get("id")))
+                    if ew is not None:
+                        caps, tab = self._capabilities_for_window(ew, pages=pages)
+                        entry["capabilities"] = caps
+                        entry["focusedByUser"] = bool(
+                            getattr(ew, "focused", None)
+                            if getattr(ew, "focused", None) is not None
+                            else getattr(ew, "active", False)
+                        )
+                        entry["hiddenWorkspace"] = bool(getattr(ew, "hidden_workspace", False))
+                        if tab is not None:
+                            entry["cdpTab"] = {"id": tab.get("id"), "title": tab.get("title"), "url": tab.get("url")}
+        return snap
 
     def _tool_system(self, args: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -3083,6 +4530,12 @@ class SkydyveEngine:
         ev = threading.Event()
         with self._handoff_lock:
             self._handoffs[hid] = ev
+        try:
+            target = self.memory.get_target()
+            handoff_window = target if isinstance(target, dict) else None
+            self.memory.record_handoff(hid, message=message, status="waiting", window=handoff_window)
+        except Exception:
+            handoff_window = None
 
         notified = self.backend.notify_handoff(hid, message, ev.set)
         try:
@@ -3091,6 +4544,16 @@ class SkydyveEngine:
             with self._handoff_lock:
                 self._handoffs.pop(hid, None)
             self.backend.remove_handoff_notification(hid)
+            try:
+                self.memory.record_handoff(
+                    hid,
+                    message=message,
+                    status="resumed" if resumed else "timeout",
+                    window=handoff_window,
+                    resumed=bool(resumed),
+                )
+            except Exception:
+                pass
 
         return {
             "ok": resumed,
@@ -3119,7 +4582,7 @@ class SkydyveEngine:
             live = resolve_window(str(tgt.get("id")), self._list_windows())
             if live is None:
                 return self._gone_result(tgt)
-            echo = self._window_echo(live)
+            echo = self._window_echo_with_caps(live, pages=self._cdp_pages_once())
             return {"ok": True, "action": "target", "target": echo, "window": echo, "boundBy": tgt.get("boundBy")}
         if action == "set_target":
             query = args.get("window")
@@ -3139,11 +4602,52 @@ class SkydyveEngine:
                     "candidates": self._candidates(wins),
                 }
             bound = self._bind_target(win, by="memory")
-            echo = self._window_echo(win)
+            echo = self._window_echo_with_caps(win, pages=self._cdp_pages_once())
             return {"ok": True, "action": "set_target", "target": echo, "window": echo, "boundBy": bound.get("boundBy")}
         if action == "clear_target":
             self._clear_target()
             return {"ok": True, "action": "clear_target", "target": None}
+        if action == "contexts":
+            return {
+                "ok": True,
+                "action": "contexts",
+                "current": self.memory.current_meta(),
+                "contexts": self.memory.list_contexts(),
+            }
+        if action == "set_origin":
+            wins = self._list_windows()
+            query = args.get("window")
+            win = resolve_window(str(query), wins) if query and str(query).strip() else self._origin_candidate(wins)
+            if win is None:
+                return {
+                    "ok": False,
+                    "error": "No origin window found. Pass `window` or set SKYDYVE_AGENT_WINDOW.",
+                }
+            origin = self.memory.set_origin(win.to_dict(), auto=False)
+            echo = self._window_echo_with_caps(win, pages=self._cdp_pages_once())
+            return {"ok": True, "action": "set_origin", "originWindow": origin, "window": echo}
+        if action == "clear_origin":
+            self.memory.clear_origin()
+            return {"ok": True, "action": "clear_origin", "originWindow": None}
+        if action == "refocus":
+            return self._refocus_origin(args)
+        if action == "complete_task":
+            task_summary = self.memory.complete_task(note=args.get("note"))
+            out: dict[str, Any] = {"ok": True, "action": "complete_task", **task_summary}
+            if args.get("refocus") is False:
+                out["refocus"] = {
+                    "attempted": False,
+                    "done": False,
+                    "reason": "refocus disabled by request",
+                }
+            else:
+                refocus_res = self._refocus_origin(args)
+                out["refocus"] = refocus_res
+                if isinstance(refocus_res, dict) and refocus_res.get("window"):
+                    out["window"] = refocus_res["window"]
+                if isinstance(refocus_res, dict) and refocus_res.get("yieldedToUser"):
+                    out["yieldedToUser"] = True
+            return out
         if action == "set_task":
             window_arg = args.get("window")
             if window_arg:

@@ -231,10 +231,15 @@ class DaemonClient:
         method: str,
         params: dict[str, Any] | None = None,
         timeout: float = 60.0,
+        *,
+        meta: dict[str, Any] | None = None,
     ) -> Any:
         req_id = uuid.uuid4().hex
+        payload_params = dict(params or {})
+        if meta:
+            payload_params["meta"] = dict(meta)
         raw = (
-            json.dumps({"id": req_id, "method": method, "params": params or {}}) + "\n"
+            json.dumps({"id": req_id, "method": method, "params": payload_params}) + "\n"
         ).encode("utf-8")
         with self._lock:
             for attempt in range(2):
@@ -264,8 +269,13 @@ def send_request(
     params: dict[str, Any] | None = None,
     timeout: float = 60.0,
     auto_start: bool = True,
+    *,
+    meta: dict[str, Any] | None = None,
 ) -> Any:
     """Send a newline-delimited JSON-RPC request to the Skydyve daemon."""
+    payload_params = dict(params or {})
+    if meta:
+        payload_params["meta"] = dict(meta)
     try:
         sock = _connect_daemon_socket(timeout)
     except OSError:
@@ -282,7 +292,7 @@ def send_request(
 
     req_id = uuid.uuid4().hex
     raw = (
-        json.dumps({"id": req_id, "method": method, "params": params or {}}) + "\n"
+        json.dumps({"id": req_id, "method": method, "params": payload_params}) + "\n"
     ).encode("utf-8")
     try:
         sock.sendall(raw)

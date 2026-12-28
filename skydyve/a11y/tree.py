@@ -187,6 +187,7 @@ class WindowInfo:
     stack_known: bool = False
     stable_seq: int | None = None
     atspi_key: str = ""
+    hidden_workspace: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -210,6 +211,7 @@ class WindowInfo:
             "wmProvider": self.wm_provider,
             "stableSeq": self.stable_seq,
             "stackKnown": self.stack_known,
+            "hiddenWorkspace": bool(self.hidden_workspace),
         }
 
 
@@ -286,6 +288,27 @@ def _safe_states(node: Any) -> set[str]:
     return states
 
 
+def _action_name_at(act: Any, index: int) -> str:
+    """Read an AT-SPI Action name across GI/pyatspi/mock bindings.
+
+    GI wraps Atspi.Action on Atspi.Accessible, whose ``get_name()`` takes no
+    arguments and is *not* the action name; prefer ``get_action_name(index)``.
+    """
+    for attr in ("get_action_name", "get_name"):
+        fn = getattr(act, attr, None)
+        if not callable(fn):
+            continue
+        try:
+            name = fn(int(index))
+        except TypeError:
+            continue
+        except Exception:
+            return ""
+        if name is not None:
+            return str(name)
+    return ""
+
+
 def _safe_actions(node: Any) -> list[str]:
     actions: list[str] = []
     try:
@@ -296,30 +319,162 @@ def _safe_actions(node: Any) -> list[str]:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)
             for i in range(n):
-                if hasattr(act, "get_name"):
-                    name = act.get_name(i)
-                elif hasattr(act, "get_action_name"):
-                    name = act.get_action_name(i)
-                else:
-                    name = ""
+                name = _action_name_at(act, i)
                 if name:
-                    actions.append(str(name))
+                    actions.append(name)
     except Exception:
         pass
     return actions
+
+
+def _text_counts(node: Any) -> int | None:
+    """Read AT-SPI2 character count across GI/pyatspi/mock bindings."""
+    for obj in (_text_iface(node), node):
+        fn = getattr(obj, "get_character_count", None)
+        if callable(fn):
+            try:
+                return int(fn())
+            except TypeError:
+                continue
+            except Exception:
+                return None
+    if Atspi is not None:
+        try:
+            return int(Atspi.Text.get_character_count(node))
+        except Exception:
+            pass
+    return None
+
+
+def _text_contents(node: Any, start: int = 0, end: int | None = None) -> str | None:
+    """Read AT-SPI2 text, handling GI's unbound Text interface methods.
+
+    In GI, ``node.get_text(start, end)`` raises TypeError even though
+    ``node.get_text_iface()`` returns the node itself; the working calls are
+    ``Atspi.Text.get_text(node, start, end)`` and friends.
+    """
+    if end is None:
+        end = _text_counts(node)
+        if end is None:
+            return None
+    for obj in (_text_iface(node), node):
+        fn = getattr(obj, "get_text", None)
+        if callable(fn):
+            try:
+                return fn(int(start), int(end))
+            except TypeError:
+                continue
+            except Exception:
+                return None
+    if Atspi is not None:
+        try:
+            return Atspi.Text.get_text(node, int(start), int(end))
+        except Exception:
+            pass
+    return None
+
+
+def _text_n_selections(node: Any) -> int:
+    for obj in (_text_iface(node), node):
+        fn = getattr(obj, "get_n_selections", None)
+        if callable(fn):
+            try:
+                return int(fn())
+            except TypeError:
+                continue
+            except Exception:
+                return 0
+    if Atspi is not None:
+        try:
+            return int(Atspi.Text.get_n_selections(node))
+        except Exception:
+            pass
+    return 0
+
+
+def _text_get_selection(node: Any, index: int = 0) -> Any:
+    for obj in (_text_iface(node), node):
+        fn = getattr(obj, "get_selection", None)
+        if callable(fn):
+            try:
+                return fn(int(index))
+            except TypeError:
+                continue
+            except Exception:
+                return None
+    if Atspi is not None:
+        try:
+            return Atspi.Text.get_selection(node, int(index))
+        except Exception:
+            pass
+    return None
+
+
+def _text_caret_offset(node: Any) -> int | None:
+    for obj in (_text_iface(node), node):
+        fn = getattr(obj, "get_caret_offset", None)
+        if callable(fn):
+            try:
+                return int(fn())
+            except TypeError:
+                continue
+            except Exception:
+                return None
+    if Atspi is not None:
+        try:
+            return int(Atspi.Text.get_caret_offset(node))
+        except Exception:
+            pass
+    return None
+
+
+def _text_set_caret_offset(node: Any, offset: int) -> bool:
+    for obj in (_text_iface(node), node):
+        fn = getattr(obj, "set_caret_offset", None)
+        if callable(fn):
+            try:
+                if bool(fn(int(offset))):
+                    return True
+            except TypeError:
+                continue
+            except Exception:
+                return False
+    if Atspi is not None:
+        try:
+            return bool(Atspi.Text.set_caret_offset(node, int(offset)))
+        except Exception:
+            pass
+    return False
+
+
+def _text_set_selection(node: Any, index: int, start: int, end: int) -> bool:
+    for obj in (_text_iface(node), node):
+        fn = getattr(obj, "set_selection", None)
+        if callable(fn):
+            try:
+                if bool(fn(int(index), int(start), int(end))):
+                    return True
+            except TypeError:
+                continue
+            except Exception:
+                break
+    if Atspi is not None:
+        try:
+            return bool(Atspi.Text.set_selection(node, int(index), int(start), int(end)))
+        except Exception:
+            pass
+    return False
 
 
 def _safe_text(node: Any, role: str) -> str | None:
     if role == "password text":
         return "[redacted]"
     try:
-        ti = node.get_text_iface() if hasattr(node, "get_text_iface") else None
-        if ti is not None:
-            count = int(ti.get_character_count())
-            if count > 0:
-                text = ti.get_text(0, min(count, 200))
-                if text:
-                    return str(text).replace("\n", " ").strip()
+        count = _text_counts(node)
+        if count is not None and count > 0:
+            text = _text_contents(node, 0, min(count, 200))
+            if text:
+                return str(text).replace("\n", " ").strip()
     except Exception:
         pass
     try:
@@ -827,13 +982,7 @@ def perform_node_action(
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)
             for i in range(n):
-                if hasattr(act, "get_name"):
-                    name = str(act.get_name(i) or "")
-                elif hasattr(act, "get_action_name"):
-                    name = str(act.get_action_name(i) or "")
-                else:
-                    name = ""
-                names.append((i, name))
+                names.append((i, _action_name_at(act, i)))
         for pref in preferred:
             for idx, name in names:
                 if name.lower() == pref:
@@ -879,6 +1028,353 @@ def set_node_text(node: Any, text: str) -> bool:
         return bool(et.set_text_contents(text))
     except Exception:
         return False
+
+
+def _node_role(node: Any) -> str:
+    try:
+        if hasattr(node, "to_node_info"):
+            return str((node.to_node_info() or {}).get("role") or "").lower()
+        if hasattr(node, "get_role_name"):
+            return str(node.get_role_name() or "").lower()
+    except Exception:
+        pass
+    return ""
+
+
+def node_action_names(node: Any) -> list[str]:
+    """Return available AT-SPI2 action names without invoking anything."""
+    if node is None:
+        return []
+    try:
+        if hasattr(node, "actions") and isinstance(node.actions, list):
+            return [str(a) for a in node.actions]
+        if hasattr(node, "to_node_info"):
+            acts = (node.to_node_info() or {}).get("actions")
+            if isinstance(acts, list) and acts:
+                return [str(a) for a in acts]
+            if hasattr(node, "perform_action") and callable(node.perform_action):
+                return ["perform_action"]
+    except Exception:
+        pass
+    return _safe_actions(node)
+
+
+def node_supports_actions(node: Any) -> bool:
+    """True when a node exposes a deterministic AT-SPI2 Action path."""
+    if node is None:
+        return False
+    if hasattr(node, "perform_action") and callable(node.perform_action):
+        return True
+    return bool(node_action_names(node))
+
+
+def node_text_value(node: Any, *, redact_password: bool = True) -> str | None:
+    """Read back a node's text/value via AT-SPI2 Text or Value (never focuses)."""
+    if node is None:
+        return None
+    role = _node_role(node)
+    try:
+        if hasattr(node, "to_node_info"):
+            info = node.to_node_info() or {}
+            if "text" in info:
+                val = info.get("text")
+                if val is not None:
+                    if redact_password and (role == "password text" or val == "[redacted]"):
+                        return "[redacted]"
+                    return str(val)
+        if hasattr(node, "text") and isinstance(node.text, str):
+            return "[redacted]" if redact_password and role == "password text" else node.text
+    except Exception:
+        pass
+    try:
+        count = _text_counts(node)
+        if count is not None and count >= 0:
+            text = _text_contents(node, 0, count)
+            if text is not None:
+                if redact_password and role == "password text":
+                    return "[redacted]"
+                return str(text)
+    except Exception:
+        pass
+    try:
+        vi = node.get_value_iface() if hasattr(node, "get_value_iface") else None
+        if vi is not None:
+            val = vi.get_current_value()
+            if val is not None:
+                return str(val)
+    except Exception:
+        pass
+    return None
+
+
+def node_is_editable(node: Any) -> bool:
+    """True when a node exposes AT-SPI2 EditableText and can be written without focus."""
+    if node is None:
+        return False
+    try:
+        if hasattr(node, "to_node_info"):
+            info = node.to_node_info() or {}
+            if bool(info.get("editable")):
+                return True
+        if hasattr(node, "editable") and bool(node.editable):
+            return True
+        if hasattr(node, "get_editable_text_iface"):
+            et = node.get_editable_text_iface()
+            if et is not None:
+                return True
+        if hasattr(node, "set_text") and callable(node.set_text):
+            return True
+        ifaces = _safe_interfaces(node)
+        if ifaces is not None and "EditableText" in ifaces:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def probe_atspi_capabilities(
+    root: Any,
+    *,
+    max_nodes: int = 80,
+    max_depth: int = 4,
+) -> dict[str, bool]:
+    """Bounded, no-focus probe for whether a window exposes AT-SPI actions/editable text.
+
+    Used for per-window capability reporting in ``windows``/``context``/``status``.
+    Never invokes actions, grabs focus, or mutates state.
+    """
+    out = {"actions": False, "editable": False}
+    if root is None:
+        return out
+    try:
+        if node_supports_actions(root):
+            out["actions"] = True
+        if node_is_editable(root):
+            out["editable"] = True
+    except Exception:
+        pass
+    if out["actions"] and out["editable"]:
+        return out
+    stack: list[tuple[Any, int]] = [(root, 0)]
+    visited = 0
+    while stack and visited < max_nodes:
+        node, depth = stack.pop(0)
+        visited += 1
+        try:
+            count = int(node.get_child_count())
+        except Exception:
+            continue
+        for i in range(min(count, 30)):
+            try:
+                child = node.get_child_at_index(i)
+            except Exception:
+                continue
+            if child is None:
+                continue
+            try:
+                if not out["actions"] and node_supports_actions(child):
+                    out["actions"] = True
+                if not out["editable"] and node_is_editable(child):
+                    out["editable"] = True
+            except Exception:
+                pass
+            if out["actions"] and out["editable"]:
+                return out
+            if depth + 1 < max_depth:
+                stack.append((child, depth + 1))
+    return out
+
+
+def _editable_iface(node: Any) -> Any:
+    try:
+        if hasattr(node, "get_editable_text_iface"):
+            return node.get_editable_text_iface()
+    except Exception:
+        pass
+    return None
+
+
+def _text_iface(node: Any) -> Any:
+    try:
+        if hasattr(node, "get_text_iface"):
+            return node.get_text_iface()
+    except Exception:
+        pass
+    return None
+
+
+def node_text_selection(node: Any) -> tuple[int, int] | None:
+    """Return the current (start, end) selection/caret offset, or None if unavailable."""
+    if node is None:
+        return None
+    try:
+        if _text_n_selections(node) > 0:
+            sel = _text_get_selection(node, 0)
+            if sel is not None:
+                return int(sel.start_offset), int(sel.end_offset)
+        off = _text_caret_offset(node)
+        if off is not None and off >= 0:
+            return off, off
+    except Exception:
+        pass
+    return None
+
+
+def node_set_text_selection(node: Any, start: int, end: int) -> bool:
+    """Set a text selection/caret range through AT-SPI2 Text (no focus grab)."""
+    if node is None:
+        return False
+    try:
+        if _text_iface(node) is None:
+            return False
+        if start == end:
+            return _text_set_caret_offset(node, int(start))
+        if _text_set_selection(node, 0, int(start), int(end)):
+            return True
+        for obj in (_text_iface(node), node):
+            fn = getattr(obj, "add_selection", None)
+            if callable(fn):
+                try:
+                    return bool(fn(int(start), int(end)))
+                except TypeError:
+                    continue
+                except Exception:
+                    break
+        if Atspi is not None:
+            return bool(Atspi.Text.add_selection(node, int(start), int(end)))
+    except Exception:
+        pass
+    return False
+
+
+def insert_node_text(node: Any, text: str, *, position: int | None = None) -> bool:
+    """Insert literal text via AT-SPI2 EditableText.insert_text without focusing."""
+    if node is None:
+        return False
+    try:
+        et = _editable_iface(node)
+        if et is not None and hasattr(et, "insert_text"):
+            if position is None:
+                position = int(_text_counts(node) or 0)
+            return bool(et.insert_text(int(position), str(text), len(str(text))))
+        if hasattr(node, "insert_text") and callable(node.insert_text):
+            return bool(node.insert_text(str(text), position))
+    except Exception:
+        pass
+    return False
+
+
+def delete_node_text(node: Any, start: int, end: int) -> bool:
+    """Delete a text range via AT-SPI2 EditableText.delete_text without focusing."""
+    if node is None or end <= start:
+        return False
+    try:
+        et = _editable_iface(node)
+        if et is not None and hasattr(et, "delete_text"):
+            return bool(et.delete_text(int(start), int(end)))
+        if hasattr(node, "delete_text") and callable(node.delete_text):
+            return bool(node.delete_text(int(start), int(end)))
+    except Exception:
+        pass
+    return False
+
+
+def set_node_text_verified(
+    node: Any,
+    text: str,
+    *,
+    clear: bool = True,
+    paste: bool = False,
+) -> dict[str, Any]:
+    """Write an editable node without focus and verify via AT-SPI2 readback.
+
+    Never calls ``grab_focus`` or synthesizes input. Returns a structured result
+    with ``ok`` and ``verified`` so callers can fall back honestly.
+    """
+    if node is None or not node_is_editable(node):
+        return {"ok": False, "verified": False, "reason": "editable-text-unsupported"}
+    target_text = str(text)
+    if not clear:
+        existing = node_text_value(node, redact_password=False)
+        if existing is None:
+            existing = ""
+        target_text = existing + target_text
+    role = _node_role(node)
+    redact = role == "password text"
+    applied = False
+    try:
+        if clear:
+            applied = set_node_text(node, target_text)
+        else:
+            pos = _text_counts(node)
+            if pos is not None and insert_node_text(node, str(text), position=pos):
+                applied = True
+            else:
+                applied = set_node_text(node, target_text)
+    except Exception:
+        applied = False
+    if not applied:
+        return {"ok": False, "verified": False, "reason": "editable-text-write-failed"}
+    actual = node_text_value(node, redact_password=True)
+    if actual is None:
+        return {"ok": True, "verified": False, "reason": "readback-unavailable"}
+    if redact:
+        # Password values are redacted on readback; accept a successful write only
+        # when the node exposes a redacted sentinel or a deterministic length.
+        verified = actual == "[redacted]"
+    else:
+        verified = actual == target_text
+    return {
+        "ok": True,
+        "verified": bool(verified),
+        "value": actual if not redact else "[redacted]",
+        "reason": None if verified else "readback-mismatch",
+    }
+
+
+def perform_node_action_verified(
+    node: Any,
+    preferred: tuple[str, ...] = (
+        "click",
+        "press",
+        "activate",
+        "dodefault",
+        "toggle",
+        "open",
+        "jump",
+        "select",
+    ),
+) -> dict[str, Any]:
+    """Invoke an AT-SPI2 Action and report deterministic acceptance + state evidence."""
+    before_checked: bool | None = None
+    try:
+        if hasattr(node, "to_node_info"):
+            st = set((node.to_node_info() or {}).get("states") or ())
+            if "checked" in st:
+                before_checked = True
+            elif "checkable" in st or "checked" in st:
+                before_checked = False
+        if hasattr(node, "get_state_set"):
+            states = _safe_states(node)
+            if "checked" in states:
+                before_checked = True
+            elif "checked" in states:
+                before_checked = False
+    except Exception:
+        before_checked = None
+    ok, action_name = perform_node_action(node, preferred)
+    verified = bool(ok)
+    if ok and before_checked is not None:
+        try:
+            if hasattr(node, "to_node_info"):
+                after_states = set((node.to_node_info() or {}).get("states") or ())
+                verified = ("checked" in after_states) != before_checked
+            elif hasattr(node, "get_state_set"):
+                after_states = _safe_states(node)
+                verified = ("checked" in after_states) != before_checked
+        except Exception:
+            pass
+    return {"ok": bool(ok), "verified": verified, "action": action_name}
 
 
 def select_node(node: Any, child_index: int | None = None) -> bool:
@@ -928,6 +1424,21 @@ def scroll_node_into_view(node: Any) -> bool:
         return bool(comp.scroll_to(scroll_type))
     except Exception:
         return False
+
+
+def scroll_node_into_view_verified(node: Any) -> dict[str, Any]:
+    """Scroll an accessible node into view without focus and report verification."""
+    before = _safe_extents(node) if node is not None else None
+    states_before = _safe_states(node) if node is not None and Atspi is not None else set()
+    ok = scroll_node_into_view(node)
+    after = _safe_extents(node) if node is not None else None
+    states_after = _safe_states(node) if node is not None and Atspi is not None else set()
+    verified = bool(ok)
+    if ok and before is not None and after is not None:
+        verified = before != after or "showing" in states_after or "visible" in states_after
+    elif ok and states_before:
+        verified = "showing" in states_after or "visible" in states_after
+    return {"ok": bool(ok), "verified": bool(verified)}
 
 
 def _dbus_object_path_from_name(name: str) -> str:

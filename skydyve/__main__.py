@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from typing import Any
 
@@ -22,16 +23,39 @@ def _print_result(data: Any, json_out: bool = False, raw_text_key: str | None = 
     print(json.dumps(data, indent=2))
 
 
+_CLI_META: dict[str, Any] | None = None
+
+
 def _call_tool(name: str, args: dict[str, Any], json_out: bool = False, raw_text_key: str | None = None) -> int:
-    res = send_request(
-        "tool",
-        {"name": name, "args": args},
-        timeout=compute_tool_timeout(name, args),
-    )
+    kwargs: dict[str, Any] = {"timeout": compute_tool_timeout(name, args)}
+    if _CLI_META:
+        kwargs["meta"] = dict(_CLI_META)
+    res = send_request("tool", {"name": name, "args": args}, **kwargs)
     _print_result(res, json_out=json_out, raw_text_key=raw_text_key)
     if isinstance(res, dict) and res.get("ok") is False:
         return 1
     return 0
+
+
+def _meta_from_ns(ns: argparse.Namespace) -> dict[str, Any] | None:
+    """Resolve per-agent/session/run metadata from CLI flags and environment."""
+    out: dict[str, Any] = {}
+    for dest, key in (("meta_agent", "agent"), ("meta_session", "session"), ("meta_run", "run")):
+        val = getattr(ns, dest, None)
+        if val is not None and str(val).strip():
+            out[key] = str(val).strip()
+    for key, env_name in (("agent", "SKYDYVE_AGENT"), ("session", "SKYDYVE_SESSION"), ("run", "SKYDYVE_RUN")):
+        if key not in out:
+            val = os.environ.get(env_name)
+            if val and val.strip():
+                out[key] = val.strip()
+    if not out:
+        combined = os.environ.get("SKYDYVE_CONTEXT")
+        if combined and combined.strip():
+            for key, val in zip(("agent", "session", "run"), combined.strip().split(":")):
+                if val.strip():
+                    out[key] = val.strip()
+    return out or None
 
 
 def _merge_json_arg(base: dict[str, Any], raw_json: str | None) -> dict[str, Any]:
@@ -51,6 +75,9 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Skydyve — Linux desktop automation CLI, daemon, and MCP server.",
     )
     parser.add_argument("--json-out", action="store_true", help="Print output as formatted JSON.")
+    parser.add_argument("--agent", dest="meta_agent", default=None, help="Agent identifier for isolated session memory (or SKYDYVE_AGENT).")
+    parser.add_argument("--session", dest="meta_session", default=None, help="Session identifier for isolated session memory (or SKYDYVE_SESSION).")
+    parser.add_argument("--run", dest="meta_run", default=None, help="Run identifier for isolated session memory (or SKYDYVE_RUN).")
     sub = parser.add_subparsers(dest="command", required=True)
 
     # Setup & lifecycle
@@ -83,9 +110,22 @@ def _build_parser() -> argparse.ArgumentParser:
     # Tool commands
     def add_json_flag(p: argparse.ArgumentParser) -> None:
         p.add_argument("--json", dest="json_arg", help="Pass arguments as a JSON object.")
+        p.add_argument("--agent", dest="meta_agent", default=argparse.SUPPRESS, help="Agent identifier for isolated session memory.")
+        p.add_argument("--session", dest="meta_session", default=argparse.SUPPRESS, help="Session identifier for isolated session memory.")
+        p.add_argument("--run", dest="meta_run", default=argparse.SUPPRESS, help="Run identifier for isolated session memory.")
 
     def add_force_flag(p: argparse.ArgumentParser) -> None:
         p.add_argument("--force", action="store_true", help="Proceed even if user input was recently detected.")
+
+    def add_input_policy_flags(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--resume-when-idle", action="store_true", help="If focus-free input fails, wait 10s user idle then resume foreground; abort if user returns.")
+        p.add_argument("--require-background", action="store_true", help="Fail with needsForeground instead of raising/idle-resuming/foreground input.")
+        p.add_argument(
+            "--window-relative",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help="Treat x/y (or x1/y1/x2/y2) as window-relative coordinates.",
+        )
 
     def add_workspace_flag(p: argparse.ArgumentParser) -> None:
         p.add_argument("--workspace", action="store_true", help="Target Skydyve's isolated background Xvfb workspace.")
@@ -167,6 +207,7 @@ def _build_parser() -> argparse.ArgumentParser:
     add_workspace_flag(p_click)
     add_raise_flag(p_click)
     add_force_flag(p_click)
+    add_input_policy_flags(p_click)
     add_json_flag(p_click)
 
     p_move = sub.add_parser("move", help="Move pointer absolutely, relatively (dx/dy), or smoothly.")
@@ -201,6 +242,7 @@ def _build_parser() -> argparse.ArgumentParser:
     add_workspace_flag(p_fill)
     add_raise_flag(p_fill)
     add_force_flag(p_fill)
+    add_input_policy_flags(p_fill)
     add_json_flag(p_fill)
 
     p_type = sub.add_parser("type", help="Type literal text.")
@@ -211,6 +253,7 @@ def _build_parser() -> argparse.ArgumentParser:
     add_workspace_flag(p_type)
     add_raise_flag(p_type)
     add_force_flag(p_type)
+    add_input_policy_flags(p_type)
     add_json_flag(p_type)
 
     p_press = sub.add_parser("press", help="Press a key or shortcut combo.")
@@ -220,6 +263,7 @@ def _build_parser() -> argparse.ArgumentParser:
     add_workspace_flag(p_press)
     add_raise_flag(p_press)
     add_force_flag(p_press)
+    add_input_policy_flags(p_press)
     add_json_flag(p_press)
 
     p_hover = sub.add_parser("hover", help="Move pointer to a ref or coordinates.")
@@ -229,6 +273,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_hover.add_argument("--window", "-w")
     add_workspace_flag(p_hover)
     add_force_flag(p_hover)
+    add_raise_flag(p_hover)
+    add_input_policy_flags(p_hover)
     add_json_flag(p_hover)
 
     p_drag = sub.add_parser("drag", help="Drag between coordinates or refs.")
@@ -242,6 +288,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_drag.add_argument("--button", choices=["left", "right", "middle"], default="left")
     add_workspace_flag(p_drag)
     add_force_flag(p_drag)
+    add_raise_flag(p_drag)
+    add_input_policy_flags(p_drag)
     add_json_flag(p_drag)
 
     p_scroll = sub.add_parser("scroll", help="Scroll vertically/horizontally.")
@@ -253,7 +301,50 @@ def _build_parser() -> argparse.ArgumentParser:
     p_scroll.add_argument("--window", "-w")
     add_workspace_flag(p_scroll)
     add_force_flag(p_scroll)
+    add_raise_flag(p_scroll)
+    add_input_policy_flags(p_scroll)
     add_json_flag(p_scroll)
+
+    p_winput = sub.add_parser(
+        "window-input",
+        help="Focus-free target-directed input on a bound/explicit window (AT-SPI2 -> CDP -> XSendEvent).",
+    )
+    p_winput.add_argument(
+        "action",
+        choices=["click", "fill", "type", "press", "scroll", "drag", "hover", "invoke"],
+    )
+    p_winput.add_argument("--window", "-w")
+    p_winput.add_argument("--ref")
+    p_winput.add_argument("--selector")
+    p_winput.add_argument("--text")
+    p_winput.add_argument("--combo")
+    p_winput.add_argument("--x", type=float)
+    p_winput.add_argument("--y", type=float)
+    p_winput.add_argument("--x1", type=float)
+    p_winput.add_argument("--y1", type=float)
+    p_winput.add_argument("--x2", type=float)
+    p_winput.add_argument("--y2", type=float)
+    p_winput.add_argument("--from-ref")
+    p_winput.add_argument("--to-ref")
+    p_winput.add_argument("--dx", type=float, default=0.0)
+    p_winput.add_argument("--dy", type=float, default=0.0)
+    p_winput.add_argument("--button", choices=["left", "right", "middle"], default="left")
+    p_winput.add_argument("--double", action="store_true")
+    p_winput.add_argument("--clear", action=argparse.BooleanOptionalAction, default=True)
+    p_winput.add_argument("--paste", action="store_true")
+    p_winput.add_argument("--pointer", action="store_true")
+    add_workspace_flag(p_winput)
+    add_force_flag(p_winput)
+    add_raise_flag(p_winput)
+    p_winput.add_argument("--resume-when-idle", action="store_true")
+    p_winput.add_argument("--require-background", action="store_true")
+    p_winput.add_argument(
+        "--window-relative",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Coordinates are window-relative by default for window-input; pass --no-window-relative for screen coordinates.",
+    )
+    add_json_flag(p_winput)
 
     p_ctx = sub.add_parser("context", help="Read live desktop world model, deltas, dialogs, busy apps, and source health.")
     p_ctx.add_argument("--since", type=int, help="Return events with seq > since.")
@@ -319,13 +410,29 @@ def _build_parser() -> argparse.ArgumentParser:
             "action",
             nargs="?",
             default="summary",
-            choices=["summary", "list", "set-task", "clear", "target", "set-target", "clear-target"],
+            choices=[
+                "summary",
+                "list",
+                "set-task",
+                "clear",
+                "target",
+                "set-target",
+                "clear-target",
+                "contexts",
+                "set-origin",
+                "clear-origin",
+                "refocus",
+                "complete-task",
+            ],
         )
         p_mem.add_argument("--limit", type=int, default=15)
         p_mem.add_argument("--tool")
         p_mem.add_argument("--window", "-w")
         p_mem.add_argument("--task")
         p_mem.add_argument("--note")
+        p_mem.add_argument("--raise", dest="raise_window", action="store_true", help="Explicitly allow raising/focusing the origin window.")
+        p_mem.add_argument("--resume-when-idle", action="store_true", help="Wait for 10s user idle then focus the origin window; abort if user returns.")
+        p_mem.add_argument("--refocus", action=argparse.BooleanOptionalAction, default=None, help="For complete-task: attempt origin refocus (default true).")
         add_json_flag(p_mem)
 
     p_br = sub.add_parser("browser", help="Control a background Chromium browser via pure-stdlib CDP.")
@@ -435,6 +542,18 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     ns = parser.parse_args(argv)
     cmd = ns.command
+    global _CLI_META
+    _CLI_META = _meta_from_ns(ns)
+
+    def policy_args(target: dict[str, Any]) -> dict[str, Any]:
+        if getattr(ns, "resume_when_idle", False):
+            target["resumeWhenIdle"] = True
+        if getattr(ns, "require_background", False):
+            target["requireBackground"] = True
+        wr = getattr(ns, "window_relative", None)
+        if wr is not None:
+            target["windowRelative"] = bool(wr)
+        return target
 
     try:
         if cmd == "version":
@@ -520,7 +639,10 @@ def main(argv: list[str] | None = None) -> int:
         # Tool dispatch
         if cmd == "status":
             args = _merge_json_arg({}, ns.json_arg)
-            res = send_request("tool", {"name": "status", "args": args}, timeout=compute_tool_timeout("status", args))
+            status_kwargs: dict[str, Any] = {"timeout": compute_tool_timeout("status", args)}
+            if _CLI_META:
+                status_kwargs["meta"] = dict(_CLI_META)
+            res = send_request("tool", {"name": "status", "args": args}, **status_kwargs)
             _print_result(res, json_out=ns.json_out)
             if isinstance(res, dict):
                 mcp_info = res.get("mcp") or {}
@@ -631,6 +753,7 @@ def main(argv: list[str] | None = None) -> int:
                 args["force"] = True
             if getattr(ns, "raise_window", False):
                 args["raise"] = True
+            policy_args(args)
             return _call_tool("click", _merge_json_arg(args, ns.json_arg), ns.json_out)
         if cmd == "move":
             args = {"smooth": ns.smooth, "steps": ns.steps, "durationMs": ns.duration_ms}
@@ -676,6 +799,7 @@ def main(argv: list[str] | None = None) -> int:
                 args["force"] = True
             if getattr(ns, "raise_window", False):
                 args["raise"] = True
+            policy_args(args)
             return _call_tool("fill", _merge_json_arg(args, ns.json_arg), ns.json_out)
         if cmd == "type":
             args = {"paste": ns.paste}
@@ -691,6 +815,7 @@ def main(argv: list[str] | None = None) -> int:
                 args["force"] = True
             if getattr(ns, "raise_window", False):
                 args["raise"] = True
+            policy_args(args)
             return _call_tool("type", _merge_json_arg(args, ns.json_arg), ns.json_out)
         if cmd == "press":
             args = {}
@@ -706,6 +831,7 @@ def main(argv: list[str] | None = None) -> int:
                 args["force"] = True
             if getattr(ns, "raise_window", False):
                 args["raise"] = True
+            policy_args(args)
             return _call_tool("press", _merge_json_arg(args, ns.json_arg), ns.json_out)
         if cmd == "hover":
             args = {}
@@ -721,6 +847,9 @@ def main(argv: list[str] | None = None) -> int:
                 args["workspace"] = True
             if ns.force:
                 args["force"] = True
+            if getattr(ns, "raise_window", False):
+                args["raise"] = True
+            policy_args(args)
             return _call_tool("hover", _merge_json_arg(args, ns.json_arg), ns.json_out)
         if cmd == "drag":
             args = {"button": ns.button}
@@ -739,6 +868,9 @@ def main(argv: list[str] | None = None) -> int:
                 args["workspace"] = True
             if ns.force:
                 args["force"] = True
+            if getattr(ns, "raise_window", False):
+                args["raise"] = True
+            policy_args(args)
             return _call_tool("drag", _merge_json_arg(args, ns.json_arg), ns.json_out)
         if cmd == "scroll":
             args = {"dx": ns.dx, "dy": ns.dy}
@@ -749,7 +881,49 @@ def main(argv: list[str] | None = None) -> int:
                 args["workspace"] = True
             if ns.force:
                 args["force"] = True
+            if getattr(ns, "raise_window", False):
+                args["raise"] = True
+            policy_args(args)
             return _call_tool("scroll", _merge_json_arg(args, ns.json_arg), ns.json_out)
+        if cmd == "window-input":
+            args: dict[str, Any] = {
+                "action": ns.action,
+                "button": ns.button,
+                "dx": ns.dx,
+                "dy": ns.dy,
+                "clear": ns.clear,
+            }
+            for key, val in (
+                ("window", ns.window),
+                ("ref", ns.ref),
+                ("selector", ns.selector),
+                ("text", ns.text),
+                ("combo", ns.combo),
+                ("x", ns.x),
+                ("y", ns.y),
+                ("x1", ns.x1),
+                ("y1", ns.y1),
+                ("x2", ns.x2),
+                ("y2", ns.y2),
+                ("fromRef", ns.from_ref),
+                ("toRef", ns.to_ref),
+            ):
+                if val is not None:
+                    args[key] = val
+            if ns.double:
+                args["double"] = True
+            if ns.paste:
+                args["paste"] = True
+            if ns.pointer:
+                args["pointer"] = True
+            if ns.workspace:
+                args["workspace"] = True
+            if ns.force:
+                args["force"] = True
+            if getattr(ns, "raise_window", False):
+                args["raise"] = True
+            policy_args(args)
+            return _call_tool("window_input", _merge_json_arg(args, ns.json_arg), ns.json_out)
         if cmd == "context":
             args: dict[str, Any] = {"maxEvents": ns.max_events}
             if ns.since is not None:
@@ -838,6 +1012,13 @@ def main(argv: list[str] | None = None) -> int:
                 args["task"] = ns.task
             if ns.note is not None:
                 args["note"] = ns.note
+            if getattr(ns, "raise_window", False):
+                args["raise"] = True
+            if getattr(ns, "resume_when_idle", False):
+                args["resumeWhenIdle"] = True
+            refocus_opt = getattr(ns, "refocus", None)
+            if refocus_opt is not None:
+                args["refocus"] = bool(refocus_opt)
             return _call_tool("memory", _merge_json_arg(args, ns.json_arg), ns.json_out)
         if cmd == "browser":
             act = ns.action

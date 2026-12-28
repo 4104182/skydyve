@@ -50,10 +50,16 @@ Skydyve works across Linux distributions and desktop managers (GNOME, KDE Plasma
    - Sensitive fields (passwords, tokens, cookies, clipboard contents, network headers) are redacted before events enter the model.
 2. **Z-order-Safe Background Control:**
    - **Placement policy:** `zOrderPolicy: "background"` by default. `launch` opens apps **below** your windows (`placement: "below"`), strips activation tokens, arms the compositor to keep them lowered, verifies focus/stack with `ZOrderMeter`, and binds the new window as the target. `placement: "hidden"` (or `workspace: true`) uses an isolated Xvfb desktop; `placement: "foreground"`/`raise: true` requires explicit user permission.
-   - **Bound target:** `launch`, the first `snapshot { window }`, `windows { action: "target" }`, and `memory { action: "set_target" }` bind a target. Calls that omit `window` operate only on the bound target — Skydyve never falls back to the currently active window. Every window echo carries `{id, app, title, focusedByUser, stackIndex, occluded}`; closed targets return `gone: true`; unbound calls return `needsTarget: true` with `candidates`.
+   - **Bound target:** `launch`, the first `snapshot { window }`, `windows { action: "target" }`, and `memory { action: "set_target" }` bind a target. Bound targets/refs survive focus changes. Calls that omit `window` operate only on the bound target — Skydyve never falls back to the currently active window. Every window echo carries `{id, app, title, focusedByUser, stackIndex, occluded, hiddenWorkspace, capabilities: {atspiActions, editableText, cdp, xsend}}`; visible/unfocused and hidden-workspace windows report `focusedByUser: false` (stale snapshot focus flags are ignored); closed targets return `gone: true`; unbound calls return `needsTarget: true` with `candidates`. Per-target capabilities are reported in `windows`, `context`, and `status`.
+   - **Per-agent/session/run tracking:** pass MCP `meta`/`_meta` (`{agent, session, run}`), `SKYDYVE_AGENT`/`SKYDYVE_SESSION`/`SKYDYVE_RUN`/`SKYDYVE_CONTEXT`, or CLI `--agent/--session/--run` to isolate target, task, origin window, tabs, handoffs, and journal per agent/session/run; `memory { action: "contexts" }` lists them.
    - **Window-manager providers:** a GNOME Shell bridge extension (`org.skydyve.Shell`) for native Wayland stacking/lowering/no-raise focus; EWMH via `xprop`/`xdotool`/`wmctrl`/`xwininfo` for X11/XWayland; plus Sway, Hyprland, and KDE providers. If a bridge is unavailable, native Wayland degrades to `stackKnown: false`/`needsExtension` while semantic control continues.
-3. **Input Ladder (never fights the user):**
-   - AT-SPI2 actions, `EditableText`, `Selection`, `Value`, `scroll_to` → D-Bus `org.gtk.Actions`/MPRIS → browser CDP DOM events → X11/XWayland `XSendEvent` to the target window only → idle-gated keyboard focus lease (only when `focus_no_raise` is supported, the user is idle, and within `focusLeaseMaxMs`; aborts immediately on user input with `yieldedToUser`) → hidden Xvfb workspace → structured `needsForeground` with a `handoff` hint.
+3. **Focus-Free Background Input (`window_input` + shared router, never fights the user):**
+   - **True focus-free input:** `window_input` (actions `click|fill|type|press|scroll|drag|hover|invoke`) and the existing input tools route through one shared router in priority order: **AT-SPI2** no-focus actions / EditableText / caret-selection / Value / `scroll_to` with readback verification → D-Bus `org.gtk.Actions`/MPRIS → **per-tab browser CDP** (`Input.*`/DOM with `Emulation.setFocusEmulationEnabled`; never `Page.bringToFront`/`Target.activateTarget`) → **X11/XWayland `XSendEvent`** window-relative key/button/motion/wheel/drag events. Background paths never call focus/raise, `xdotool type/key/mousemove`, XTest, uinput, global paste, or touch the clipboard; they preserve focus, pointer position, and clipboard.
+   - **Coordinates:** `window_input` treats `x/y/x1/y1/x2/y2` as window-relative by default (`windowRelative: true`); pass `windowRelative: false` for screen coordinates.
+   - **Success contract:** `{ok, method, backgroundSafe, focusPreserved, targetFocusedByUser, verified, window}`. **Failure contract:** `{ok: false, needsForeground: true, reason, capabilities: {atspiActions, editableText, cdp, xsend}, idleResume, hint}`. There is no automatic focus-lease fallback; focusing happens only under explicit `raise: true`, `handoff`, or the opt-in idle-resume path.
+   - **Opt-in idle-resume:** settings defaults `resumeForegroundAfterIdle: true`, `resumeForegroundIdleMs: 10000`, `resumeForegroundMaxWaitMs: 15000`. Pass `resumeWhenIdle: true` per call to wait for 10s of user idle and resume foreground work if no background route works; if the user returns during the wait it aborts with `yieldedToUser: true` and never steals focus while the user is active. `requireBackground: true` forbids idle-resume/raise/foreground fallback.
+   - **Native Wayland limit:** GNOME offers no general API to route input to an unfocused native surface. AT-SPI-accessible apps and attached CDP tabs work focus-free; unsupported native Wayland apps return an honest `needsForeground` (offer `handoff`, hidden workspace, opt-in idle-resume, or an app adapter) and are never silently focused. Normal Chrome without remote debugging cannot be attached.
+   - **Post-task refocus:** after completing a task, focus back to the window where the agent using Skydyve is running via `memory { action: "complete_task" }` or `memory { action: "refocus" }` — only with explicit `raise: true` or `resumeWhenIdle: true`, never silently while the user is active. The origin window is auto-captured (or set via `SKYDYVE_AGENT_WINDOW` / `memory { action: "set_origin" }`).
    - If you are actively interacting, foreground input yields with `{"ok": false, "yieldedToUser": true}` instead of fighting your cursor or keyboard.
 4. **Full Browser Control (`browser` via CDP):**
    - Own headless Chromium profile over Chrome DevTools Protocol: `start`, `navigate`, `snapshot`, `dom` (shadow-root/iframe piercing, selectors/xpath, attrs/styles/rects), `ax` (accessibility tree), `events`, `click`, `fill`, `press`, `scroll`, `text`, `eval`, `tabs`, `stop`.
@@ -73,7 +79,8 @@ Skydyve works across Linux distributions and desktop managers (GNOME, KDE Plasma
 
 Your input and output always come first:
 
-- **Never raise or focus silently:** Focus/raise paths return `{ok: false, refused: "zOrderPolicy=background", needsForeground: true, hint}` unless the caller passes `raise: true` (or `placement: "foreground"` on `launch`) with explicit user permission. Every mutating tool measures and returns `zOrder: {raised, focusChanged, targetStackIndex, focusedByUser, focusWindow, stackKnown}` and sets `policyViolation: true` on unexpected raises.
+- **Never raise or focus silently:** Focus/raise paths return `{ok: false, refused: "zOrderPolicy=background", needsForeground: true, hint}` unless the caller passes `raise: true` (or `placement: "foreground"` on `launch`) with explicit user permission, or opts into idle-resume per call with `resumeWhenIdle: true` (10s idle wait, aborts with `yieldedToUser: true` if the user returns). Every mutating tool measures and returns `zOrder: {raised, focusChanged, targetStackIndex, focusedByUser, focusWindow, stackKnown}` and sets `policyViolation: true` on unexpected raises.
+- **Focus-free background input:** `window_input` and bound `click`/`fill`/`type`/`press`/`scroll`/`hover`/`drag` route AT-SPI2 → per-tab CDP → XSendEvent without focus, pointer movement, or clipboard changes; unsupported targets return honest `needsForeground` with `capabilities` and `idleResume` guidance.
 - **Automatic yielding:** Skydyve checks hardware idle time before any foreground pointer, keyboard, focus, or clipboard-write action. If you are actively interacting, it yields with `{"ok": false, "yieldedToUser": true, "userIdleMs": ...}`.
 - **Explicit override only:** Pass `--force` (CLI) or `force: true` (MCP) only when you explicitly permit interrupting active input.
 - **Background-safe by default:** `context`, `snapshot`, `actions`, browser DOM/AX/events, `system`, and direct AT-SPI2 widgets never grab your mouse or move focus.
@@ -116,7 +123,7 @@ Manual MCP entry:
 ## Session Memory, Context, Browser & Voice Mode
 
 ### Persistent Session Memory (`memory` / `history`)
-Skydyve records a rolling 500-event redacted journal (`~/.local/share/skydyve/history.jsonl`) and active working state (`~/.local/share/skydyve/session.json`, `0600` permissions) shared across MCP, CLI, and daemon restarts. It stores the bound target (`memory target` / `memory set-target` / `memory clear-target`), task notes, and launched windows/tabs. Sensitive keys (`password`, `secret`, `token`, `cookie`) and long payloads (`>120` chars) are redacted automatically.
+Skydyve records a rolling 500-event redacted journal (`~/.local/share/skydyve/history.jsonl`) and active working state (`~/.local/share/skydyve/session.json`, `0600` permissions) shared across MCP, CLI, and daemon restarts. It stores per-agent/session/run contexts (keyed `agent:session:run`, selectable via MCP `meta`/`_meta`, env vars, or CLI `--agent/--session/--run`; `memory contexts` lists them), the bound target (`memory target` / `memory set-target` / `memory clear-target`), task notes, origin window (`memory set-origin` / `clear-origin` / `refocus` / `complete-task`), and launched windows/tabs. Sensitive keys (`password`, `secret`, `token`, `cookie`) and long payloads (`>120` chars) are redacted automatically.
 
 ### Live Context (`context`)
 `context` returns the warm world model: `target`, `stack` (with `stackIndex`, `focused`, `occluded`), `focused`, `dialogs`, `busy`, `browser`, `system`, sequenced `events`, `cursor`, and `health` (per-source health, WM provider/connection/stack status, lag). Pass the previous `cursor` as `since` for deltas only. `wait_for` accepts `since` and `event` for event-driven waits.
@@ -158,6 +165,9 @@ Settings live in `~/.config/skydyve/settings.json` (defaults applied automatical
   "backgroundPlacement": "below",
   "focusLeaseIdleMs": 1500,
   "focusLeaseMaxMs": 3000,
+  "resumeForegroundAfterIdle": true,
+  "resumeForegroundIdleMs": 10000,
+  "resumeForegroundMaxWaitMs": 15000,
   "keepBelowWatch": true,
   "zOrderSettleMs": 200,
   "contextMaxEvents": 1000,
@@ -234,6 +244,20 @@ skydyve fill e4 "hello world"
 skydyve type "text" --paste
 skydyve press "Control+s"
 
+# True focus-free background input on a bound/explicit window
+# (AT-SPI2 -> per-tab CDP -> XSendEvent; window-relative coords by default)
+skydyve window-input click --window w2 --x 40 --y 80
+skydyve window-input fill --window w2 --selector "#search" --text "skydyve"
+skydyve window-input press --window w2 --combo "Control+s"
+skydyve window-input click --window w2 --selector "#go" --require-background
+# Opt-in idle-resume: wait for 10s user idle, abort if user returns
+skydyve window-input click --window w2 --x 40 --y 80 --resume-when-idle
+
+# Per-agent/session/run isolation and post-task refocus
+skydyve --agent codex --session s1 --run r1 memory target
+skydyve memory set-origin w1
+skydyve memory complete-task --resume-when-idle
+
 # Event-driven wait, clipboard, handoff, and batched steps
 skydyve wait-for --since 42 --event browser.dialog --timeout 15
 skydyve wait-for --text "Done" --timeout 15
@@ -251,7 +275,7 @@ Every tool subcommand also accepts `--json '<object>'` and `--json-out`.
 | `status` | Session, `wm`/bridge, `target`, `context` health, `mcp`, `memory`, `browser`, `voice`, input backend, workspace, AT-SPI2, OCR |
 | `context` | Live world model + event deltas (`since`), `include` sections, `maxEvents`, `window` filter |
 | `system` | Read-only OS state: `processes`, `sessions`, `power`, `network`, `notifications`, `logs`, `mounts`, `all` (bounded, no shell) |
-| `memory` | Persistent session memory (`summary`/`list`/`set_task`/`clear`) plus target binding (`target`/`set_target`/`clear_target`) |
+| `memory` | Per-agent/session/run memory (`summary`/`list`/`set_task`/`clear`), target binding (`target`/`set_target`/`clear_target`), contexts, origin/refocus (`set_origin`/`clear_origin`/`refocus`/`complete_task`) |
 | `browser` | Background Chromium CDP: `status`/`start`/`navigate`/`snapshot`/`dom`/`ax`/`events`/`click`/`fill`/`press`/`scroll`/`text`/`eval`/`tabs`/`stop` |
 | `voice` | Agent-powered opt-in voice input, acoustic telemetry, `calibrate`, `configure`, `resolve`, safe routing |
 | `windows` | List windows (`w1`, `w2`, ...) with stack/occlusion, bind `target`, or `focus`/`close`/`minimize`/`maximize` (focus gated) |
@@ -261,15 +285,16 @@ Every tool subcommand also accepts `--json '<object>'` and `--json-out`.
 | `set_value` | Set a slider/spinbutton value via AT-SPI2 `Value` (background-safe) |
 | `workspace` | Manage isolated `Xvfb` (+ optional `openbox`) background desktop (`status`/`start`/`stop`) |
 | `snapshot` | Compact semantic UI outline (`e*`) of the bound/explicit target; optional internal OCR for visible/workspace targets |
-| `click` | Act on an `e*` ref, internal OCR ref, or coordinates through the input ladder; returns `needsForeground` when unsafe |
+| `window_input` | Focus-free target-directed input (`click`/`fill`/`type`/`press`/`scroll`/`drag`/`hover`/`invoke`): AT-SPI2 → per-tab CDP → XSendEvent; window-relative coords by default; returns success contract or `needsForeground` with `capabilities` + `idleResume` |
+| `click` | Act on an `e*` ref, internal OCR ref, or coordinates through the shared focus-free router; returns `needsForeground` when unsafe |
 | `move` | Move pointer to `(x, y)`, ref, or relative `(dx, dy)` |
 | `mouse_button` | Press (`down`) or release (`up`) a mouse button |
-| `fill` | Fill an input ref (`EditableText` → ladder/lease → `needsForeground`) |
+| `fill` | Fill an input ref via AT-SPI2 EditableText (readback verified) → CDP/XSendEvent → `needsForeground`; clipboard preserved |
 | `type` | Type literal text (or clipboard-preserving paste) |
-| `press` | Press a key or shortcut via AT-SPI2/lease/`needsForeground` |
-| `hover` | Move pointer to a coordinate-valid ref or `(x, y)`; occluded refs return `needsForeground` |
-| `drag` | Drag and drop between refs or coordinates; occluded refs return `needsForeground` |
-| `scroll` | AT-SPI2 `scroll_to` when `dx=dy=0`, else wheel scroll through the ladder |
+| `press` | Press a key or shortcut via focus-free router (CDP Input / XSendEvent) or `needsForeground` |
+| `hover` | Move pointer to a coordinate-valid ref or `(x, y)`; bound targets try CDP/XSendEvent first, occluded targets return `needsForeground` |
+| `drag` | Drag and drop between refs or coordinates; bound targets try CDP/XSendEvent first, occluded targets return `needsForeground` |
+| `scroll` | AT-SPI2 `scroll_to` when `dx=dy=0`, else CDP/XSendEvent wheel scroll; returns `needsForeground` when unsafe |
 | `wait_for` | Event-driven wait (`since`/`event`) and text/window/app/ref condition polling |
 | `clipboard` | `get`, `set`, or `copy_focused` |
 | `handoff` | Notify user (`Continue` button / `skydyve resume`) and wait |
@@ -292,8 +317,10 @@ Disables and removes the Skydyve Bridge GNOME extension, removes Skydyve MCP ent
 - **`needsRelogin` / `needsExtension` on GNOME Wayland:** Install with `skydyve install` (or `skydyve install --no-extension` to skip) and log out/in once so the Bridge extension loads. Until then native Wayland runs in degraded semantic mode while X11/XWayland stack control still works.
 - **`needsTarget: true`:** Bind a candidate from `candidates` via `windows { action: "target", window: "wX" }`, `snapshot { window: "wX" }`, or `memory { action: "set_target", window: "wX" }`.
 - **`gone: true`:** The bound window closed; bind a new target.
-- **`needsForeground: true` / `refused: "zOrderPolicy=background"`:** The target is occluded/unfocused and no background-safe input path succeeded. Use `actions`/`context`/`browser`, ask the user to bring the window forward, or use `handoff`.
-- **`yieldedToUser: true`:** The user is active; wait or switch to background-safe tools.
+- **`needsForeground: true` / `refused: "zOrderPolicy=background"`:** The target is occluded/unfocused and no background-safe input path succeeded. Check `capabilities: {atspiActions, editableText, cdp, xsend}` and `idleResume`; use `actions`/`context`/`browser`, `handoff`, hidden workspace, or opt-in `resumeWhenIdle: true`. Native Wayland apps without AT-SPI actions/editable text or CDP cannot receive focus-free input; normal Chrome without remote debugging cannot be attached via CDP.
+- **`yieldedToUser: true`:** The user is active (or returned during an idle-resume wait); wait or switch to background-safe tools.
+- **Idle-resume:** `resumeWhenIdle: true` waits for 10s of user idle (`resumeForegroundIdleMs`, `resumeForegroundMaxWaitMs`), then resumes foreground input; aborts with `yieldedToUser: true` if the user returns.
+- **Post-task refocus:** `memory refocus` / `complete-task` only focuses the origin window with explicit `raise: true` or `resumeWhenIdle: true`; otherwise it returns `needsForeground` with guidance.
 
 ## Running Tests
 

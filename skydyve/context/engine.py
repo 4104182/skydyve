@@ -214,6 +214,8 @@ class ContextEngine:
                     "focusedByUser": bool(match.get("focused")),
                     "stackIndex": match.get("stackIndex"),
                     "occluded": bool(match.get("occluded")),
+                    "minimized": bool(match.get("minimized")),
+                    "hiddenWorkspace": bool(match.get("hiddenWorkspace")),
                     "wmId": match.get("wmId"),
                     "pid": match.get("pid"),
                     "gone": False,
@@ -243,10 +245,13 @@ class ContextEngine:
                     "title": w.get("title"),
                     "stackIndex": w.get("stackIndex"),
                     "focused": bool(w.get("focused")),
+                    "focusedByUser": bool(w.get("focused")),
                     "occluded": bool(w.get("occluded")),
                     "minimized": bool(w.get("minimized")),
+                    "hiddenWorkspace": bool(w.get("hiddenWorkspace")),
                     "workspace": w.get("workspace"),
                     "wmId": w.get("wmId"),
+                    "capabilities": w.get("capabilities"),
                 }
                 for w in wins
                 if isinstance(w, dict)

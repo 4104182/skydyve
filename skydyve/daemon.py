@@ -44,7 +44,10 @@ class SkydyveDaemon:
         if method == "tool":
             name = str(params["name"])
             args = params.get("args") or {}
-            return self.engine.dispatch(name, args)
+            meta = params.get("meta")
+            if not isinstance(meta, dict):
+                meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else None
+            return self.engine.dispatch(name, args, meta=meta)
         if method == "pair":
             res = self.backend.connect(interactive=True)
             if (

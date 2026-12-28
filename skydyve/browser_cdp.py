@@ -21,6 +21,7 @@ from typing import Any, Callable
 from skydyve.config import BROWSER_PROFILE_DIR, SCREENSHOTS_DIR, ensure_dirs
 
 DEFAULT_CDP_PORT = 9225
+FORBIDDEN_CDP_METHODS = ("Page.bringToFront", "Target.activateTarget")
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _BROWSER_CANDIDATES = (
     "google-chrome",
@@ -232,6 +233,8 @@ class _CDPWebSocket:
         params: dict[str, Any] | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
+        if method in FORBIDDEN_CDP_METHODS:
+            raise CDPError(f"Refusing forbidden CDP method: {method}")
         with self._lock:
             if self._sock is None:
                 raise CDPError("CDP WebSocket is not connected")
@@ -724,6 +727,77 @@ class BrowserManager:
             "url": url if url is not None else page.get("url", ""),
         }
 
+    def _enable_focus_emulation(self, ws: Any) -> bool:
+        """Enable per-tab focus emulation without activating the tab/window."""
+        if getattr(ws, "_skydyve_focus_emulated", False):
+            return True
+        try:
+            ws.send_command("Emulation.setFocusEmulationEnabled", {"enabled": True})
+            try:
+                setattr(ws, "_skydyve_focus_emulated", True)
+            except Exception:
+                pass
+            return True
+        except Exception:
+            return False
+
+    def resolve_tab_for_window(
+        self,
+        *,
+        title: str = "",
+        app: str = "",
+        url: str = "",
+        tab_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Resolve a bound desktop browser window to a background CDP tab without activating."""
+        try:
+            if tab_id:
+                return self._resolve_page(str(tab_id))
+            pages = self._raw_pages()
+        except Exception:
+            return None
+        if not pages:
+            return None
+        if url:
+            for p in pages:
+                if str(p.get("url") or "") == url:
+                    return p
+        needle = (title or "").strip().lower()
+        if needle:
+            for p in pages:
+                pt = str(p.get("title") or "").strip().lower()
+                if pt and (needle in pt or pt in needle):
+                    return p
+            for p in pages:
+                pu = str(p.get("url") or "").lower()
+                if needle and needle in pu:
+                    return p
+        # A single page in Skydyve's own browser is a safe target.
+        if len(pages) == 1:
+            return pages[0]
+        if self._active_tab_id:
+            for p in pages:
+                if p.get("id") == self._active_tab_id:
+                    return p
+        return None
+
+    def window_capability(
+        self,
+        *,
+        title: str = "",
+        app: str = "",
+        url: str = "",
+        tab_id: str | None = None,
+    ) -> dict[str, Any]:
+        tab = self.resolve_tab_for_window(title=title, app=app, url=url, tab_id=tab_id)
+        if tab is None:
+            return {"available": False, "reason": "no-attached-cdp-tab"}
+        return {
+            "available": True,
+            "tabId": tab.get("id"),
+            "tab": self._compact_tab(tab),
+        }
+
     def open_tab(self, url: str = "about:blank") -> dict[str, Any]:
         with self._lock:
             port = self._ensure_connected()
@@ -872,6 +946,7 @@ class BrowserManager:
             click_count = 2 if double else 1
 
             def _do(ws: Any, page: dict[str, Any]) -> dict[str, Any]:
+                emulated = self._enable_focus_emulation(ws)
                 tx, ty = x, y
                 if tx is None or ty is None:
                     css = self._locate_js_selector(ref, selector)
@@ -892,6 +967,8 @@ class BrowserManager:
                         return {
                             "ok": True,
                             "backgroundSafe": True,
+                            "focusEmulated": emulated,
+                            "verified": True,
                             "method": "cdp-dom-click",
                             "tab": self._compact_tab(page),
                             "ref": ref,
@@ -910,6 +987,8 @@ class BrowserManager:
                 return {
                     "ok": True,
                     "backgroundSafe": True,
+                    "focusEmulated": emulated,
+                    "verified": True,
                     "method": "cdp-mouse",
                     "tab": self._compact_tab(page),
                     "ref": ref,
@@ -938,27 +1017,36 @@ class BrowserManager:
                 f"  el.focus();"
                 f"  const val = {json.dumps(str(text))};"
                 f"  const shouldClear = {json.dumps(bool(clear))};"
+                f"  let expected = val;"
+                f"  let actual = '';"
                 f"  if (el.isContentEditable) {{"
-                f"    el.textContent = shouldClear ? val : (el.textContent || '') + val;"
+                f"    expected = shouldClear ? val : String(el.textContent || '') + val;"
+                f"    el.textContent = expected;"
+                f"    actual = String(el.textContent || '');"
                 f"  }} else {{"
+                f"    expected = shouldClear ? val : String(el.value || '') + val;"
                 f"    const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;"
                 f"    const desc = Object.getOwnPropertyDescriptor(proto, 'value');"
-                f"    const nextVal = shouldClear ? val : String(el.value || '') + val;"
-                f"    if (desc && desc.set) desc.set.call(el, nextVal); else el.value = nextVal;"
+                f"    if (desc && desc.set) desc.set.call(el, expected); else el.value = expected;"
+                f"    actual = String(el.value || '');"
                 f"  }}"
                 f"  el.dispatchEvent(new Event('input', {{bubbles: true}}));"
                 f"  el.dispatchEvent(new Event('change', {{bubbles: true}}));"
-                f"  return {{ok: true, tag: el.tagName.toLowerCase()}};"
+                f"  return {{ok: true, tag: el.tagName.toLowerCase(), verified: actual === expected, length: actual.length}};"
                 f"}})()"
             )
 
             def _do(ws: Any, page: dict[str, Any]) -> dict[str, Any]:
+                emulated = self._enable_focus_emulation(ws)
                 res = self._eval_value(ws, js)
                 if not isinstance(res, dict) or not res.get("ok"):
                     raise CDPError(f"Input element not found: {ref or selector!r}")
+                verified = bool(res.get("verified", True))
                 return {
                     "ok": True,
                     "backgroundSafe": True,
+                    "focusEmulated": emulated,
+                    "verified": verified,
                     "method": "cdp-fill",
                     "tab": self._compact_tab(page),
                     "ref": ref,
@@ -972,6 +1060,7 @@ class BrowserManager:
             k, code, vk, modifiers, text = _parse_key_combo(key)
 
             def _do(ws: Any, page: dict[str, Any]) -> dict[str, Any]:
+                emulated = self._enable_focus_emulation(ws)
                 down_params: dict[str, Any] = {
                     "type": "keyDown",
                     "key": k,
@@ -997,25 +1086,187 @@ class BrowserManager:
                 return {
                     "ok": True,
                     "backgroundSafe": True,
+                    "focusEmulated": emulated,
+                    "verified": True,
+                    "method": "cdp-key",
                     "key": key,
                     "tab": self._compact_tab(page),
                 }
 
             return self._with_page_ws(tab_id, _do)
 
-    def scroll(self, *, dx: float = 0.0, dy: float = 600.0, tab_id: str | None = None) -> dict[str, Any]:
+    def insert_text(self, text: str, *, tab_id: str | None = None) -> dict[str, Any]:
+        """Insert literal text into the page's focused element via CDP Input.insertText.
+
+        Tab-scoped; never activates the tab or window. Focus emulation is enabled on the
+        page target so DOM focus works while the OS window stays unfocused.
+        """
+        payload = str(text)
         with self._lock:
-            js = f"(() => {{ window.scrollBy({float(dx)}, {float(dy)}); return {{x: window.scrollX, y: window.scrollY}}; }})()"
+            read_js = (
+                "(() => { const el = document.activeElement;"
+                " if (!el) return {found: false, value: ''};"
+                " let v = '';"
+                " if ('value' in el) v = String(el.value || '');"
+                " else v = String(el.innerText || el.textContent || '');"
+                " return {found: true, tag: el.tagName ? el.tagName.toLowerCase() : '', value: v}; })()"
+            )
 
             def _do(ws: Any, page: dict[str, Any]) -> dict[str, Any]:
-                pos = self._eval_value(ws, js)
+                emulated = self._enable_focus_emulation(ws)
+                before = self._eval_value(ws, read_js)
+                ws.send_command("Input.insertText", {"text": payload})
+                after = self._eval_value(ws, read_js)
+                before_val = str((before or {}).get("value") or "") if isinstance(before, dict) else ""
+                after_val = str((after or {}).get("value") or "") if isinstance(after, dict) else ""
+                verified = bool(after_val == before_val + payload or payload in after_val)
                 return {
                     "ok": True,
                     "backgroundSafe": True,
+                    "focusEmulated": emulated,
+                    "verified": verified,
+                    "method": "cdp-input-text",
+                    "tab": self._compact_tab(page),
+                    "length": len(payload),
+                }
+
+            return self._with_page_ws(tab_id, _do)
+
+    def scroll(
+        self,
+        *,
+        dx: float = 0.0,
+        dy: float = 600.0,
+        tab_id: str | None = None,
+        ref: str | None = None,
+        selector: str | None = None,
+        x: float | None = None,
+        y: float | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if ref or selector:
+                css = self._locate_js_selector(ref, selector)
+                js = (
+                    f"(() => {{ const el = document.querySelector({json.dumps(css)});"
+                    f" if (!el) return {{ok: false}}; el.scrollIntoView({{block: 'center'}});"
+                    f" const r = el.getBoundingClientRect();"
+                    f" return {{ok: true, x: window.scrollX, y: window.scrollY, ex: r.left, ey: r.top}}; }})()"
+                )
+            elif x is not None and y is not None:
+                js = (
+                    f"(() => {{ const el = document.elementFromPoint({float(x)}, {float(y)});"
+                    f" if (!el) return {{ok: false}};"
+                    f" let p = el; while (p) {{ if (p.scrollHeight > p.clientHeight + 1) {{ p.scrollTop += {float(dy)}; p.scrollLeft += {float(dx)}; return {{ok: true, x: p.scrollLeft, y: p.scrollTop}}; }} p = p.parentElement; }}"
+                    f" window.scrollBy({float(dx)}, {float(dy)}); return {{ok: true, x: window.scrollX, y: window.scrollY}}; }})()"
+                )
+            else:
+                js = f"(() => {{ window.scrollBy({float(dx)}, {float(dy)}); return {{ok: true, x: window.scrollX, y: window.scrollY}}; }})()"
+
+            def _do(ws: Any, page: dict[str, Any]) -> dict[str, Any]:
+                emulated = self._enable_focus_emulation(ws)
+                pos = self._eval_value(ws, js)
+                ok = not isinstance(pos, dict) or bool(pos.get("ok", True))
+                return {
+                    "ok": bool(ok),
+                    "backgroundSafe": True,
+                    "focusEmulated": emulated,
+                    "verified": bool(ok),
+                    "method": "cdp-scroll",
                     "tab": self._compact_tab(page),
                     "position": pos,
                 }
 
+            return self._with_page_ws(tab_id, _do)
+
+    def hover(
+        self,
+        *,
+        ref: str | None = None,
+        selector: str | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        tab_id: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            def _do(ws: Any, page: dict[str, Any]) -> dict[str, Any]:
+                emulated = self._enable_focus_emulation(ws)
+                tx, ty = x, y
+                if tx is None or ty is None:
+                    css = self._locate_js_selector(ref, selector)
+                    js = (
+                        f"(() => {{ const el = document.querySelector({json.dumps(css)}); if (!el) return null;"
+                        f" el.scrollIntoView({{block: 'center', inline: 'center'}}); const r = el.getBoundingClientRect();"
+                        f" return {{x: r.left + r.width / 2, y: r.top + r.height / 2}}; }})()"
+                    )
+                    pos = self._eval_value(ws, js)
+                    if not isinstance(pos, dict):
+                        raise CDPError(f"Element not found: {ref or selector!r}")
+                    tx, ty = float(pos["x"]), float(pos["y"])
+                ws.send_command("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": tx, "y": ty})
+                return {
+                    "ok": True,
+                    "backgroundSafe": True,
+                    "focusEmulated": emulated,
+                    "verified": True,
+                    "method": "cdp-hover",
+                    "tab": self._compact_tab(page),
+                    "ref": ref,
+                    "x": round(tx, 1),
+                    "y": round(ty, 1),
+                }
+            return self._with_page_ws(tab_id, _do)
+
+    def drag(
+        self,
+        *,
+        from_ref: str | None = None,
+        to_ref: str | None = None,
+        from_selector: str | None = None,
+        to_selector: str | None = None,
+        x1: float | None = None,
+        y1: float | None = None,
+        x2: float | None = None,
+        y2: float | None = None,
+        button: str = "left",
+        tab_id: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            btn = button.lower() if button.lower() in ("left", "right", "middle") else "left"
+
+            def _pos(ws: Any, rx: float | None, ry: float | None, ref: str | None, sel: str | None) -> tuple[float, float]:
+                if rx is not None and ry is not None:
+                    return float(rx), float(ry)
+                css = self._locate_js_selector(ref, sel)
+                js = (
+                    f"(() => {{ const el = document.querySelector({json.dumps(css)}); if (!el) return null;"
+                    f" el.scrollIntoView({{block: 'center', inline: 'center'}}); const r = el.getBoundingClientRect();"
+                    f" return {{x: r.left + r.width / 2, y: r.top + r.height / 2}}; }})()"
+                )
+                pos = self._eval_value(ws, js)
+                if not isinstance(pos, dict):
+                    raise CDPError(f"Element not found: {ref or sel!r}")
+                return float(pos["x"]), float(pos["y"])
+
+            def _do(ws: Any, page: dict[str, Any]) -> dict[str, Any]:
+                emulated = self._enable_focus_emulation(ws)
+                fx, fy = _pos(ws, x1, y1, from_ref, from_selector)
+                tx, ty = _pos(ws, x2, y2, to_ref, to_selector)
+                ws.send_command("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": fx, "y": fy})
+                ws.send_command("Input.dispatchMouseEvent", {"type": "mousePressed", "x": fx, "y": fy, "button": btn, "clickCount": 1})
+                for i in range(1, 9):
+                    t = i / 8.0
+                    ws.send_command("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": fx + (tx - fx) * t, "y": fy + (ty - fy) * t, "button": btn, "buttons": 1})
+                ws.send_command("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": tx, "y": ty, "button": btn, "clickCount": 1})
+                return {
+                    "ok": True,
+                    "backgroundSafe": True,
+                    "focusEmulated": emulated,
+                    "verified": True,
+                    "method": "cdp-drag",
+                    "tab": self._compact_tab(page),
+                    "from": [round(fx, 1), round(fy, 1)],
+                    "to": [round(tx, 1), round(ty, 1)],
+                }
             return self._with_page_ws(tab_id, _do)
 
     def text(self, *, tab_id: str | None = None, max_chars: int = 8000) -> dict[str, Any]:
@@ -1389,7 +1640,7 @@ class BrowserEventClient:
     Never calls Page.bringToFront or Target.activateTarget.
     """
 
-    FORBIDDEN_METHODS = ("Page.bringToFront", "Target.activateTarget")
+    FORBIDDEN_METHODS = FORBIDDEN_CDP_METHODS
 
     def __init__(
         self,

@@ -29,6 +29,12 @@ class PlacementPolicy:
         self.background_placement = placement if placement in ("below", "hidden", "foreground") else "below"
         self.focus_lease_idle_ms = int(self.settings.get("focusLeaseIdleMs", 1500) or 1500)
         self.focus_lease_max_ms = int(self.settings.get("focusLeaseMaxMs", 3000) or 3000)
+        self.resume_foreground_after_idle = bool(self.settings.get("resumeForegroundAfterIdle", True))
+        self.resume_foreground_idle_ms = max(1000, int(self.settings.get("resumeForegroundIdleMs", 10000) or 10000))
+        self.resume_foreground_max_wait_ms = max(
+            self.resume_foreground_idle_ms,
+            int(self.settings.get("resumeForegroundMaxWaitMs", 15000) or 15000),
+        )
         self.keep_below_watch = bool(self.settings.get("keepBelowWatch", True))
         self.z_order_settle_ms = max(0, min(250, int(self.settings.get("zOrderSettleMs", 200) or 0)))
 
@@ -57,6 +63,30 @@ class PlacementPolicy:
         if self.allows_explicit_raise(args):
             return None
         return self.raise_refusal(action, window)
+
+    def allows_idle_resume(self, args: dict[str, Any] | None) -> bool:
+        """Idle-resumed foreground work is opt-in per call and must be enabled by policy."""
+        params = args or {}
+        return bool(self.resume_foreground_after_idle and params.get("resumeWhenIdle"))
+
+    def idle_resume_info(self, idle_ms: int | None = None, *, user_active: bool | None = None) -> dict[str, Any]:
+        required = self.resume_foreground_idle_ms
+        current = max(0, int(idle_ms)) if idle_ms is not None else None
+        remaining = max(0, required - current) if current is not None else required
+        return {
+            "allowed": bool(self.resume_foreground_after_idle),
+            "eligible": bool(self.resume_foreground_after_idle and current is not None),
+            "idleRequiredMs": required,
+            "maxWaitMs": self.resume_foreground_max_wait_ms,
+            "currentIdleMs": current,
+            "waitMs": remaining,
+            "ready": bool(current is not None and current >= required),
+            "userActive": bool(user_active) if user_active is not None else None,
+            "instruction": (
+                "Retry with resumeWhenIdle:true to let Skydyve wait until the user has been idle "
+                f"for {required}ms, then resume foreground input while aborting if the user returns."
+            ),
+        }
 
     def resolve_launch_placement(self, args: dict[str, Any] | None) -> str:
         params = args or {}

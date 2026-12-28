@@ -112,6 +112,37 @@ class UserPriorityGuard:
                 )
             self._sleeper(0.1)
 
+    def wait_until_idle(
+        self,
+        required_idle_ms: int,
+        *,
+        timeout_seconds: float = 15.0,
+        poll_seconds: float = 0.1,
+    ) -> tuple[bool, int | None, bool]:
+        """Wait until the real user has been idle for ``required_idle_ms``.
+
+        Returns ``(ready, idle_ms, user_active)``. Never raises on timeout.
+        """
+        required = max(0, int(required_idle_ms))
+        deadline = self._clock() + max(0.0, float(timeout_seconds))
+        prev_idle: int | None = None
+        while True:
+            idle_ms = self._idle_provider()
+            active, effective_idle = self.is_user_active()
+            if idle_ms is None:
+                idle_ms = effective_idle
+            cur = int(idle_ms) if idle_ms is not None else None
+            if cur is not None and cur >= required:
+                return True, cur, active
+            # If idle time resets while we wait, the user returned: abort immediately.
+            if prev_idle is not None and cur is not None and cur + 50 < prev_idle:
+                return False, cur, True
+            if cur is not None:
+                prev_idle = cur
+            if self._clock() >= deadline:
+                return False, cur, active
+            self._sleeper(max(0.02, float(poll_seconds)))
+
     def status(self) -> dict[str, Any]:
         """Return current user-priority guard state for `skydyve status`."""
         active, idle_ms = self.is_user_active()
