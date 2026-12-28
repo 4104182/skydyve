@@ -292,8 +292,7 @@ class TestSequentialTyping(unittest.TestCase):
                     ("Input.insertText", "e"),
                     ("Input.insertText", "r"),
                     ("Input.insertText", "e"),
-                    ("Input.dispatchKeyEvent", "Tab"),
-                    ("Input.dispatchKeyEvent", "Tab"),
+                    ("Input.insertText", "\t"),
                     ("Input.insertText", "!"),
                 ],
             )

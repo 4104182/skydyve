@@ -1028,26 +1028,8 @@ class BrowserManager:
                     },
                 )
             elif ch == "\t":
-                ws.send_command(
-                    "Input.dispatchKeyEvent",
-                    {
-                        "type": "keyDown",
-                        "key": "Tab",
-                        "code": "Tab",
-                        "windowsVirtualKeyCode": 9,
-                        "nativeVirtualKeyCode": 9,
-                    },
-                )
-                ws.send_command(
-                    "Input.dispatchKeyEvent",
-                    {
-                        "type": "keyUp",
-                        "key": "Tab",
-                        "code": "Tab",
-                        "windowsVirtualKeyCode": 9,
-                        "nativeVirtualKeyCode": 9,
-                    },
-                )
+                # Use Input.insertText for literal tab characters so focus never jumps out of inputs/textareas.
+                ws.send_command("Input.insertText", {"text": "\t"})
             else:
                 ws.send_command("Input.insertText", {"text": ch})
             if sleep_s > 0 and idx + 1 < total:
