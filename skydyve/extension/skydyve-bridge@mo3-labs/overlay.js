@@ -14,6 +14,7 @@ import {
   DEFAULT_HUD_OPACITY,
   DEFAULT_HUD_STATE,
   HEX_CONTENT_W,
+  HEX_CONTROLS_W,
   HUD_HEIGHT,
   HUD_WIDTH,
   MARGIN_RIGHT,
@@ -23,6 +24,7 @@ import {
   drawSkydyveLogo,
   getHexLayout,
   interpolateHexFrame,
+  isInteractiveTarget,
   normalizeHudState,
   pointInHex,
   traceHex,
@@ -51,6 +53,10 @@ function setButtonLabel(button, text) {
   const next = String(text || '');
   if (button._skydyveLabel === next) return;
   button._skydyveLabel = next;
+  if (button._skydyveLabelActor) {
+    setLabelText(button._skydyveLabelActor, next);
+    return;
+  }
   try {
     if (typeof button.set_label === 'function') button.set_label(next);
     else button.label = next;
@@ -105,6 +111,7 @@ export class SkydyveHud {
     this._collapseProgress = 0.0;
     this._animTimer = 0;
     this._hexSlots = [];
+    this._interactiveButtons = [];
     this._collapsedBox = null;
     this._collapsedLogLabel = null;
   }
@@ -202,6 +209,19 @@ export class SkydyveHud {
     this._animTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, COLLAPSE_FRAME_MS, step);
   }
 
+  _eventInHex(event, hex) {
+    if (!event || !this._root || !hex) return true;
+    try {
+      if (typeof event.get_coords !== 'function' || typeof this._root.transform_stage_point !== 'function') {
+        return true;
+      }
+      const [sx, sy] = event.get_coords();
+      const [ok, lx, ly] = this._root.transform_stage_point(sx, sy);
+      if (ok === true) return pointInHex(lx, ly, hex.cx, hex.cy, hex.r);
+    } catch (_e) { /* fall back to box bounds */ }
+    return true;
+  }
+
   _syncCollapseOpacity() {
     const p = this._collapseProgress;
     const expandedAlpha = Math.round(255 * Math.max(0, 1.0 - p * 2.1));
@@ -212,7 +232,12 @@ export class SkydyveHud {
       try {
         slot.opacity = expandedAlpha;
         slot.visible = !isFullyCollapsed;
-        slot.reactive = !isFullyCollapsed;
+        slot.reactive = !isFullyCollapsed && Boolean(slot._skydyveCollapsible);
+      } catch (_e) { /* ignore */ }
+    }
+    for (const btn of this._interactiveButtons) {
+      try {
+        btn.reactive = !isFullyCollapsed;
       } catch (_e) { /* ignore */ }
     }
     if (this._collapsedBox) {
@@ -311,38 +336,42 @@ export class SkydyveHud {
     }
   }
 
-  _makeHexSlot(hexId, extraClass = '') {
+  _makeHexSlot(hexId, extraClass = '', {collapsible = true, width = HEX_CONTENT_W} = {}) {
     const h = this._hexMap[hexId];
     const box = new St.BoxLayout({
       vertical: true,
       style_class: extraClass ? `skydyve-hex-slot ${extraClass}` : 'skydyve-hex-slot',
-      width: HEX_CONTENT_W,
+      width,
       x_align: Clutter.ActorAlign.CENTER,
       y_align: Clutter.ActorAlign.CENTER,
-      reactive: true,
+      reactive: Boolean(collapsible),
       can_focus: false,
     });
-    const px = Math.round(h.cx - HEX_CONTENT_W / 2);
+    box._skydyveCollapsible = Boolean(collapsible);
+    box._skydyveNoCollapse = !collapsible;
+    const px = Math.round(h.cx - width / 2);
     const py = Math.round(h.cy - 48);
     if (typeof box.set_position === 'function') box.set_position(px, py);
     else {
       box.x = px;
       box.y = py;
     }
-    try {
-      box.connect('button-press-event', (_actor, event) => {
-        const src = event && typeof event.get_source === 'function' ? event.get_source() : null;
-        if (src && (src === this._toggleBtn || src === this._talkBtn || src === this._replayBtn)) {
+    if (collapsible) {
+      try {
+        box.connect('button-press-event', (_actor, event) => {
+          const src = event && typeof event.get_source === 'function' ? event.get_source() : null;
+          if (isInteractiveTarget(src)) {
+            return Clutter.EVENT_PROPAGATE;
+          }
+          const btn = event && typeof event.get_button === 'function' ? event.get_button() : 1;
+          if (btn === 1 && this._eventInHex(event, h)) {
+            this._toggleCollapse();
+            return Clutter.EVENT_STOP;
+          }
           return Clutter.EVENT_PROPAGATE;
-        }
-        const btn = event && typeof event.get_button === 'function' ? event.get_button() : 1;
-        if (btn === 1) {
-          this._toggleCollapse();
-          return Clutter.EVENT_STOP;
-        }
-        return Clutter.EVENT_PROPAGATE;
-      });
-    } catch (_e) { /* ignore */ }
+        });
+      } catch (_e) { /* ignore */ }
+    }
     this._hexSlots.push(box);
     return box;
   }
@@ -368,15 +397,40 @@ export class SkydyveHud {
   }
 
   _makeButton(label, onClick, styleClass = 'skydyve-hex-btn') {
+    const labelActor = new St.Label({
+      text: label,
+      style_class: 'skydyve-hex-btn-label',
+      x_align: Clutter.ActorAlign.CENTER,
+      y_align: Clutter.ActorAlign.CENTER,
+      reactive: false,
+    });
+    try {
+      const ct = labelActor.clutter_text;
+      if (ct) {
+        ct.ellipsize = Pango.EllipsizeMode.NONE;
+        ct.line_wrap = false;
+        ct.single_line_mode = true;
+      }
+    } catch (_e) {
+      // ignore
+    }
+    labelActor._skydyveInteractive = true;
+    labelActor._skydyveNoCollapse = true;
+
     const button = new St.Button({
-      label,
+      child: labelActor,
       style_class: styleClass,
       x_align: Clutter.ActorAlign.CENTER,
+      y_align: Clutter.ActorAlign.CENTER,
+      x_expand: false,
       reactive: true,
       track_hover: true,
       can_focus: false,
     });
     button._skydyveLabel = label;
+    button._skydyveLabelActor = labelActor;
+    button._skydyveInteractive = true;
+    button._skydyveNoCollapse = true;
     try {
       if (typeof button.set_can_focus === 'function') button.set_can_focus(false);
     } catch (_e) {
@@ -385,6 +439,7 @@ export class SkydyveHud {
     button.connect('clicked', () => {
       if (!this._destroyed) onClick();
     });
+    this._interactiveButtons.push(button);
     return button;
   }
 
@@ -471,8 +526,11 @@ export class SkydyveHud {
     micBox.add_child(this._queueValue);
     layer.add_child(micBox);
 
-    // Hex 6: CONTROLS (pure B&W clickable pills — only reactive actors)
-    const ctrlBox = this._makeHexSlot('controls', 'skydyve-hex-controls');
+    // Hex 6: CONTROLS (non-collapsible container; St.Button pills remain reactive and never collapse the HUD)
+    const ctrlBox = this._makeHexSlot('controls', 'skydyve-hex-controls', {
+      collapsible: false,
+      width: HEX_CONTROLS_W,
+    });
     this._toggleBtn = this._makeButton('MUTE', () => this._sendAction(this._mutedShown ? 'unmute' : 'mute'));
     this._talkBtn = this._makeButton('TALK', () => this._sendAction('pushToTalk'), 'skydyve-hex-btn skydyve-hex-btn-inv');
     this._replayBtn = this._makeButton('REPLAY', () => this._sendAction('replayGreeting'));
@@ -529,8 +587,12 @@ export class SkydyveHud {
     collapsedBox.add_child(this._makeLabel('  8 STACKED', 'skydyve-hex-meta-strong'));
     try {
       collapsedBox.connect('button-press-event', (_actor, event) => {
+        const src = event && typeof event.get_source === 'function' ? event.get_source() : null;
+        if (isInteractiveTarget(src)) {
+          return Clutter.EVENT_PROPAGATE;
+        }
         const btn = event && typeof event.get_button === 'function' ? event.get_button() : 1;
-        if (btn === 1 && pointInHex(idH.cx, idH.cy, idH.cx, idH.cy, idH.r)) {
+        if (btn === 1 && this._eventInHex(event, idH)) {
           this._toggleCollapse();
           return Clutter.EVENT_STOP;
         }

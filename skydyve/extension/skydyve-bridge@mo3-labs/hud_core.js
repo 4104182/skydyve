@@ -16,6 +16,7 @@ export const MARGIN_RIGHT = 0;
 export const HUD_WIDTH = Math.ceil(2.5 * HEX_DX + 2 * HEX_HALF_W + 2);  // 434
 export const HUD_HEIGHT = Math.ceil(2 * HEX_DY + 2 * HEX_RADIUS + 2);   // 356
 export const HEX_CONTENT_W = Math.round(HEX_RADIUS * 1.44);             // 98px safe inscribed width
+export const HEX_CONTROLS_W = 112; // fits inside 2 * HEX_HALF_W (~117.8px) vertical walls so button text never clips
 
 export const DEFAULT_HUD_STATE = Object.freeze({
   online: false,
@@ -135,6 +136,27 @@ export function pointInHex(px, py, cx, cy, r) {
   const halfW = (Math.sqrt(3) / 2) * r;
   if (ax > halfW || ay > r) return false;
   return (r - ay) * Math.sqrt(3) >= ax || ay <= r * 0.5;
+}
+
+export function isInteractiveTarget(actor) {
+  let cur = actor;
+  let depth = 0;
+  while (cur && depth < 16) {
+    if (cur._skydyveInteractive === true || cur._skydyveNoCollapse === true) {
+      return true;
+    }
+    const cls = typeof cur.style_class === 'string' ? cur.style_class : '';
+    if (cls && /(?:^|\s)skydyve-hex-btn(?:\s|$)/.test(cls)) {
+      return true;
+    }
+    const ctorName = cur.constructor && cur.constructor.name ? String(cur.constructor.name) : '';
+    if (ctorName === 'StButton' || ctorName === 'St_Button') {
+      return true;
+    }
+    cur = typeof cur.get_parent === 'function' ? cur.get_parent() : (cur.parent || null);
+    depth++;
+  }
+  return false;
 }
 
 // Interpolate all 8 hexagons between expanded honeycomb (progress=0) and collapsed stacked deck (progress=1).
