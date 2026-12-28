@@ -40,6 +40,68 @@ UDEV_UINPUT_RULE_CONTENT = 'KERNEL=="uinput", MODE="0660", TAG+="uaccess"\n'
 
 EXTENSION_UUID = "skydyve-bridge@mo3-labs"
 EXTENSION_SOURCE_DIR = Path(__file__).resolve().parent / "extension" / EXTENSION_UUID
+AUTOSTART_FILENAME = "skydyve-daemon.desktop"
+
+
+def autostart_dir(home_dir: Path | None = None) -> Path:
+    home = home_dir or Path.home()
+    return home / ".config" / "autostart"
+
+
+def autostart_path(home_dir: Path | None = None) -> Path:
+    return autostart_dir(home_dir) / AUTOSTART_FILENAME
+
+
+def install_daemon_autostart(
+    home_dir: Path | None = None,
+    launcher_path: Path | None = None,
+) -> dict[str, Any]:
+    """Install XDG login autostart for the single-instance Skydyve daemon."""
+    home = home_dir or Path.home()
+    target = autostart_path(home)
+    launcher = launcher_path or (home / ".local" / "bin" / "skydyve")
+    exec_line = f"{launcher} serve"
+    content = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Skydyve Daemon\n"
+        "Comment=Skydyve default-on Voice Mode and top-right HUD daemon\n"
+        f"Exec={exec_line}\n"
+        "Icon=audio-input-microphone\n"
+        "Terminal=false\n"
+        "NoDisplay=true\n"
+        "X-GNOME-Autostart-enabled=true\n"
+        "X-GNOME-Autostart-Delay=2\n"
+    )
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write(target, content, mode=0o644)
+        installed = True
+        error = None
+    except OSError as exc:
+        installed = False
+        error = str(exc)
+    return {
+        "installed": installed,
+        "path": str(target),
+        "exec": exec_line,
+        "enabled": installed,
+        "singleInstance": True,
+        **({"error": error} if error else {}),
+    }
+
+
+def uninstall_daemon_autostart(home_dir: Path | None = None) -> dict[str, Any]:
+    """Remove the XDG login autostart entry for the Skydyve daemon."""
+    target = autostart_path(home_dir)
+    removed = False
+    if target.exists():
+        try:
+            target.unlink()
+            removed = True
+        except OSError:
+            pass
+    return {"removed": removed, "path": str(target)}
 
 
 def gnome_extension_dir(home_dir: Path | None = None) -> Path:
@@ -611,6 +673,8 @@ def check_dependencies() -> dict[str, Any]:
             ext_enabled = gsettings_extension_enabled(EXTENSION_UUID)
     bridge_connected = bool(isinstance(bridge, dict) and bridge.get("connected")) or dbus_bridge_connected()
     needs_relogin = bool(ext_installed and ext_enabled and not bridge_connected)
+    autostart_file = autostart_path()
+    autostart_installed = autostart_file.is_file()
     needs_extension = bool(
         session == "wayland"
         and "gnome" in (os.environ.get("XDG_CURRENT_DESKTOP") or "").lower()
@@ -631,6 +695,11 @@ def check_dependencies() -> dict[str, Any]:
             "needsRelogin": needs_relogin,
             "sourceAvailable": EXTENSION_SOURCE_DIR.is_dir(),
             "path": str(ext_dir),
+        },
+        "autostart": {
+            "installed": autostart_installed,
+            "path": str(autostart_file),
+            "singleInstance": True,
         },
         "needsExtension": needs_extension,
         "needsRelogin": needs_relogin,
@@ -1194,6 +1263,7 @@ def run_install(
             deps = check_dependencies()
 
     launcher = install_launcher()
+    autostart_res = install_daemon_autostart(launcher_path=launcher)
     a11y_res = None
     if not no_a11y:
         a11y_res = install_a11y_session(apply_live=True)
@@ -1227,6 +1297,7 @@ def run_install(
 
     return {
         "launcher": str(launcher),
+        "autostart": autostart_res,
         "nonInteractive": effective_non_interactive,
         "dependencyInstall": dep_install,
         "dependencies": deps,
@@ -1245,6 +1316,7 @@ def run_uninstall() -> dict[str, Any]:
     removed_skills = uninstall_skills()
     a11y_res = uninstall_a11y_session(apply_live=True)
     ext_res = uninstall_gnome_extension()
+    autostart_res = uninstall_daemon_autostart()
     stop_daemon()
     clear_restore_token()
 
@@ -1275,6 +1347,7 @@ def run_uninstall() -> dict[str, Any]:
         "launcherRemoved": launcher_removed,
         "accessibility": a11y_res,
         "extension": ext_res,
+        "autostart": autostart_res,
     }
     if uinput_note:
         out["uinputNote"] = uinput_note

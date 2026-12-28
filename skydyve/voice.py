@@ -170,6 +170,7 @@ def record_utterance(
     recorder: str | None = None,
     pcm_stream: Any = None,
     stop_event: threading.Event | None = None,
+    level_callback: Callable[[float, bool], None] | None = None,
 ) -> dict[str, Any]:
     """Capture a single spoken utterance using pure-stdlib RMS Voice Activity Detection.
 
@@ -249,12 +250,27 @@ def record_utterance(
                 if rms < energy_threshold:
                     silence_chunks += 1
                     if silence_chunks >= max_silence_chunks:
+                        if level_callback is not None:
+                            try:
+                                level_callback(rms, speech_started)
+                            except Exception:
+                                pass
                         break
                 else:
                     silence_chunks = 0
                     speech_rms_samples.append(rms)
                 if speech_chunks >= max_speech_chunks:
+                    if level_callback is not None:
+                        try:
+                            level_callback(rms, speech_started)
+                        except Exception:
+                            pass
                     break
+            if level_callback is not None:
+                try:
+                    level_callback(rms, speech_started)
+                except Exception:
+                    pass
     finally:
         if proc is not None:
             try:
@@ -700,7 +716,7 @@ def parse_voice_command(text: str, *, wake_word: str | None = None) -> dict[str,
 
 
 class VoiceManager:
-    """Thread-safe opt-in voice input manager enabling simultaneous hands-free control."""
+    """Thread-safe voice input manager enabling simultaneous hands-free control."""
 
     def __init__(
         self,
@@ -712,6 +728,7 @@ class VoiceManager:
         calibrate_fn: Callable[..., dict[str, Any]] | None = None,
         settings_path: Path | None = None,
         which: Callable[[str], str | None] = shutil.which,
+        state_callback: Callable[[], None] | None = None,
     ) -> None:
         self._settings_path = settings_path
         settings = load_settings(settings_path)
@@ -726,6 +743,15 @@ class VoiceManager:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._listening = False
+        self._ptt_stop_event = threading.Event()
+        self._ptt_thread: threading.Thread | None = None
+        self._ptt_running = False
+        self._state_callback = state_callback
+        self._state = "ready"
+        self._level = 0.0
+        self._last_notify = 0.0
+        self._auto_start: bool = bool(settings.get("voiceAutoStart", True))
+        self._state = "ready" if self._auto_start else "muted"
         raw_mode = str(settings.get("voiceMode") or "agent").strip().lower()
         self._mode: str = raw_mode if raw_mode in VALID_VOICE_MODES else "agent"
         try:
@@ -743,6 +769,45 @@ class VoiceManager:
         self._last_error: str | None = None
         self._last_heard: dict[str, Any] | None = None
 
+    def set_state_callback(self, callback: Callable[[], None] | None) -> None:
+        self._state_callback = callback
+
+    def _emit_state(self, *, force: bool = True) -> None:
+        cb = self._state_callback
+        if cb is None:
+            return
+        now = time.monotonic()
+        with self._lock:
+            if not force and (now - self._last_notify) < 0.12:
+                return
+            self._last_notify = now
+        try:
+            cb()
+        except Exception:
+            pass
+
+    def _restore_idle_state(self) -> None:
+        with self._lock:
+            if self._ptt_running:
+                self._state = "capturing"
+            elif self._listening and not self._stop_event.is_set():
+                self._state = "listening"
+            elif not self._auto_start:
+                self._state = "muted"
+            else:
+                self._state = "ready"
+            self._level = 0.0
+
+    def _on_level(self, rms: float, speech_started: bool) -> None:
+        with self._lock:
+            threshold = max(1.0, self._energy_threshold * 4.0)
+            self._level = round(min(1.0, float(rms) / threshold), 3)
+            changed = False
+            if speech_started and self._state != "capturing":
+                self._state = "capturing"
+                changed = True
+        self._emit_state(force=changed)
+
     def status(self) -> dict[str, Any]:
         rec = detect_audio_recorder(which=self._which)
         stt = detect_stt_backends(
@@ -750,6 +815,17 @@ class VoiceManager:
             stt_command=self._stt_command,
             stt_url=self._stt_url,
         )
+        mode = self._mode
+        powered_by = {"agent": "model", "hybrid": "model+local", "local": "local"}.get(mode, "model")
+        if mode == "agent":
+            # Agent mode is primarily powered by the model using Skydyve: raw audio
+            # is handed to that model; local STT is only used in hybrid/local mode.
+            stt = {
+                **stt,
+                "active": "audio-only",
+                "localAvailable": list(stt.get("available") or []),
+                "deferredToModel": True,
+            }
         with self._lock:
             return {
                 "ok": True,
@@ -758,6 +834,7 @@ class VoiceManager:
                 "recorder": rec,
                 "stt": stt,
                 "mode": self._mode,
+                "poweredBy": powered_by,
                 "agentPowered": self._mode in ("agent", "hybrid") or not stt["hasLocalTextStt"],
                 "includeAudio": self._include_audio,
                 "energyThreshold": self._energy_threshold,
@@ -765,6 +842,15 @@ class VoiceManager:
                 "maxDuration": self._max_duration,
                 "sttCommand": self._stt_command,
                 "listening": self._listening,
+                "listeningContinuous": self._listening,
+                "pushToTalkRunning": self._ptt_running,
+                "state": (
+                    "unavailable"
+                    if rec is None and self._state in ("ready", "listening", "capturing")
+                    else self._state
+                ),
+                "level": round(float(self._level), 3),
+                "autoStart": self._auto_start,
                 "wakeWord": self._wake_word,
                 "autoDispatch": self._auto_dispatch,
                 "inboxCount": len(self._inbox),
@@ -843,6 +929,7 @@ class VoiceManager:
                 else "Interpret the transcript with memory + desktop/browser context, execute "
                 "background-first Skydyve tools, and optionally tune VAD via voice configure."
             ),
+            "poweredBy": {"agent": "model", "hybrid": "model+local", "local": "local"}.get(self._mode, "model"),
         }
 
         with self._lock:
@@ -861,18 +948,34 @@ class VoiceManager:
         wake_word: str | None = None,
         keep_audio: bool = True,
         include_audio: str | None = None,
+        _stop_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Record one spoken utterance on demand, transcribe (or return audioPath), and hand off to agent."""
         use_include = _normalize_include_audio(include_audio) if include_audio is not None else self._include_audio
         use_threshold = float(energy_threshold if energy_threshold is not None else self._energy_threshold)
-        rec = self._recorder_fn(
+        stop_ev = _stop_event if _stop_event is not None else self._stop_event
+        with self._lock:
+            self._state = "listening" if (self._listening and not self._ptt_running) else "capturing"
+            self._level = 0.0
+        self._emit_state()
+        rec_kwargs = dict(
             timeout=float(timeout),
             max_duration=float(max_duration if max_duration is not None else self._max_duration),
             silence_seconds=float(silence_seconds if silence_seconds is not None else self._silence_seconds),
             energy_threshold=use_threshold,
-            stop_event=self._stop_event,
+            stop_event=stop_ev,
+            level_callback=self._on_level,
         )
+        try:
+            rec = self._recorder_fn(**rec_kwargs)
+        except TypeError:
+            rec_kwargs.pop("level_callback", None)
+            rec = self._recorder_fn(**rec_kwargs)
         if not rec.get("ok"):
+            with self._lock:
+                self._last_error = rec.get("error", "Recording failed")
+            self._restore_idle_state()
+            self._emit_state()
             return {"ok": False, "backgroundSafe": True, "error": rec.get("error", "Recording failed")}
 
         acoustic = {
@@ -883,6 +986,8 @@ class VoiceManager:
             "suggestedThreshold": rec.get("suggestedThreshold", use_threshold),
         }
         if not rec.get("speechDetected"):
+            self._restore_idle_state()
+            self._emit_state()
             return {
                 "ok": True,
                 "backgroundSafe": True,
@@ -892,8 +997,23 @@ class VoiceManager:
                 "message": "No speech detected before timeout.",
             }
 
+        with self._lock:
+            self._state = "processing"
+            self._level = 0.0
+        self._emit_state()
         audio_path = rec.get("audioPath")
-        stt = self._transcribe_fn(audio_path, stt_command=self._stt_command, stt_url=self._stt_url)
+        if self._mode == "agent":
+            # Default: the consuming model hears the raw audio and interprets it.
+            # Local STT is reserved for opt-in hybrid/local modes.
+            stt = {
+                "engine": "audio-only",
+                "transcript": None,
+                "audioPath": audio_path,
+                "poweredBy": "model",
+                "deferredToModel": True,
+            }
+        else:
+            stt = self._transcribe_fn(audio_path, stt_command=self._stt_command, stt_url=self._stt_url)
         transcript = stt.get("transcript")
         engine = str(stt.get("engine") or "audio-only")
         if transcript and not keep_audio and audio_path:
@@ -913,6 +1033,8 @@ class VoiceManager:
             acoustic=acoustic,
             include_audio=use_include,
         )
+        self._restore_idle_state()
+        self._emit_state()
         out: dict[str, Any] = {
             "ok": True,
             "backgroundSafe": True,
@@ -973,6 +1095,7 @@ class VoiceManager:
         stt_url: Any = _UNSET,
         include_audio: Any = None,
         reminder_enabled: bool | None = None,
+        auto_start: bool | None = None,
         persist: bool = False,
     ) -> dict[str, Any]:
         """Dynamically tune Voice Mode settings at runtime and optionally persist to settings.json."""
@@ -1023,6 +1146,9 @@ class VoiceManager:
             if reminder_enabled is not None:
                 self._reminder_enabled = bool(reminder_enabled)
                 updates["voiceReminderEnabled"] = self._reminder_enabled
+            if auto_start is not None:
+                self._auto_start = bool(auto_start)
+                updates["voiceAutoStart"] = self._auto_start
 
         persisted = False
         if persist and updates:
@@ -1030,6 +1156,11 @@ class VoiceManager:
             settings.update(updates)
             save_settings(settings, path=self._settings_path)
             persisted = True
+        if auto_start is not None:
+            if self._auto_start:
+                self.start()
+            else:
+                self.stop()
 
         return {**self.status(), "persisted": persisted}
 
@@ -1124,15 +1255,25 @@ class VoiceManager:
             try:
                 res = self.listen(timeout=4.0, keep_audio=True)
                 if not res.get("ok"):
+                    err = str(res.get("error") or "Recording failed")
                     with self._lock:
-                        self._last_error = res.get("error")
-                    time.sleep(0.5)
+                        self._last_error = err
+                        if not self._stop_event.is_set():
+                            self._state = "error"
+                    self._emit_state()
+                    time.sleep(0.8)
             except Exception as exc:
                 with self._lock:
                     self._last_error = str(exc)
-                time.sleep(0.5)
+                    if not self._stop_event.is_set():
+                        self._state = "error"
+                self._emit_state()
+                time.sleep(0.8)
         with self._lock:
             self._listening = False
+            self._state = "ready" if self._auto_start else "muted"
+            self._level = 0.0
+        self._emit_state()
 
     def start(
         self,
@@ -1142,13 +1283,18 @@ class VoiceManager:
         energy_threshold: float | None = None,
         silence_seconds: float | None = None,
     ) -> dict[str, Any]:
-        """Start opt-in continuous background listening for simultaneous voice control."""
+        """Start continuous background listening for simultaneous voice control."""
         rec = detect_audio_recorder(which=self._which)
         if not rec:
+            with self._lock:
+                self._last_error = "No microphone recorder found (tried pw-record, arecord, ffmpeg)."
+                self._state = "unavailable"
+            self._emit_state()
             return {
                 "ok": False,
                 "backgroundSafe": True,
                 "error": "No microphone recorder found (tried pw-record, arecord, ffmpeg).",
+                "state": "unavailable",
             }
         with self._lock:
             if wake_word is not None:
@@ -1164,26 +1310,107 @@ class VoiceManager:
             self._stop_event.clear()
             self._last_error = None
             self._listening = True
+            self._state = "listening"
+            self._level = 0.0
             self._thread = threading.Thread(target=self._listen_loop, name="skydyve-voice", daemon=True)
             self._thread.start()
+        self._emit_state()
         return {**self.status(), "started": True}
 
     def stop(self) -> dict[str, Any]:
-        """Stop continuous background listening immediately."""
+        """Stop continuous listening and any in-flight push-to-talk capture."""
         self._stop_event.set()
+        self._ptt_stop_event.set()
         with self._lock:
             thread = self._thread
+            ptt_thread = self._ptt_thread
             was_listening = self._listening
             self._listening = False
             self._thread = None
-        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-            thread.join(timeout=2.0)
+            self._ptt_running = False
+            self._ptt_thread = None
+        for t in (thread, ptt_thread):
+            if t is not None and t.is_alive() and t is not threading.current_thread():
+                t.join(timeout=2.0)
+        self._restore_idle_state()
+        self._emit_state()
         return {
             "ok": True,
             "backgroundSafe": True,
             "stopped": was_listening,
             "listening": False,
+            "state": self.status().get("state"),
         }
+
+    def _persist_auto_start(self, enabled: bool) -> bool:
+        settings = load_settings(self._settings_path)
+        settings["voiceAutoStart"] = bool(enabled)
+        save_settings(settings, path=self._settings_path)
+        return True
+
+    def mute(self, *, persist: bool = True) -> dict[str, Any]:
+        """Stop listening and optionally persist mute (voiceAutoStart=false)."""
+        self.stop()
+        with self._lock:
+            self._auto_start = False
+            self._state = "muted"
+            self._level = 0.0
+        if persist:
+            self._persist_auto_start(False)
+        self._emit_state()
+        return {**self.status(), "muted": True, "persisted": bool(persist)}
+
+    def unmute(self, *, persist: bool = True) -> dict[str, Any]:
+        """Clear persisted mute and start continuous listening."""
+        with self._lock:
+            self._auto_start = True
+        if persist:
+            self._persist_auto_start(True)
+        res = self.start()
+        return {**self.status(), **res, "muted": False, "persisted": bool(persist)}
+
+    def push_to_talk(self, *, timeout: float = 8.0) -> dict[str, Any]:
+        """Capture one utterance in the background without enabling continuous listening."""
+        rec = detect_audio_recorder(which=self._which)
+        if not rec:
+            return {
+                "ok": False,
+                "backgroundSafe": True,
+                "error": "No microphone recorder found (tried pw-record, arecord, ffmpeg).",
+            }
+        with self._lock:
+            if self._listening:
+                return {**self.status(), "alreadyListening": True}
+            if self._ptt_running and self._ptt_thread and self._ptt_thread.is_alive():
+                return {**self.status(), "alreadyListening": True}
+            self._ptt_stop_event = threading.Event()
+            self._ptt_running = True
+            self._state = "capturing"
+            self._level = 0.0
+            ev = self._ptt_stop_event
+            thread = threading.Thread(
+                target=self._ptt_worker,
+                args=(float(timeout), ev),
+                name="skydyve-voice-ptt",
+                daemon=True,
+            )
+            self._ptt_thread = thread
+            thread.start()
+        self._emit_state()
+        return {**self.status(), "started": True, "backgroundSafe": True}
+
+    def _ptt_worker(self, timeout: float, ev: threading.Event) -> None:
+        try:
+            self.listen(timeout=timeout, _stop_event=ev)
+        except Exception as exc:
+            with self._lock:
+                self._last_error = str(exc)
+        finally:
+            with self._lock:
+                self._ptt_running = False
+                self._ptt_thread = None
+            self._restore_idle_state()
+            self._emit_state()
 
     def poll(self, *, limit: int = 20, clear: bool = True, include_audio: str | None = None) -> dict[str, Any]:
         """Read queued voice utterances/commands for the AI agent."""
@@ -1218,6 +1445,6 @@ class VoiceManager:
             engine="text",
             duration_ms=0,
             auto_dispatch=execute,
-            wake_word=wake_word,
+            wake_word="" if wake_word is None else wake_word,
         )
         return {"ok": True, "backgroundSafe": True, **entry}

@@ -73,6 +73,11 @@ from skydyve.context.engine import ContextEngine
 from skydyve.focus_lease import FocusLeaseManager, LeaseDenied
 from skydyve.installer import check_mcp_setup
 from skydyve.memory import SessionMemory
+from skydyve.overlay import (
+    GREETING_LINES,
+    GREETING_TITLE,
+    OVERLAY_ACTIONS,
+)
 from skydyve.placement import PlacementPolicy, ZOrderMeter, strip_activation_env
 from skydyve.system import SystemInspector
 from skydyve.user_guard import UserActiveError, UserPriorityGuard
@@ -817,11 +822,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "voice",
         "description": (
-            "Opt-in agent-powered hands-free voice input and optimization (default mode='agent'). "
-            "Skydyve captures 16 kHz mono audio with RMS VAD and acoustic telemetry; the AI agent "
-            "transcribes via MCP audio/wav blocks or audioPath, interprets intent with memory and "
-            "desktop context, logs via 'resolve', and tunes VAD via 'calibrate'/'configure'. "
-            "Always backgroundSafe=true so the user can keep using their mouse and keyboard."
+            "Default-on model-powered hands-free Voice Mode (mode='agent'). Skydyve is the "
+            "capture/telemetry layer: in agent mode it bypasses local STT and hands raw audio-only "
+            "audio to the consuming AI model to transcribe and interpret. Starts listening at "
+            "daemon/login startup with wake word 'skydyve', shows a top-right HUD, supports "
+            "mute/unmute and push_to_talk, and persists mute. Capture uses 16 kHz mono audio, RMS "
+            "VAD, and acoustic telemetry; the consuming model hears via inline MCP audio/wav or "
+            "audioPath, interprets intent with memory and desktop context, logs via 'resolve', and "
+            "tunes VAD via 'calibrate'/'configure'. Hybrid/local modes opt into local STT. "
+            "Always backgroundSafe=true."
         ),
         "inputSchema": {
             "type": "object",
@@ -833,6 +842,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "listen",
                         "start",
                         "stop",
+                        "mute",
+                        "unmute",
+                        "push_to_talk",
                         "poll",
                         "command",
                         "calibrate",
@@ -850,6 +862,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "sttUrl": {"type": ["string", "null"]},
                 "includeAudio": {"type": "string", "enum": ["auto", "always", "never"]},
                 "reminderEnabled": {"type": "boolean"},
+                "autoStart": {"type": "boolean", "description": "Persist default-on Voice Mode startup for action='configure'."},
                 "id": {"type": "string", "description": "Utterance id for action='resolve'."},
                 "transcript": {"type": "string", "description": "Agent transcript for action='resolve'."},
                 "intent": {"type": "string", "description": "Agent-inferred intent for action='resolve'."},
@@ -943,11 +956,24 @@ class SkydyveEngine:
         self.workspace = workspace if workspace is not None else WorkspaceManager()
         self.memory = memory if memory is not None else SessionMemory()
         self.browser = browser if browser is not None else BrowserManager()
+        self._overlay_notifier: Any = None
+        self._greeting_seq: str = uuid.uuid4().hex
+        self._greeting_dismissed: bool = False
         self.voice = (
             voice
             if voice is not None
-            else VoiceManager(dispatcher=self.dispatch, memory=self.memory)
+            else VoiceManager(
+                dispatcher=self.dispatch,
+                memory=self.memory,
+                state_callback=self._notify_overlay,
+            )
         )
+        set_cb = getattr(self.voice, "set_state_callback", None)
+        if callable(set_cb):
+            try:
+                set_cb(self._notify_overlay)
+            except Exception:
+                pass
         if user_guard is None:
             self.user_guard = UserPriorityGuard(
                 enabled=bool(self.settings.get("userPriority", True)),
@@ -1014,6 +1040,130 @@ class SkydyveEngine:
                 starter()
             except Exception:
                 pass
+
+    # ------------------------------------------------------------------ overlay HUD
+    def set_overlay_notifier(self, callback: Any) -> None:
+        """Register a callback invoked when HUD-visible state changes."""
+        self._overlay_notifier = callback if callable(callback) else None
+
+    def _notify_overlay(self) -> None:
+        cb = getattr(self, "_overlay_notifier", None)
+        if cb is None:
+            return
+        try:
+            cb()
+        except Exception:
+            pass
+
+    def start_voice_if_enabled(self) -> dict[str, Any]:
+        """Start default-on Voice Mode when configured (daemon startup path)."""
+        auto = bool(self.settings.get("voiceAutoStart", True))
+        if not auto:
+            try:
+                if getattr(self.voice, "_auto_start", True):
+                    self.voice.mute(persist=False)
+            except Exception:
+                pass
+            return self.voice.status()
+        try:
+            res = self.voice.start()
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        self._notify_overlay()
+        return res
+
+    def overlay_state(self) -> dict[str, Any]:
+        """Build the read-only state snapshot consumed by the top-right HUD."""
+        try:
+            v = self.voice.status()
+        except Exception:
+            v = {}
+        try:
+            mem = self.memory.compact_status()
+        except Exception:
+            mem = {}
+        ctx = mem.get("context") if isinstance(mem.get("context"), dict) else {}
+        ctx_key = str(ctx.get("key") or "default")
+        agent = str(ctx.get("agent") or "")
+        session = str(ctx.get("session") or "")
+        run = str(ctx.get("run") or "")
+        target = mem.get("targetWindow") if isinstance(mem.get("targetWindow"), dict) else {}
+        if not target and isinstance(mem.get("lastWindow"), dict):
+            target = mem.get("lastWindow") or {}
+        last_action_raw = mem.get("lastAction") if isinstance(mem.get("lastAction"), dict) else {}
+        last_tool = str(last_action_raw.get("tool") or "")
+        last_act = str(last_action_raw.get("action") or last_action_raw.get("summary") or "")
+        last_action = " ".join(x for x in (last_tool, last_act) if x).strip()
+        if last_action and last_action_raw.get("ok") is False:
+            last_action = f"{last_action} !"
+        last_heard = v.get("lastHeard") if isinstance(v.get("lastHeard"), dict) else {}
+        overlay_enabled = bool(self.settings.get("voiceOverlayEnabled", True))
+        greeting_enabled = bool(self.settings.get("voiceGreetingEnabled", True))
+        return {
+            "online": True,
+            "overlayEnabled": overlay_enabled,
+            "greetingEnabled": greeting_enabled,
+            "greetingVisible": bool(greeting_enabled and not self._greeting_dismissed),
+            "greetingSeq": self._greeting_seq,
+            "greetingTitle": GREETING_TITLE,
+            "greetingLines": list(GREETING_LINES),
+            "voiceState": str(v.get("state") or "offline"),
+            "voiceListening": bool(v.get("listening")),
+            "voiceAvailable": bool(v.get("available")),
+            "voiceAutoStart": bool(v.get("autoStart", self.settings.get("voiceAutoStart", True))),
+            "voiceMode": str(v.get("mode") or "agent"),
+            "voicePoweredBy": str(v.get("poweredBy") or "model"),
+            "voiceInbox": int(v.get("inboxCount") or 0),
+            "voiceLevel": float(v.get("level") or 0.0),
+            "voiceError": str(v.get("lastError") or ""),
+            "wakeWord": str(v.get("wakeWord") or ""),
+            "agent": agent,
+            "session": session,
+            "run": run,
+            "context": ctx_key,
+            "task": str(mem.get("currentTask") or ""),
+            "lastAction": last_action,
+            "target": str(target.get("title") or ""),
+            "targetApp": str(target.get("app") or ""),
+            "lastTranscript": str(last_heard.get("transcript") or ""),
+            "lastIntent": str(last_heard.get("intent") or ""),
+            "historyCount": int(mem.get("historyCount") or 0),
+            "backgroundInput": "ATSPI/CDP/XSEND",
+            "backgroundSafe": True,
+            "inputRoutes": ["atspi", "cdp", "xsend"],
+            "zOrderPolicy": str(self.settings.get("zOrderPolicy", "background")),
+            "overlayService": "org.skydyve.Overlay",
+        }
+
+    def overlay_action(self, action: str) -> dict[str, Any]:
+        """Handle a validated HUD action; never executes arbitrary commands."""
+        act = str(action or "").strip()
+        if act not in OVERLAY_ACTIONS:
+            return {"ok": False, "action": act, "error": f"Unsupported overlay action: {act!r}"}
+        if act == "mute":
+            res = self.voice.mute(persist=True)
+            out = {"ok": bool(res.get("ok", True)), "action": act, "muted": True, "state": res.get("state")}
+        elif act == "unmute":
+            res = self.voice.unmute(persist=True)
+            out = {
+                "ok": bool(res.get("ok", True)),
+                "action": act,
+                "muted": False,
+                "state": res.get("state"),
+                **({"error": res.get("error")} if res.get("error") else {}),
+            }
+        elif act == "pushToTalk":
+            res = self.voice.push_to_talk()
+            out = {"ok": bool(res.get("ok", True)), "action": act, **({"error": res.get("error")} if res.get("error") else {})}
+        elif act == "replayGreeting":
+            self._greeting_dismissed = False
+            self._greeting_seq = uuid.uuid4().hex
+            out = {"ok": True, "action": act, "greetingSeq": self._greeting_seq}
+        else:  # dismissGreeting
+            self._greeting_dismissed = True
+            out = {"ok": True, "action": act}
+        self._notify_overlay()
+        return out
 
     def shutdown(self) -> None:
         """Stop owned voice listener, background browser, context, and workspace resources cleanly."""
@@ -1161,10 +1311,15 @@ class SkydyveEngine:
     ) -> dict[str, Any]:
         params = args or {}
         ctx_meta = self._context_meta(meta, params)
-        if ctx_meta:
-            with self.memory.context(ctx_meta):
-                return self._dispatch_impl(tool_name, params)
-        return self._dispatch_impl(tool_name, params)
+        try:
+            if ctx_meta:
+                with self.memory.context(ctx_meta):
+                    res = self._dispatch_impl(tool_name, params)
+            else:
+                res = self._dispatch_impl(tool_name, params)
+        finally:
+            self._notify_overlay()
+        return res
 
     def _dispatch_impl(self, tool_name: str, params: dict[str, Any]) -> dict[str, Any]:
         name = tool_name.replace("-", "_")
@@ -2912,6 +3067,13 @@ class SkydyveEngine:
             "memory": self.memory.compact_status(),
             "browser": self.browser.status(),
             "voice": self.voice.status(),
+            "overlay": {
+                "service": "org.skydyve.Overlay",
+                "objectPath": "/org/skydyve/Overlay",
+                "enabled": bool(self.settings.get("voiceOverlayEnabled", True)),
+                "greetingEnabled": bool(self.settings.get("voiceGreetingEnabled", True)),
+                "anchor": "top-right",
+            },
             "mcp": mcp_status,
             "target": target,
             "context": {
@@ -4786,6 +4948,12 @@ class SkydyveEngine:
             )
         if action == "stop":
             return self.voice.stop()
+        if action == "mute":
+            return self.voice.mute(persist=bool(args.get("persist", True)))
+        if action == "unmute":
+            return self.voice.unmute(persist=bool(args.get("persist", True)))
+        if action == "push_to_talk":
+            return self.voice.push_to_talk(timeout=float(args.get("timeout", 8.0)))
         if action == "poll":
             return self.voice.poll(
                 limit=int(args.get("limit", 20)),
@@ -4813,6 +4981,7 @@ class SkydyveEngine:
                 "auto_dispatch": args.get("autoDispatch"),
                 "include_audio": args.get("includeAudio"),
                 "reminder_enabled": args.get("reminderEnabled"),
+                "auto_start": args.get("autoStart"),
                 "persist": bool(args.get("persist", False)),
             }
             if "wakeWord" in args:

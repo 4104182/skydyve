@@ -9,6 +9,7 @@ import GObject from 'gi://GObject';
 import Meta from 'gi://Meta';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import {SkydyveHud} from './overlay.js';
 
 const IFACE = `
 <node>
@@ -462,9 +463,23 @@ class SkydyveBridge extends GObject.Object {
 export default class SkydyveBridgeExtension extends Extension {
   enable() {
     this._bridge = new SkydyveBridge();
+    try {
+      this._hud = new SkydyveHud();
+      this._hud.enable();
+    } catch (_e) {
+      this._hud = null;
+    }
   }
 
   disable() {
+    if (this._hud) {
+      try {
+        this._hud.disable();
+      } catch (_e) {
+        // ignore
+      }
+      this._hud = null;
+    }
     if (this._bridge) {
       try {
         for (const [obj, id] of this._bridge._signals) {

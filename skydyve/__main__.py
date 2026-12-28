@@ -493,12 +493,26 @@ def _build_parser() -> argparse.ArgumentParser:
     p_br.add_argument("--double", action="store_true")
     add_json_flag(p_br)
 
-    p_voice = sub.add_parser("voice", help="Opt-in agent-powered voice input and optimization.")
+    p_voice = sub.add_parser("voice", help="Default-on agent-powered voice input and optimization.")
     p_voice.add_argument(
         "action",
         nargs="?",
         default="status",
-        choices=["status", "listen", "start", "stop", "poll", "command", "calibrate", "configure", "resolve"],
+        choices=[
+            "status",
+            "listen",
+            "start",
+            "stop",
+            "mute",
+            "unmute",
+            "push-to-talk",
+            "push_to_talk",
+            "poll",
+            "command",
+            "calibrate",
+            "configure",
+            "resolve",
+        ],
     )
     p_voice.add_argument("text", nargs="?", help="Spoken phrase for `voice command`.")
     p_voice.add_argument("--mode", choices=["agent", "hybrid", "local"])
@@ -522,8 +536,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p_voice.add_argument("--execute", action="store_true", help="Execute resolved command/tool in `voice resolve`.")
     p_voice.add_argument("--no-execute", action="store_true")
     p_voice.add_argument("--no-keep", action="store_true")
+    p_voice.add_argument("--no-persist", action="store_true", help="Do not persist mute/unmute or configure changes.")
+    p_voice.add_argument("--auto-start", dest="voice_auto_start", action=argparse.BooleanOptionalAction, default=None, help="Persist default-on Voice Mode startup (configure).")
     p_voice.add_argument("--limit", type=int, default=20)
     add_json_flag(p_voice)
+
+    p_hud = sub.add_parser("hud", help="Inspect or control the top-right HUD over org.skydyve.Overlay.")
+    p_hud.add_argument(
+        "action",
+        nargs="?",
+        default="state",
+        choices=["state", "mute", "unmute", "push-to-talk", "replay-greeting", "dismiss-greeting"],
+    )
 
     return parser
 
@@ -1081,9 +1105,29 @@ def main(argv: list[str] | None = None) -> int:
                 ns.json_out,
                 raw_text_key="text" if act in ("snapshot", "text") else None,
             )
+        if cmd == "hud":
+            if ns.action == "state":
+                res = send_request("overlay_state", {}, timeout=5.0, auto_start=True)
+            else:
+                action_map = {
+                    "mute": "mute",
+                    "unmute": "unmute",
+                    "push-to-talk": "pushToTalk",
+                    "replay-greeting": "replayGreeting",
+                    "dismiss-greeting": "dismissGreeting",
+                }
+                res = send_request(
+                    "overlay_action",
+                    {"action": action_map[ns.action]},
+                    timeout=15.0,
+                    auto_start=True,
+                )
+            _print_result(res, json_out=True)
+            return 0 if not (isinstance(res, dict) and res.get("ok") is False) else 1
         if cmd == "voice":
+            voice_action = "push_to_talk" if ns.action == "push-to-talk" else ns.action
             args = {
-                "action": ns.action,
+                "action": voice_action,
                 "timeout": ns.timeout,
                 "limit": ns.limit,
                 "keepAudio": not ns.no_keep,
@@ -1102,6 +1146,10 @@ def main(argv: list[str] | None = None) -> int:
                 args["apply"] = False
             if ns.persist:
                 args["persist"] = True
+            if ns.no_persist:
+                args["persist"] = False
+            if ns.voice_auto_start is not None:
+                args["autoStart"] = bool(ns.voice_auto_start)
             if ns.stt_cmd is not None:
                 args["sttCommand"] = ns.stt_cmd
             if ns.stt_url is not None:

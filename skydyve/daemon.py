@@ -12,6 +12,8 @@ from typing import Any
 from skydyve.a11y.tree import enable_dbus_a11y_status
 from skydyve.backends import create_backend
 from skydyve.config import PID_PATH, SOCKET_PATH, ensure_dirs, load_settings, set_process_name
+from skydyve.overlay import OverlayService
+from skydyve.protocol import is_daemon_running
 from skydyve.tools import SkydyveEngine
 
 try:
@@ -37,6 +39,7 @@ class SkydyveDaemon:
         self._loop: Any = GLib.MainLoop() if GLib is not None else None
         self._stop_event = threading.Event()
         self._server: _UnixJSONRPCServer | None = None
+        self._overlay: OverlayService | None = None
 
     def _handle_rpc(self, method: str, params: dict[str, Any]) -> Any:
         if method == "ping":
@@ -60,6 +63,10 @@ class SkydyveDaemon:
             return res
         if method == "resume":
             return self.engine.resume_handoff(params.get("id"))
+        if method == "overlay_state":
+            return self.engine.overlay_state()
+        if method == "overlay_action":
+            return self.engine.overlay_action(str(params.get("action", "")))
         if method == "shutdown":
             threading.Timer(0.1, self.stop).start()
             return {"stopping": True}
@@ -84,7 +91,33 @@ class SkydyveDaemon:
         ).start()
         return False  # run once in GLib.idle_add
 
+    def _start_voice(self) -> bool:
+        """Start default-on Voice Mode once the main loop is running."""
+        starter = getattr(self.engine, "start_voice_if_enabled", None)
+        if callable(starter):
+            try:
+                starter()
+            except Exception:
+                pass
+        return False  # run once in GLib.idle_add
+
+    def _start_overlay(self) -> None:
+        """Own org.skydyve.Overlay on the user session bus for the HUD."""
+        try:
+            overlay = OverlayService(self.engine.overlay_state, self.engine.overlay_action)
+            setter = getattr(self.engine, "set_overlay_notifier", None)
+            if callable(setter):
+                setter(overlay.publish)
+            self._overlay = overlay
+            overlay.start()
+        except Exception:
+            self._overlay = None
+
     def serve_forever(self) -> None:
+        # Single-instance: login autostart and agent/CLI starts can race; if a
+        # healthy daemon already answers the socket, exit quietly.
+        if is_daemon_running():
+            return
         set_process_name(with_glib=True)
         ensure_dirs()
         settings = load_settings()
@@ -94,6 +127,7 @@ class SkydyveDaemon:
             self.engine.start_background()
         except Exception:
             pass
+        self._start_overlay()
 
         if SOCKET_PATH.exists():
             try:
@@ -150,11 +184,19 @@ class SkydyveDaemon:
         try:
             if self._loop is not None:
                 GLib.idle_add(self._start_background_reconnect)
+                GLib.idle_add(self._start_voice)
                 self._loop.run()
             else:
                 self._start_background_reconnect()
+                self._start_voice()
                 self._stop_event.wait()
         finally:
+            if self._overlay is not None:
+                try:
+                    self._overlay.stop()
+                except Exception:
+                    pass
+                self._overlay = None
             self.engine.shutdown()
             self.backend.disconnect()
             if self._server is not None:

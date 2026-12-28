@@ -90,10 +90,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "userPriority": True,
     "userIdleThresholdMs": 2000,
     "yieldWaitSeconds": 0.8,
+    "settingsVersion": 2,
     "voiceReminderEnabled": True,
+    "voiceAutoStart": True,
+    "voiceOverlayEnabled": True,
+    "voiceGreetingEnabled": True,
     "voiceMode": "agent",
     "voiceIncludeAudio": "auto",
-    "voiceWakeWord": None,
+    "voiceWakeWord": "skydyve",
     "voiceEnergyThreshold": 450,
     "voiceSilenceSeconds": 1.2,
     "voiceMaxDurationSeconds": 15.0,
@@ -171,6 +175,13 @@ def load_settings(path: Path | None = None) -> dict[str, Any]:
         if target.exists():
             loaded = json.loads(target.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
+                if "settingsVersion" not in loaded:
+                    # Pre-v2 settings treated a null wake word as "always listening";
+                    # migrate that old default to the wake-word default without
+                    # touching explicit opt-outs such as voiceAutoStart=false.
+                    if loaded.get("voiceWakeWord") is None:
+                        loaded["voiceWakeWord"] = "skydyve"
+                    loaded["settingsVersion"] = 2
                 data.update(loaded)
     except (OSError, json.JSONDecodeError):
         pass
@@ -180,7 +191,9 @@ def load_settings(path: Path | None = None) -> dict[str, Any]:
 def save_settings(settings: dict[str, Any], path: Path | None = None) -> None:
     """Atomically write settings JSON."""
     target = path or SETTINGS_PATH
-    _atomic_write_text(target, json.dumps(settings, indent=2) + "\n", mode=0o600)
+    payload = dict(settings)
+    payload["settingsVersion"] = 2
+    _atomic_write_text(target, json.dumps(payload, indent=2) + "\n", mode=0o600)
 
 
 def load_restore_token(path: Path | None = None) -> str | None:

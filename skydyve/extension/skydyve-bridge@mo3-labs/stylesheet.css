@@ -1,0 +1,172 @@
+/* Skydyve top-right sci-fi stats HUD */
+.skydyve-hud {
+  width: 348px;
+  padding: 10px 12px 11px 12px;
+  spacing: 5px;
+  background-color: rgba(4, 12, 16, 0.86);
+  border: 1px solid rgba(64, 232, 255, 0.62);
+  border-radius: 4px;
+  color: #c8f6ff;
+  font-family: "DejaVu Sans Mono", "Liberation Mono", monospace;
+  font-size: 10px;
+  box-shadow: 0 0 14px rgba(0, 210, 255, 0.24), inset 0 0 18px rgba(0, 140, 170, 0.10);
+}
+
+.skydyve-hud-offline {
+  border-color: rgba(255, 120, 120, 0.55);
+  color: #ffc4c4;
+  box-shadow: 0 0 10px rgba(255, 80, 80, 0.16);
+}
+
+.skydyve-hud-muted {
+  border-color: rgba(255, 190, 80, 0.62);
+  box-shadow: 0 0 12px rgba(255, 170, 40, 0.18), inset 0 0 18px rgba(120, 70, 0, 0.10);
+}
+
+.skydyve-hud-header {
+  spacing: 7px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid rgba(64, 232, 255, 0.26);
+}
+
+.skydyve-hud-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 4px;
+  background-color: #35ffb0;
+  box-shadow: 0 0 8px rgba(53, 255, 176, 0.85);
+}
+
+.skydyve-hud-offline .skydyve-hud-dot {
+  background-color: #ff5f5f;
+  box-shadow: 0 0 8px rgba(255, 80, 80, 0.75);
+}
+
+.skydyve-hud-muted .skydyve-hud-dot {
+  background-color: #ffbd45;
+  box-shadow: 0 0 8px rgba(255, 180, 60, 0.75);
+}
+
+.skydyve-hud-title {
+  color: #69f2ff;
+  font-weight: bold;
+  font-size: 11px;
+  letter-spacing: 1px;
+}
+
+.skydyve-hud-state {
+  color: #35ffb0;
+  font-weight: bold;
+  font-size: 10px;
+  padding: 1px 5px;
+  border: 1px solid rgba(53, 255, 176, 0.45);
+  border-radius: 2px;
+  background-color: rgba(20, 80, 66, 0.35);
+}
+
+.skydyve-hud-muted .skydyve-hud-state {
+  color: #ffbd45;
+  border-color: rgba(255, 189, 69, 0.5);
+  background-color: rgba(95, 65, 10, 0.35);
+}
+
+.skydyve-hud-offline .skydyve-hud-state {
+  color: #ff8080;
+  border-color: rgba(255, 128, 128, 0.5);
+  background-color: rgba(95, 25, 25, 0.35);
+}
+
+.skydyve-hud-row {
+  spacing: 8px;
+  min-height: 14px;
+}
+
+.skydyve-hud-key {
+  width: 48px;
+  color: #4fb7c8;
+  font-size: 9px;
+  font-weight: bold;
+  letter-spacing: 1px;
+}
+
+.skydyve-hud-value {
+  color: #d9fbff;
+  font-size: 10px;
+}
+
+.skydyve-hud-mini {
+  color: #ffdf8a;
+  font-size: 9px;
+  letter-spacing: 0.5px;
+}
+
+.skydyve-meter {
+  width: 132px;
+  height: 7px;
+  border: 1px solid rgba(64, 232, 255, 0.4);
+  border-radius: 2px;
+  background-color: rgba(10, 40, 48, 0.75);
+  padding: 1px;
+}
+
+.skydyve-meter-fill {
+  height: 5px;
+  background-color: #39ffd0;
+  border-radius: 1px;
+  box-shadow: 0 0 6px rgba(57, 255, 208, 0.75);
+}
+
+.skydyve-hud-controls {
+  spacing: 6px;
+  padding-top: 3px;
+}
+
+.skydyve-hud-btn {
+  padding: 4px 9px;
+  border: 1px solid rgba(64, 232, 255, 0.52);
+  border-radius: 2px;
+  background-color: rgba(12, 52, 64, 0.72);
+  color: #9ff6ff;
+  font-family: "DejaVu Sans Mono", "Liberation Mono", monospace;
+  font-size: 9px;
+  font-weight: bold;
+  letter-spacing: 1px;
+}
+
+.skydyve-hud-btn:hover {
+  background-color: rgba(24, 96, 112, 0.88);
+  color: #ffffff;
+}
+
+.skydyve-hud-btn:active {
+  background-color: rgba(40, 150, 170, 0.92);
+}
+
+.skydyve-hud-btn-small {
+  padding: 2px 6px;
+  font-size: 8px;
+}
+
+.skydyve-hud-greeting {
+  spacing: 4px;
+  padding-top: 6px;
+  margin-top: 3px;
+  border-top: 1px dashed rgba(64, 232, 255, 0.38);
+}
+
+.skydyve-hud-greeting-head {
+  spacing: 6px;
+}
+
+.skydyve-hud-greeting-title {
+  color: #ffdf8a;
+  font-weight: bold;
+  font-size: 9px;
+  letter-spacing: 1px;
+}
+
+.skydyve-hud-greeting-text {
+  color: #c8f6ff;
+  font-size: 9px;
+  line-height: 1.35;
+}

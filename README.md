@@ -8,7 +8,7 @@ Background work is now the default: launches stay **below** your windows, action
 
 ## Install
 
-Run the one-line installer. It checks the target machine and installs **only missing** prerequisites (`git`, `python3`, desktop packages, and optional OCR), installs `~/.local/bin/skydyve`, adds global `SKILL.md` files, configures detected MCP agents, enables silent session accessibility, installs the **Skydyve Bridge** GNOME Shell extension (one logout/login to activate), and pairs the Wayland portal once:
+Run the one-line installer. It checks the target machine and installs **only missing** prerequisites (`git`, `python3`, desktop packages, and optional OCR), installs `~/.local/bin/skydyve`, adds global `SKILL.md` files, configures detected MCP agents, enables silent session accessibility, installs the **Skydyve Bridge + HUD** GNOME Shell extension and single-instance daemon login autostart (`~/.config/autostart/skydyve-daemon.desktop`), and pairs the Wayland portal once. GNOME Shell loads the updated extension/HUD after one logout/login (Skydyve never logs you out automatically):
 
 ```bash
 # Interactive install (humans — prompts via /dev/tty even when piped)
@@ -74,6 +74,10 @@ Skydyve works across Linux distributions and desktop managers (GNOME, KDE Plasma
    - Validated, shell-free access to `processes`, `sessions`, `power`, `network`, `notifications`, `logs`, and `mounts` with output bounded to 50 KB. Never runs root commands.
 8. **Optional Internal OCR:**
    - Local OCR (`o*` refs via `tesseract`) is used only when AT-SPI2 returns sparse controls for a **visible/active or workspace** target. Occluded windows are never captured and report `ocrSkipped: "occluded"`.
+9. **Default-on Voice Mode + Top-Right Sci-Fi HUD:**
+   - The single-instance daemon starts automatically at login (`~/.config/autostart/skydyve-daemon.desktop`) and enables continuous background Voice Mode by default (`voiceAutoStart: true`, wake word `"skydyve"`). Mute/unmute persists in settings; push-to-talk captures one utterance without continuous listening.
+   - On GNOME, the Skydyve extension renders a constantly visible compact sci-fi stats widget anchored to the **top-right of the primary monitor work area**: voice state/audio meter, wake word, mode, engine (`CONSUMING MODEL` by default), agent/session/run context, target window/app, task/last action, inbox count, and background-input status (`ATSPI/CDP/XSEND · BG-SAFE`). A visual typewriter greeting explains capabilities and controls on first load (not spoken TTS), and then collapses to compact stats. Controls: `MUTE`/`UNMUTE`, `TALK` (push-to-talk), `REPLAY`, `HIDE`.
+   - The HUD lives outside Alt-Tab/taskbar, never takes keyboard focus or raises windows, hides on the lock screen, and talks only to `org.skydyve.Overlay` over the user session bus with whitelisted actions (`mute`, `unmute`, `pushToTalk`, `replayGreeting`, `dismissGreeting`) — no file/network/command/eval paths and no arbitrary actions. Settings: `voiceOverlayEnabled`, `voiceGreetingEnabled`, `voiceAutoStart`, `voiceWakeWord`. GNOME Shell only loads the updated extension/HUD after one user logout/login; Skydyve never logs out for you.
 
 ## User Input Priority & Safety
 
@@ -89,7 +93,7 @@ Your input and output always come first:
 
 ## MCP & Global Skills (MCP First, CLI Fallback)
 
-`skydyve install` configures **both** so agents work out of the box:
+`skydyve install` configures **both** so agents work out of the box (plus daemon login autostart at `~/.config/autostart/skydyve-daemon.desktop` and the HUD extension; one logout/login loads the GNOME extension):
 
 1. **MCP server (preferred):** Registers `skydyve mcp` (local stdio JSON-RPC 2.0 over a persistent keep-alive Unix socket to the daemon) in detected configs:
    - Gemini (`~/.gemini/settings.json`)
@@ -103,7 +107,7 @@ Your input and output always come first:
 
    Run `skydyve mcp-setup --check` to inspect or `skydyve mcp-setup` to register `skydyve mcp` and refresh global `SKILL.md` files anytime. When MCP tools are not yet loaded, agents following `SKILL.md` automatically register what they can and prompt you to reload/restart your AI client (or approve OS pairing).
 
-   MCP gives agents typed tool schemas, persistent low-latency IPC, structured context/effect results, inline `audio/wav` blocks for opt-in Voice Mode, and the `skill://skydyve/SKILL.md` resource.
+   MCP gives agents typed tool schemas, persistent low-latency IPC, structured context/effect results, inline `audio/wav` blocks for default-on Voice Mode, HUD control via `voice`, and the `skill://skydyve/SKILL.md` resource.
 
 2. **Global skill files (CLI fallback & skill discovery):** Installs [SKILL.md](SKILL.md) to `~/.agents/skills/skydyve/SKILL.md` and every detected agent's global skills directory (`~/.gemini/skills/`, `~/.claude/skills/`, `~/.codex/skills/`, `~/.cursor/skills/`, `~/.config/opencode/skills/`).
 
@@ -134,8 +138,9 @@ Control Chromium-based browsers (Chrome, Brave, Chromium) over Chrome DevTools P
 ### Simultaneous Voice Input & Control (`voice`)
 Speak instructions hands-free while keeping your hands on the mouse and keyboard. Skydyve captures 16 kHz mono audio via native PipeWire (`pw-record`), ALSA (`arecord`), or `ffmpeg` with pure-stdlib RMS Voice Activity Detection and live acoustic telemetry — and **the AI agent using Skydyve powers and optimizes Voice Mode** (default `mode: "agent"`).
 
-- **Agent-powered by default:** Zero mandatory local STT downloads. On MCP `2025-03-26+`, Skydyve attaches inline `audio/wav` content blocks directly to `voice` tool responses (or returns the `0600` `audioPath` alongside `acoustic` telemetry and `agentHandoff` hints). The agent transcribes/understands speech with full `memory` and desktop/browser context, logs it with `voice resolve`, and tunes VAD thresholds dynamically via `voice calibrate` / `voice configure`. Optional local or HTTP STT (`SKYDYVE_STT_CMD`, `whisper-cli`/`whisper-cpp`/`whisper`, Python `faster_whisper`/`vosk`, `pocketsphinx`, `SKYDYVE_STT_URL`) works seamlessly in `hybrid` or `local` modes.
-- **Privacy first (opt-in only):** Skydyve never opens your microphone automatically and never launches an audio screen reader (`ScreenReaderEnabled` is never toggled). Use push-to-talk (`skydyve voice listen`) or explicitly start continuous listening (`skydyve voice start --wake-word skydyve`).
+- **Model-powered by default (`mode: "agent"`):** Voice Mode is **primarily powered by the model using it**. Skydyve is the capture/telemetry/VAD layer and returns raw audio (engine `audio-only`), never auto-running local STT in agent mode. On MCP `2025-03-26+`, Skydyve attaches inline `audio/wav` content blocks directly to `voice` tool responses (or returns the `0600` `audioPath` alongside `acoustic` telemetry and `agentHandoff` hints). The consuming AI model hears/transcribes the speech, interprets intent with full `memory` and desktop/browser context, logs it with `voice resolve`, and tunes VAD thresholds dynamically via `voice calibrate` / `voice configure`. Optional local or HTTP STT (`SKYDYVE_STT_CMD`, `whisper-cli`/`whisper-cpp`/`whisper`, Python `faster_whisper`/`vosk`, `pocketsphinx`, `SKYDYVE_STT_URL`) is opt-in via `hybrid` (local transcript as model assist) or `local` (STT + built-in parser) modes.
+- **Default-on with persistent mute:** Voice Mode starts at login/daemon startup with wake word `"skydyve"`, and the top-right HUD shows listening state and an audio meter. Mute/unmute persists (`voiceAutoStart: false/true`) via the HUD `MUTE`/`UNMUTE` button, `skydyve voice mute|unmute`, or `voice { action: "mute"|"unmute" }`. Use push-to-talk (`TALK` / `skydyve voice push-to-talk` / `voice { action: "push_to_talk" }`) to capture one utterance while muted. Skydyve never launches an audio screen reader (`ScreenReaderEnabled` is never toggled).
+- **Visual HUD greeting:** The startup briefing is rendered as animated typewriter text in the top-right HUD, not spoken aloud; `REPLAY` replays it. The HUD is read-only state plus validated controls and never steals focus. After installing/updating the extension, one user logout/login is required for GNOME Shell to load the HUD (never logged out automatically).
 - **Agents always remind you:** `SKILL.md` and MCP `SERVER_INSTRUCTIONS` direct agents to remind you that Voice Mode is available for simultaneous hands-free operation.
 
 ## Wayland vs X11
@@ -173,10 +178,14 @@ Settings live in `~/.config/skydyve/settings.json` (defaults applied automatical
   "contextMaxEvents": 1000,
   "contextReconcileMs": 1000,
   "contextProcsIntervalMs": 500,
+  "settingsVersion": 2,
   "voiceReminderEnabled": true,
+  "voiceAutoStart": true,
+  "voiceOverlayEnabled": true,
+  "voiceGreetingEnabled": true,
   "voiceMode": "agent",
   "voiceIncludeAudio": "auto",
-  "voiceWakeWord": null,
+  "voiceWakeWord": "skydyve",
   "voiceEnergyThreshold": 450,
   "voiceSilenceSeconds": 1.2,
   "voiceMaxDurationSeconds": 15.0,
@@ -227,15 +236,27 @@ skydyve browser click b1
 skydyve browser text
 skydyve browser stop
 
-# Opt-in agent-powered hands-free voice mode (simultaneous operation)
+# Default-on agent-powered hands-free voice mode (simultaneous operation)
 skydyve voice status
+skydyve voice mute
+skydyve voice unmute
+skydyve voice push-to-talk
 skydyve voice calibrate --duration 2.0 --persist
 skydyve voice configure --mode agent --include-audio auto --persist
+skydyve voice configure --no-auto-start --persist
 skydyve voice listen
 skydyve voice start --wake-word skydyve --auto-dispatch
 skydyve voice resolve --transcript "check skydyve status" --intent "verify daemon" --tool status --execute
 skydyve voice command "what did you do"
 skydyve voice stop
+
+# Top-right HUD state/controls (org.skydyve.Overlay via daemon)
+skydyve hud state
+skydyve hud mute
+skydyve hud unmute
+skydyve hud push-to-talk
+skydyve hud replay-greeting
+skydyve hud dismiss-greeting
 
 # Interact using e* (AT-SPI2) or o* (internal OCR) refs, or explicit coordinates
 skydyve click e3
@@ -277,7 +298,7 @@ Every tool subcommand also accepts `--json '<object>'` and `--json-out`.
 | `system` | Read-only OS state: `processes`, `sessions`, `power`, `network`, `notifications`, `logs`, `mounts`, `all` (bounded, no shell) |
 | `memory` | Per-agent/session/run memory (`summary`/`list`/`set_task`/`clear`), target binding (`target`/`set_target`/`clear_target`), contexts, origin/refocus (`set_origin`/`clear_origin`/`refocus`/`complete_task`) |
 | `browser` | Background Chromium CDP: `status`/`start`/`navigate`/`snapshot`/`dom`/`ax`/`events`/`click`/`fill`/`press`/`scroll`/`text`/`eval`/`tabs`/`stop` |
-| `voice` | Agent-powered opt-in voice input, acoustic telemetry, `calibrate`, `configure`, `resolve`, safe routing |
+| `voice` | Default-on agent-powered voice input, persistent mute/unmute, push-to-talk, acoustic telemetry, `calibrate`, `configure`, `resolve`, safe routing |
 | `windows` | List windows (`w1`, `w2`, ...) with stack/occlusion, bind `target`, or `focus`/`close`/`minimize`/`maximize` (focus gated) |
 | `launch` | Launch an app `below` user windows by default, `hidden` (Xvfb) or `foreground` (explicit); auto-binds target; returns `placement` + `zOrder` |
 | `actions` | List/invoke background-safe D-Bus `org.gtk.Actions` and `org.mpris.MediaPlayer2` controls |
@@ -310,7 +331,7 @@ Every tool subcommand also accepts `--json '<object>'` and `--json-out`.
 skydyve uninstall
 ```
 
-Disables and removes the Skydyve Bridge GNOME extension, removes Skydyve MCP entries, global `SKILL.md` files, `~/.local/bin/skydyve`, `~/.config/environment.d/90-skydyve-a11y.conf`, reverts `gsettings toolkit-accessibility` and `org.a11y.Status.IsEnabled`, stops the daemon, and deletes Skydyve config/data/runtime files (including `restore-token`).
+Disables and removes the Skydyve Bridge/HUD GNOME extension and daemon login autostart, removes Skydyve MCP entries, global `SKILL.md` files, `~/.local/bin/skydyve`, `~/.config/environment.d/90-skydyve-a11y.conf`, reverts `gsettings toolkit-accessibility` and `org.a11y.Status.IsEnabled`, stops the daemon, and deletes Skydyve config/data/runtime files (including `restore-token`).
 
 ## Troubleshooting
 

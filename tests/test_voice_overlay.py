@@ -1,0 +1,523 @@
+"""Unit tests for default-on Voice Mode, HUD state, overlay actions, autostart, and extension assets."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from skydyve import installer
+from skydyve.config import DEFAULT_SETTINGS, load_settings, save_settings
+from skydyve.overlay import (
+    GREETING_LINES,
+    GREETING_TITLE,
+    OVERLAY_ACTIONS,
+    OVERLAY_BUS_NAME,
+    OVERLAY_IFACE_XML,
+    OVERLAY_OBJECT_PATH,
+    reply_variant,
+)
+from skydyve.tools import SkydyveEngine
+from skydyve.voice import VoiceManager
+
+
+class _FakeVoice:
+    def __init__(self, *, auto_start: bool = True) -> None:
+        self.auto_start = auto_start
+        self.calls: list[str] = []
+        self._settings_path = None
+
+    def status(self) -> dict:
+        return {
+            "ok": True,
+            "backgroundSafe": True,
+            "available": True,
+            "mode": "agent",
+            "state": "listening" if self.auto_start else "muted",
+            "listening": self.auto_start,
+            "autoStart": self.auto_start,
+            "level": 0.4,
+            "wakeWord": "skydyve",
+            "inboxCount": 2,
+            "lastError": None,
+            "lastHeard": {"transcript": "hello", "intent": "greet"},
+        }
+
+    def start(self, **_kwargs) -> dict:
+        self.calls.append("start")
+        self.auto_start = True
+        return {**self.status(), "started": True}
+
+    def stop(self) -> dict:
+        self.calls.append("stop")
+        return {**self.status(), "stopped": True}
+
+    def mute(self, *, persist: bool = True) -> dict:
+        self.calls.append(f"mute:{persist}")
+        self.auto_start = False
+        return {**self.status(), "muted": True, "persisted": persist}
+
+    def unmute(self, *, persist: bool = True) -> dict:
+        self.calls.append(f"unmute:{persist}")
+        self.auto_start = True
+        return {**self.status(), "muted": False, "persisted": persist}
+
+    def push_to_talk(self, *, timeout: float = 8.0) -> dict:
+        self.calls.append(f"push_to_talk:{timeout}")
+        return {**self.status(), "started": True}
+
+    def set_state_callback(self, callback) -> None:
+        self.callback = callback
+
+
+class _FakeMemory:
+    def compact_status(self) -> dict:
+        return {
+            "context": {"key": "codex:s1:r1", "agent": "codex", "session": "s1", "run": "r1"},
+            "currentTask": "organize files",
+            "lastAction": {"tool": "window_input", "action": "click", "ok": True},
+            "targetWindow": {"title": "Files", "app": "nautilus"},
+            "historyCount": 7,
+        }
+
+
+def _make_engine(voice: _FakeVoice | None = None, settings: dict | None = None) -> SkydyveEngine:
+    eng = SkydyveEngine.__new__(SkydyveEngine)
+    eng.settings = dict(DEFAULT_SETTINGS)
+    if settings:
+        eng.settings.update(settings)
+    eng.voice = voice or _FakeVoice()
+    eng.memory = _FakeMemory()
+    eng._greeting_seq = "seq-1"
+    eng._greeting_dismissed = False
+    eng._overlay_notifier = None
+    return eng
+
+
+class TestVoiceConfigDefaults(unittest.TestCase):
+    def test_defaults_enable_voice_hud_and_greeting(self) -> None:
+        self.assertTrue(DEFAULT_SETTINGS["voiceAutoStart"])
+        self.assertEqual(DEFAULT_SETTINGS["voiceWakeWord"], "skydyve")
+        self.assertTrue(DEFAULT_SETTINGS["voiceOverlayEnabled"])
+        self.assertTrue(DEFAULT_SETTINGS["voiceGreetingEnabled"])
+        self.assertEqual(DEFAULT_SETTINGS["voiceMode"], "agent")
+        self.assertEqual(DEFAULT_SETTINGS["settingsVersion"], 2)
+
+    def test_v1_settings_migrate_wake_word_but_preserve_explicit_opt_out(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            path.write_text(json.dumps({"voiceWakeWord": None, "voiceAutoStart": False}), encoding="utf-8")
+            loaded = load_settings(path)
+            self.assertEqual(loaded["voiceWakeWord"], "skydyve")
+            self.assertFalse(loaded["voiceAutoStart"])
+            self.assertEqual(loaded["settingsVersion"], 2)
+            self.assertTrue(loaded["voiceOverlayEnabled"])
+            self.assertTrue(loaded["voiceGreetingEnabled"])
+
+    def test_v2_explicit_always_listen_wake_word_and_muted_opt_out_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "settingsVersion": 2,
+                        "voiceWakeWord": None,
+                        "voiceAutoStart": False,
+                        "voiceOverlayEnabled": False,
+                        "voiceGreetingEnabled": False,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded = load_settings(path)
+            self.assertIsNone(loaded["voiceWakeWord"])
+            self.assertFalse(loaded["voiceAutoStart"])
+            self.assertFalse(loaded["voiceOverlayEnabled"])
+            self.assertFalse(loaded["voiceGreetingEnabled"])
+
+    def test_save_settings_persists_v2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            save_settings({"voiceAutoStart": False}, path=path)
+            persisted = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(persisted["settingsVersion"], 2)
+            self.assertFalse(persisted["voiceAutoStart"])
+
+
+class TestVoiceAutoStartAndMute(unittest.TestCase):
+    def _manager(self, tmp: str, calls: list[dict] | None = None, *, hold: float = 0.3) -> VoiceManager:
+        def fake_recorder(**kwargs):
+            calls.append(kwargs) if calls is not None else None
+            stop = kwargs.get("stop_event")
+            if stop is not None:
+                stop.wait(hold)
+            return {"ok": True, "speechDetected": False}
+
+        return VoiceManager(
+            recorder_fn=fake_recorder,
+            transcribe_fn=lambda *_a, **_k: {"engine": "audio-only", "transcript": None},
+            settings_path=Path(tmp) / "settings.json",
+            which=lambda name: "/usr/bin/pw-record" if name == "pw-record" else None,
+        )
+
+    def test_default_auto_start_listens_mute_persists_and_unmute_resumes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            callbacks: list[bool] = []
+            vm = self._manager(tmp)
+            vm.set_state_callback(lambda: callbacks.append(True))
+            self.assertEqual(vm.status()["wakeWord"], "skydyve")
+            self.assertTrue(vm.status()["autoStart"])
+            self.assertFalse(vm.status()["listening"])
+
+            started = vm.start()
+            self.assertTrue(started["ok"])
+            self.assertTrue(started["listening"])
+            self.assertEqual(vm.status()["state"], "listening")
+
+            muted = vm.mute(persist=True)
+            self.assertTrue(muted["muted"])
+            self.assertEqual(muted["state"], "muted")
+            self.assertFalse(vm.status()["listening"])
+            persisted = json.loads((Path(tmp) / "settings.json").read_text(encoding="utf-8"))
+            self.assertFalse(persisted["voiceAutoStart"])
+            self.assertGreater(len(callbacks), 0)
+
+            unmuted = vm.unmute(persist=True)
+            self.assertTrue(unmuted["ok"])
+            self.assertFalse(unmuted["muted"])
+            self.assertEqual(unmuted["state"], "listening")
+            persisted2 = json.loads((Path(tmp) / "settings.json").read_text(encoding="utf-8"))
+            self.assertTrue(persisted2["voiceAutoStart"])
+            vm.stop()
+
+    def test_persisted_mute_stays_muted_on_new_manager(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vm = self._manager(tmp)
+            vm.mute(persist=True)
+            vm2 = self._manager(tmp)
+            self.assertFalse(vm2.status()["autoStart"])
+            self.assertEqual(vm2.status()["state"], "muted")
+
+    def test_push_to_talk_captures_without_continuous_start(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            calls: list[dict] = []
+            vm = self._manager(tmp, calls=calls, hold=0.0)
+            vm.mute(persist=True)
+            res = vm.push_to_talk(timeout=1.0)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["started"])
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and vm.status().get("pushToTalkRunning"):
+                time.sleep(0.02)
+            self.assertFalse(vm.status()["listening"])
+            self.assertFalse(vm.status()["pushToTalkRunning"])
+            self.assertGreaterEqual(len(calls), 1)
+
+    def test_configure_auto_start_persists_and_controls_listening(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vm = self._manager(tmp)
+            res = vm.configure(auto_start=True, persist=True)
+            self.assertTrue(res["autoStart"])
+            self.assertTrue(vm.status()["listening"])
+            vm.stop()
+            res2 = vm.configure(auto_start=False, persist=True)
+            self.assertFalse(res2["autoStart"])
+            self.assertEqual(vm.status()["state"], "muted")
+            persisted = json.loads((Path(tmp) / "settings.json").read_text(encoding="utf-8"))
+            self.assertFalse(persisted["voiceAutoStart"])
+
+
+class TestOverlayStateAndActions(unittest.TestCase):
+    def test_overlay_contract_constants(self) -> None:
+        self.assertEqual(OVERLAY_BUS_NAME, "org.skydyve.Overlay")
+        self.assertEqual(OVERLAY_OBJECT_PATH, "/org/skydyve/Overlay")
+        self.assertIn('<method name="GetState">', OVERLAY_IFACE_XML)
+        self.assertIn('<method name="Action">', OVERLAY_IFACE_XML)
+        self.assertIn('<signal name="StateChanged">', OVERLAY_IFACE_XML)
+        self.assertEqual(
+            set(OVERLAY_ACTIONS),
+            {"mute", "unmute", "pushToTalk", "replayGreeting", "dismissGreeting"},
+        )
+        self.assertEqual(GREETING_TITLE, "SKYDYVE // ONLINE")
+        joined = " ".join(GREETING_LINES).lower()
+        self.assertIn("focus", joined)
+        self.assertIn("at-spi", joined)
+        self.assertIn("model-powered", joined)
+        self.assertIn("ai agent", joined)
+
+    def test_overlay_state_contains_hud_stats_and_greeting(self) -> None:
+        eng = _make_engine()
+        state = eng.overlay_state()
+        self.assertTrue(state["online"])
+        self.assertTrue(state["overlayEnabled"])
+        self.assertTrue(state["greetingVisible"])
+        self.assertEqual(state["greetingSeq"], "seq-1")
+        self.assertEqual(state["greetingTitle"], GREETING_TITLE)
+        self.assertEqual(state["greetingLines"], list(GREETING_LINES))
+        self.assertEqual(state["voiceState"], "listening")
+        self.assertEqual(state["voiceLevel"], 0.4)
+        self.assertEqual(state["wakeWord"], "skydyve")
+        self.assertEqual(state["voiceMode"], "agent")
+        self.assertEqual(state["voicePoweredBy"], "model")
+        self.assertEqual(state["agent"], "codex")
+        self.assertEqual(state["session"], "s1")
+        self.assertEqual(state["run"], "r1")
+        self.assertEqual(state["target"], "Files")
+        self.assertEqual(state["targetApp"], "nautilus")
+        self.assertEqual(state["task"], "organize files")
+        self.assertEqual(state["lastAction"], "window_input click")
+        self.assertEqual(state["voiceInbox"], 2)
+        self.assertEqual(state["backgroundInput"], "ATSPI/CDP/XSEND")
+        self.assertTrue(state["backgroundSafe"])
+        self.assertEqual(state["overlayService"], "org.skydyve.Overlay")
+
+    def test_overlay_reply_variant_is_valid_dbus_tuple(self) -> None:
+        try:
+            import gi
+
+            gi.require_version("GLib", "2.0")
+            from gi.repository import GLib
+        except Exception:
+            self.skipTest("PyGObject not available")
+        variant = reply_variant(
+            {
+                "online": True,
+                "voiceLevel": 0.5,
+                "voiceInbox": 3,
+                "greetingLines": ["a", "b"],
+                "task": "demo",
+            }
+        )
+        self.assertTrue(isinstance(variant, GLib.Variant))
+        self.assertEqual(variant.get_type_string(), "(a{sv})")
+        unpacked = variant.unpack()
+        self.assertEqual(unpacked[0]["online"], True)
+        self.assertEqual(unpacked[0]["voiceLevel"], 0.5)
+        self.assertEqual(unpacked[0]["greetingLines"], ["a", "b"])
+
+    def test_overlay_actions_whitelisted_and_never_arbitrary(self) -> None:
+        voice = _FakeVoice()
+        eng = _make_engine(voice)
+        notified: list[bool] = []
+        eng.set_overlay_notifier(lambda: notified.append(True))
+
+        bad = eng.overlay_action("runCommand")
+        self.assertFalse(bad["ok"])
+        self.assertIn("Unsupported", bad["error"])
+        self.assertEqual(voice.calls, [])
+
+        mute = eng.overlay_action("mute")
+        self.assertTrue(mute["ok"])
+        self.assertEqual(voice.calls[-1], "mute:True")
+        unmute = eng.overlay_action("unmute")
+        self.assertTrue(unmute["ok"])
+        self.assertEqual(voice.calls[-1], "unmute:True")
+        ptt = eng.overlay_action("pushToTalk")
+        self.assertTrue(ptt["ok"])
+        self.assertTrue(voice.calls[-1].startswith("push_to_talk"))
+
+        first_seq = eng.overlay_state()["greetingSeq"]
+        dismiss = eng.overlay_action("dismissGreeting")
+        self.assertTrue(dismiss["ok"])
+        self.assertFalse(eng.overlay_state()["greetingVisible"])
+        replay = eng.overlay_action("replayGreeting")
+        self.assertTrue(replay["ok"])
+        state = eng.overlay_state()
+        self.assertTrue(state["greetingVisible"])
+        self.assertNotEqual(state["greetingSeq"], first_seq)
+        self.assertGreaterEqual(len(notified), 5)
+
+    def test_agent_mode_is_primarily_powered_by_consuming_model(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            calls: list[str] = []
+
+            def fake_transcribe(path, **_kwargs):
+                calls.append(str(path))
+                return {"engine": "whisper", "transcript": "local transcript"}
+
+            vm = VoiceManager(
+                recorder_fn=lambda **_: {
+                    "ok": True,
+                    "speechDetected": True,
+                    "audioPath": str(Path(tmp) / "utt.wav"),
+                    "durationMs": 500,
+                },
+                transcribe_fn=fake_transcribe,
+                settings_path=Path(tmp) / "settings.json",
+                which=lambda b: "/usr/bin/pw-record" if b == "pw-record" else None,
+            )
+            st = vm.status()
+            self.assertEqual(st["mode"], "agent")
+            self.assertEqual(st["poweredBy"], "model")
+            self.assertEqual(st["stt"]["active"], "audio-only")
+            self.assertTrue(st["stt"]["deferredToModel"])
+            res = vm.listen(timeout=1.0)
+            self.assertEqual(calls, [])
+            self.assertEqual(res["engine"], "audio-only")
+            self.assertIsNone(res["transcript"])
+            self.assertTrue(res["agentHandoff"]["needsTranscription"])
+            self.assertEqual(res["agentHandoff"]["poweredBy"], "model")
+
+    def test_hybrid_mode_can_use_configured_local_stt_as_assist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vm = VoiceManager(
+                recorder_fn=lambda **_: {
+                    "ok": True,
+                    "speechDetected": True,
+                    "audioPath": str(Path(tmp) / "utt.wav"),
+                    "durationMs": 500,
+                },
+                transcribe_fn=lambda p, **_: {"engine": "custom", "transcript": "hello skydyve", "audioPath": p},
+                settings_path=Path(tmp) / "settings.json",
+                which=lambda b: "/usr/bin/pw-record" if b == "pw-record" else None,
+            )
+            vm.configure(mode="hybrid")
+            self.assertEqual(vm.status()["poweredBy"], "model+local")
+            res = vm.listen(timeout=1.0)
+            self.assertEqual(res["engine"], "custom")
+            self.assertEqual(res["transcript"], "hello skydyve")
+            self.assertEqual(res["agentHandoff"]["poweredBy"], "model+local")
+
+    def test_start_voice_if_enabled_respects_setting(self) -> None:
+        auto_voice = _FakeVoice()
+        eng = _make_engine(auto_voice)
+        eng.start_voice_if_enabled()
+        self.assertIn("start", auto_voice.calls)
+
+        muted_voice = _FakeVoice(auto_start=False)
+        eng2 = _make_engine(muted_voice, {"voiceAutoStart": False})
+        eng2.start_voice_if_enabled()
+        self.assertNotIn("start", muted_voice.calls)
+
+
+class TestDaemonOverlayWiring(unittest.TestCase):
+    def test_daemon_starts_overlay_and_voice_and_is_single_instance_guard(self) -> None:
+        from skydyve import daemon as daemon_mod
+
+        fake_backend = MagicMock()
+        fake_engine = MagicMock()
+        fake_engine.overlay_state.return_value = {"online": True}
+        fake_engine.overlay_action.return_value = {"ok": True}
+        with patch("skydyve.daemon.create_backend", return_value=fake_backend), patch(
+            "skydyve.daemon.SkydyveEngine", return_value=fake_engine
+        ), patch("skydyve.daemon.GLib", None):
+            d = daemon_mod.SkydyveDaemon()
+        overlay = MagicMock()
+        with patch("skydyve.daemon.OverlayService", return_value=overlay):
+            d._start_overlay()
+        fake_engine.set_overlay_notifier.assert_called_once_with(overlay.publish)
+        overlay.start.assert_called_once()
+        self.assertIs(d._overlay, overlay)
+
+        d._start_voice()
+        fake_engine.start_voice_if_enabled.assert_called_once()
+
+        self.assertEqual(d._handle_rpc("overlay_state", {}), {"online": True})
+        self.assertEqual(d._handle_rpc("overlay_action", {"action": "mute"}), {"ok": True})
+        fake_engine.overlay_action.assert_called_once_with("mute")
+
+        with patch("skydyve.daemon.is_daemon_running", return_value=True):
+            d.serve_forever()
+        fake_backend.status.assert_not_called()
+
+
+class TestAutostartInstaller(unittest.TestCase):
+    def test_install_and_uninstall_autostart_desktop_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            res = installer.install_daemon_autostart(home_dir=home)
+            target = installer.autostart_path(home)
+            self.assertTrue(res["installed"])
+            self.assertTrue(res["enabled"])
+            self.assertTrue(res["singleInstance"])
+            self.assertEqual(Path(res["path"]), target)
+            self.assertTrue(target.is_file())
+            text = target.read_text(encoding="utf-8")
+            self.assertIn("[Desktop Entry]", text)
+            self.assertIn("X-GNOME-Autostart-enabled=true", text)
+            self.assertIn(f"Exec={home}/.local/bin/skydyve serve", text)
+            self.assertNotIn("Hidden=true", text)
+
+            rm = installer.uninstall_daemon_autostart(home_dir=home)
+            self.assertTrue(rm["removed"])
+            self.assertFalse(target.exists())
+
+
+class TestHudExtensionContract(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(__file__).resolve().parent.parent
+        self.ext_dir = self.root / "skydyve" / "extension" / "skydyve-bridge@mo3-labs"
+        self.overlay_js = (self.ext_dir / "overlay.js").read_text(encoding="utf-8")
+        self.extension_js = (self.ext_dir / "extension.js").read_text(encoding="utf-8")
+        self.css = (self.ext_dir / "stylesheet.css").read_text(encoding="utf-8")
+
+    def test_hud_assets_installed_with_extension(self) -> None:
+        self.assertTrue((self.ext_dir / "overlay.js").is_file())
+        self.assertTrue((self.ext_dir / "stylesheet.css").is_file())
+        self.assertIn("import {SkydyveHud} from './overlay.js';", self.extension_js)
+        self.assertIn("new SkydyveHud()", self.extension_js)
+        self.assertIn("this._hud.enable()", self.extension_js)
+        self.assertIn("this._hud.disable()", self.extension_js)
+
+    def test_overlay_dbus_contract_and_safe_actions(self) -> None:
+        self.assertIn("org.skydyve.Overlay", self.overlay_js)
+        self.assertIn("'/org/skydyve/Overlay'", self.overlay_js)
+        self.assertIn("'GetState'", self.overlay_js)
+        self.assertIn("'Action'", self.overlay_js)
+        self.assertIn("'StateChanged'", self.overlay_js)
+        for act in ("mute", "unmute", "pushToTalk", "replayGreeting", "dismissGreeting"):
+            self.assertIn(f"'{act}'", self.overlay_js)
+        self.assertIn("ALLOWED_ACTIONS.has(action)", self.overlay_js)
+        # No focus/raise, modal grab, file/network/eval paths in the HUD module.
+        for forbidden in (
+            "eval(",
+            "fetch(",
+            "Gio.File",
+            "pushModal",
+            "grab_key_focus",
+            "bringToFront",
+            "Global.display.focus_window",
+            "focus_window",
+        ):
+            self.assertNotIn(forbidden, self.overlay_js)
+
+    def test_hud_anchor_focus_lock_and_typewriter(self) -> None:
+        self.assertIn("addTopChrome", self.overlay_js)
+        self.assertIn("primaryMonitor", self.overlay_js)
+        self.assertIn("getWorkAreaForMonitor", self.overlay_js)
+        self.assertIn("area.width - width - MARGIN", self.overlay_js)
+        self.assertIn("area.y + MARGIN", self.overlay_js)
+        self.assertIn("isLocked", self.overlay_js)
+        self.assertIn("unlock-dialog", self.overlay_js)
+        self.assertIn("can_focus: false", self.overlay_js)
+        self.assertIn("reactive: false", self.overlay_js)
+        self.assertIn("_startGreeting", self.overlay_js)
+        self.assertIn("_greetingFull.slice(0, this._greetingShown)", self.overlay_js)
+        self.assertIn("voicePoweredBy", self.overlay_js)
+        self.assertIn("CONSUMING MODEL", self.overlay_js)
+        self.assertIn("skydyve-hud", self.css)
+        self.assertIn("skydyve-hud-greeting", self.css)
+        self.assertIn("skydyve-meter-fill", self.css)
+        self.assertIn("border", self.css)
+
+    def test_overlay_js_parses_as_module(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        proc = subprocess.run(
+            [node, "--input-type=module", "--check"],
+            input=self.overlay_js,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

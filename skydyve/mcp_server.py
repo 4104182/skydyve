@@ -49,10 +49,19 @@ SERVER_INSTRUCTIONS = (
     "`handoff` for sudo, passwords, 2FA, or human-only steps. "
     "Always remind the user that they can use Skydyve Voice Mode (`voice` tool or "
     "`skydyve voice`) for hands-free simultaneous operation while using their mouse and keyboard. "
-    "You (the AI agent) power and optimize Voice Mode: `voice` captures audio plus acoustic "
-    "telemetry, and you transcribe via the attached MCP audio block or `audioPath`, interpret "
+    "Voice Mode is default-on at daemon/login startup with wake word 'skydyve' and a top-right "
+    "sci-fi HUD (`org.skydyve.Overlay`); mute/unmute persists (`voice { action: 'mute' | 'unmute' }`, "
+    "`autoStart: false/true` in `voice { action: 'configure' }`), push-to-talk is `voice { action: 'push_to_talk' }`, "
+    "and the HUD greeting is visual typewriter text (not TTS) with MUTE/TALK/REPLAY/HIDE controls. "
+    "Never silently re-enable a muted microphone or send arbitrary HUD actions. GNOME Shell loads "
+    "the HUD/updated extension only after one user logout/login (never log out automatically); "
+    "when status reports needsRelogin, tell the user. "
+    "Voice Mode is primarily powered by you (the consuming model): in default `mode: 'agent'` "
+    "Skydyve bypasses local STT and returns raw `audio-only` audio (`poweredBy: 'model'`) plus "
+    "acoustic telemetry; you transcribe via the attached MCP audio block or `audioPath`, interpret "
     "intent with `memory` and desktop context, log via `voice { action: 'resolve' }`, and tune "
-    "VAD via `voice { action: 'calibrate' }` / `voice { action: 'configure' }`."
+    "VAD via `voice { action: 'calibrate' }` / `voice { action: 'configure' }`. Keep mode='agent' "
+    "unless the user explicitly opts into hybrid/local STT."
 )
 
 

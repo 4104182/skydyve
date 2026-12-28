@@ -314,11 +314,13 @@ class TestX11ClipboardAndDocs(unittest.TestCase):
 
         self.assertIn("Step 0: MCP Setup & Load Gate", skill)
         self.assertIn("skydyve mcp-setup", skill)
-        self.assertIn("Simultaneous Voice Mode & User Reminder", skill)
+        self.assertIn("Default-on Voice Mode, HUD & User Reminder", skill)
         self.assertIn("Always remind the user", skill)
         self.assertIn("skydyve voice", readme)
+        self.assertIn("skydyve hud", skill)
         self.assertIn("Voice Mode", SERVER_INSTRUCTIONS)
         self.assertIn("Always remind the user", SERVER_INSTRUCTIONS)
+        self.assertIn("org.skydyve.Overlay", SERVER_INSTRUCTIONS)
 
 
 class TestVoice(unittest.TestCase):
