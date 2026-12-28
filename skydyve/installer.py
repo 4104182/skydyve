@@ -908,12 +908,10 @@ def check_dependencies() -> dict[str, Any]:
         "voicePlayer": bool(voice_mp3_player),
         "voiceFallbackTts": bool(voice_offline_tts),
     }
-    voice_missing_pkgs = missing_package_list(
-        {"sessionType": session, "required": {}, "optional": voice_opt_probe},
-        pkg_mgr_now,
-        include_ocr=False,
-        include_workspace=False,
-        include_voice=True,
+    voice_missing_pkgs = (
+        sorted({PACKAGE_MANAGERS[pkg_mgr_now][k] for k, ok in voice_opt_probe.items() if not ok and k in PACKAGE_MANAGERS[pkg_mgr_now]})
+        if pkg_mgr_now in PACKAGE_MANAGERS
+        else []
     )
 
     return {
