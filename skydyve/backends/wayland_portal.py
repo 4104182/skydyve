@@ -921,18 +921,26 @@ class WaylandPortalBackend(DesktopBackend):
                     for sym in reversed(mod_syms):
                         self._notify_keysym(sym, False)
 
-    def type_text(self, text: str) -> None:
+    def type_text(self, text: str, *, delay_ms: float | None = None) -> None:
+        d_ms = 20.0 if delay_ms is None else max(0.0, float(delay_ms))
+        sleep_s = d_ms / 1000.0
+        payload = str(text)
+        total = len(payload)
         uinput = self._get_uinput()
-        if uinput is not None and can_type_ascii(text):
-            uinput.type_text(text)
+        if uinput is not None and can_type_ascii(payload):
+            uinput.type_text(payload, delay_ms=d_ms)
             return
         with self.session_lease():
             with self._io_lock:
-                for ch in text:
-                    sym = char_to_keysym(ch)
-                    self._notify_keysym(sym, True)
-                    self._notify_keysym(sym, False)
-                    time.sleep(0.001)
+                for idx, ch in enumerate(payload):
+                    if uinput is not None and can_type_ascii(ch):
+                        uinput.type_char(ch)
+                    else:
+                        sym = char_to_keysym(ch)
+                        self._notify_keysym(sym, True)
+                        self._notify_keysym(sym, False)
+                    if sleep_s > 0 and idx + 1 < total:
+                        time.sleep(sleep_s)
 
     def _screenshot_grim(
         self,

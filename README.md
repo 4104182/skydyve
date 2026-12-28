@@ -78,10 +78,9 @@ Skydyve works across Linux distributions and desktop managers (GNOME, KDE Plasma
    - The single-instance daemon starts automatically at login (`~/.config/autostart/skydyve-daemon.desktop`, identified by the **plain B&W 6-triangle hexagon logo** — strictly `#000000` & `#ffffff`, zero gradients/shades — and rotating `~/.local/share/skydyve/daemon.log` lines `[Skydyve pid=...]`).
    - On GNOME, the Skydyve extension (v3) renders a **flush top-right 50%-transparent B&W honeycomb HUD** (`MARGIN_TOP = 0`, `MARGIN_RIGHT = 0`, `hudOpacity: 0.50`) built from **8 completely separate point-top hexagons** with zero background colors or gradients: `TARGET`/`TASK`, `MODEL`/`VOICE IO`, `SKYDYVE` identity (plain B&W logo + inverted status pill), `YOU ▸` dictation (dashed white border), `MIC LIVE` equalizer, clickable `MUTE`/`TALK`/`REPLAY` pills, `SKYDYVE ◂` talk-back (double white border + inverted badge), and `LAST`/`MODE`. Clicking **any** hexagon (not the buttons) smoothly collapses all 8 hexagons into a single stacked deck anchored top-right whose face displays live Skydyve activity logs (`recentLogs`); clicking it again fans all 8 hexagons back out.
    - **Primary AI/agent voice (input & output):**
-     1. Direct MCP native audio (`audio/wav` inline IN; `sampling/createMessage` `{type: "audio"}` / `voice speak --audio-path` / `audioBase64` OUT → `voiceOutputMode: "mcp-audio"`).
-     2. Direct pure-stdlib AI voice APIs (`GEMINI_API_KEY`/`GOOGLE_API_KEY`, `OPENAI_API_KEY`, `ELEVENLABS_API_KEY`, or `SKYDYVE_VOICE_API_URL` / `SKYDYVE_TTS_CMD`).
-     3. Verified runnable neural `edge-tts` (broken shims are flagged in `tts.broken` and skipped honestly).
-     4. Optional offline fallback (`piper`/`espeak-ng`/`espeak`/`spd-say`/`festival`/`flite`), explicitly labeled `voiceOutputMode: "offline-fallback"` (disable with `--no-offline-fallback`).
+     - **Autonomous input bridge (`skydyve/voice_bridge.py`, `voiceAgentBridge: "auto"`):** connects captured `.wav` audio to your configured multimodal AI API (`gemini-api` / `openai-api`), signed-in **`agy` CLI** (dedicated Skydyve voice conversation + full MCP tools), **`gemini` CLI** (`@<wav>`), or local STT + `claude`/`codex`/`opencode`. Enforces wake word `"skydyve"` on continuous mic and bypasses it on HUD `TALK` push-to-talk. MCP `DaemonClient` auto-re-registers on daemon restart so `modelConnected` never drops.
+     - **Voice output priority:** (1) direct MCP native audio (`outputMode: "mcp-audio"`), (2) pure-stdlib AI voice APIs (env or `0600` `~/.config/skydyve/voice-secrets.json` configured via `skydyve voice connect`), (3) verified runnable neural `edge-tts` (with automatic `uvx --from edge-tts edge-tts` fallback and `uv tool install --force edge-tts` repair during install), and (4) optional offline fallback (`outputMode: "offline-fallback"`).
+   - **Sequential typing by default (`typeCharDelayMs: 20`):** `type`, `fill`, `window_input`, and `browser fill` type sequentially character-by-character across AT-SPI2 `EditableText`, browser CDP, X11 `XSendEvent` (per-char `XFlush`), `uinput`, Wayland keysyms, and `xdotool`. Skydyve never silently switches to bulk clipboard paste on `\n` or `>120` chars — clipboard paste is opt-in only via `paste: true` / `--paste`.
    - Both `install.sh` / `skydyve install` and `skydyve uninstall` run a **full-screen, mouse-interactive terminal TUI** (alternate screen buffer, SGR-1006 live hover / click / scroll wheel, live resize, `/dev/tty` support for `curl | bash`). Pass `--plain`, `--json-out`, or `--non-interactive` to bypass it.
 
 ## User Input Priority & Safety
@@ -199,7 +198,10 @@ Settings live in `~/.config/skydyve/settings.json` (defaults applied automatical
   "voiceTalkBack": true,
   "voiceTtsCommand": null,
   "voiceTtsVoice": "en-US-AndrewNeural",
-  "voiceTtsRate": "+0%"
+  "voiceTtsRate": "+0%",
+  "voiceAgentBridge": "auto",
+  "voiceAgentCommand": null,
+  "typeCharDelayMs": 20
 }
 ```
 

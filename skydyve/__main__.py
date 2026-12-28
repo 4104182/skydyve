@@ -236,11 +236,13 @@ def _build_parser() -> argparse.ArgumentParser:
     add_force_flag(p_mbtn)
     add_json_flag(p_mbtn)
 
-    p_fill = sub.add_parser("fill", help="Fill an input ref.")
+    p_fill = sub.add_parser("fill", help="Fill an input ref sequentially.")
     p_fill.add_argument("ref", nargs="?")
     p_fill.add_argument("text", nargs="?")
     p_fill.add_argument("--window", "-w")
     p_fill.add_argument("--paste", action="store_true")
+    p_fill.add_argument("--delay-ms", dest="delay_ms", type=float, help="Inter-character delay in ms for sequential typing.")
+    p_fill.add_argument("--no-sequential", dest="no_sequential", action="store_true", help="Disable sequential typing.")
     p_fill.add_argument("--no-clear", action="store_true")
     add_workspace_flag(p_fill)
     add_raise_flag(p_fill)
@@ -248,11 +250,13 @@ def _build_parser() -> argparse.ArgumentParser:
     add_input_policy_flags(p_fill)
     add_json_flag(p_fill)
 
-    p_type = sub.add_parser("type", help="Type literal text.")
+    p_type = sub.add_parser("type", help="Type literal text sequentially.")
     p_type.add_argument("text", nargs="?")
     p_type.add_argument("--ref")
     p_type.add_argument("--window", "-w")
     p_type.add_argument("--paste", action="store_true")
+    p_type.add_argument("--delay-ms", dest="delay_ms", type=float, help="Inter-character delay in ms for sequential typing.")
+    p_type.add_argument("--no-sequential", dest="no_sequential", action="store_true", help="Disable sequential typing.")
     add_workspace_flag(p_type)
     add_raise_flag(p_type)
     add_force_flag(p_type)
@@ -335,6 +339,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_winput.add_argument("--double", action="store_true")
     p_winput.add_argument("--clear", action=argparse.BooleanOptionalAction, default=True)
     p_winput.add_argument("--paste", action="store_true")
+    p_winput.add_argument("--delay-ms", dest="delay_ms", type=float, help="Inter-character delay in ms for sequential typing.")
+    p_winput.add_argument("--no-sequential", dest="no_sequential", action="store_true")
     p_winput.add_argument("--pointer", action="store_true")
     add_workspace_flag(p_winput)
     add_force_flag(p_winput)
@@ -476,6 +482,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_br.add_argument("--y", type=float)
     p_br.add_argument("--text")
     p_br.add_argument("--key")
+    p_br.add_argument("--delay-ms", dest="delay_ms", type=float)
+    p_br.add_argument("--no-sequential", dest="no_sequential", action="store_true")
     p_br.add_argument("--dx", type=float, default=0.0)
     p_br.add_argument("--dy", type=float, default=600.0)
     p_br.add_argument("--expression")
@@ -521,6 +529,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "command",
             "calibrate",
             "configure",
+            "connect",
             "resolve",
         ],
     )
@@ -536,6 +545,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_voice.add_argument("--tts-rate", dest="tts_rate")
     p_voice.add_argument("--ai-provider", dest="ai_provider", choices=["auto", "gemini", "openai", "elevenlabs", "custom"])
     p_voice.add_argument("--ai-voice", dest="ai_voice")
+    p_voice.add_argument("--api-key", dest="api_key", help="API key for `voice connect` (stored in 0600 voice-secrets.json).")
+    p_voice.add_argument("--voice-api-url", dest="voice_api_url", help="Custom HTTP voice API URL for `voice connect`.")
+    p_voice.add_argument("--agent-bridge", dest="agent_bridge", choices=["auto", "custom", "gemini-api", "openai-api", "agy", "gemini", "claude", "codex", "opencode", "off"])
+    p_voice.add_argument("--agent-cmd", dest="agent_cmd", help="Custom agent voice bridge command ({audio} placeholder).")
+    p_voice.add_argument("--test", dest="voice_test", action="store_true", help="Speak a short confirmation test after `voice connect`.")
     p_voice.add_argument("--offline-fallback", dest="allow_offline_fallback", action=argparse.BooleanOptionalAction, default=None, help="Allow/forbid local offline TTS fallback when no AI/neural voice is configured.")
     p_voice.add_argument("--audio-path", dest="audio_path")
     p_voice.add_argument("--wait", action="store_true", help="Wait for TTS playback to finish for `voice speak`.")
@@ -906,6 +920,10 @@ def main(argv: list[str] | None = None) -> int:
                 args["ref"] = ns.ref
             if ns.text is not None:
                 args["text"] = ns.text
+            if getattr(ns, "delay_ms", None) is not None:
+                args["delayMs"] = ns.delay_ms
+            if getattr(ns, "no_sequential", False):
+                args["sequential"] = False
             if ns.window:
                 args["window"] = ns.window
             if ns.workspace:
@@ -920,6 +938,10 @@ def main(argv: list[str] | None = None) -> int:
             args = {"paste": ns.paste}
             if ns.text is not None:
                 args["text"] = ns.text
+            if getattr(ns, "delay_ms", None) is not None:
+                args["delayMs"] = ns.delay_ms
+            if getattr(ns, "no_sequential", False):
+                args["sequential"] = False
             if ns.ref:
                 args["ref"] = ns.ref
             if ns.window:
@@ -1029,6 +1051,10 @@ def main(argv: list[str] | None = None) -> int:
                 args["double"] = True
             if ns.paste:
                 args["paste"] = True
+            if getattr(ns, "delay_ms", None) is not None:
+                args["delayMs"] = ns.delay_ms
+            if getattr(ns, "no_sequential", False):
+                args["sequential"] = False
             if ns.pointer:
                 args["pointer"] = True
             if ns.workspace:
@@ -1151,6 +1177,10 @@ def main(argv: list[str] | None = None) -> int:
             if ns.headed:
                 args["headed"] = True
                 args["headless"] = False
+            if getattr(ns, "delay_ms", None) is not None:
+                args["delayMs"] = ns.delay_ms
+            if getattr(ns, "no_sequential", False):
+                args["sequential"] = False
             for k, v in (
                 ("url", ns.url),
                 ("port", ns.port),
@@ -1255,6 +1285,20 @@ def main(argv: list[str] | None = None) -> int:
                 args["aiProvider"] = ns.ai_provider
             if ns.ai_voice is not None:
                 args["aiVoice"] = ns.ai_voice
+            if getattr(ns, "agent_bridge", None) is not None:
+                args["agentBridge"] = ns.agent_bridge
+            if getattr(ns, "agent_cmd", None) is not None:
+                args["agentCommand"] = ns.agent_cmd
+            if getattr(ns, "voice_api_url", None) is not None:
+                args["voiceApiUrl"] = ns.voice_api_url
+            if getattr(ns, "api_key", None) is not None:
+                args["apiKey"] = ns.api_key
+            elif voice_action == "connect" and ns.ai_provider in ("gemini", "openai", "elevenlabs", "custom") and sys.stdin.isatty():
+                import getpass
+
+                entered = getpass.getpass(f"Enter API key for {ns.ai_provider} (leave blank to keep existing): ").strip()
+                if entered:
+                    args["apiKey"] = entered
             if ns.allow_offline_fallback is not None:
                 args["allowOfflineFallback"] = bool(ns.allow_offline_fallback)
             if ns.audio_path is not None:
@@ -1294,7 +1338,10 @@ def main(argv: list[str] | None = None) -> int:
                 args["wakeWord"] = ns.wake_word
             if ns.auto_dispatch:
                 args["autoDispatch"] = True
-            return _call_tool("voice", _merge_json_arg(args, ns.json_arg), ns.json_out)
+            rc = _call_tool("voice", _merge_json_arg(args, ns.json_arg), ns.json_out)
+            if rc == 0 and voice_action == "connect" and getattr(ns, "voice_test", False):
+                return _call_tool("voice", {"action": "speak", "text": "Skydyve agent voice is now connected.", "wait": True}, ns.json_out)
+            return rc
 
     except Exception as exc:
         print(f"skydyve error: {exc}", file=sys.stderr)

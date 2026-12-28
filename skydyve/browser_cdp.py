@@ -998,6 +998,61 @@ class BrowserManager:
 
             return self._with_page_ws(tab_id, _do)
 
+    @staticmethod
+    def _dispatch_char_sequential(ws: Any, text: str, *, delay_ms: float = 20.0) -> None:
+        """Stream literal text character-by-character over CDP without bulk insert."""
+        payload = str(text)
+        total = len(payload)
+        sleep_s = max(0.0, float(delay_ms)) / 1000.0
+        for idx, ch in enumerate(payload):
+            if ch in ("\n", "\r"):
+                ws.send_command(
+                    "Input.dispatchKeyEvent",
+                    {
+                        "type": "keyDown",
+                        "key": "Enter",
+                        "code": "Enter",
+                        "windowsVirtualKeyCode": 13,
+                        "nativeVirtualKeyCode": 13,
+                        "text": "\r",
+                    },
+                )
+                ws.send_command(
+                    "Input.dispatchKeyEvent",
+                    {
+                        "type": "keyUp",
+                        "key": "Enter",
+                        "code": "Enter",
+                        "windowsVirtualKeyCode": 13,
+                        "nativeVirtualKeyCode": 13,
+                    },
+                )
+            elif ch == "\t":
+                ws.send_command(
+                    "Input.dispatchKeyEvent",
+                    {
+                        "type": "keyDown",
+                        "key": "Tab",
+                        "code": "Tab",
+                        "windowsVirtualKeyCode": 9,
+                        "nativeVirtualKeyCode": 9,
+                    },
+                )
+                ws.send_command(
+                    "Input.dispatchKeyEvent",
+                    {
+                        "type": "keyUp",
+                        "key": "Tab",
+                        "code": "Tab",
+                        "windowsVirtualKeyCode": 9,
+                        "nativeVirtualKeyCode": 9,
+                    },
+                )
+            else:
+                ws.send_command("Input.insertText", {"text": ch})
+            if sleep_s > 0 and idx + 1 < total:
+                time.sleep(sleep_s)
+
     def fill(
         self,
         *,
@@ -1006,16 +1061,85 @@ class BrowserManager:
         text: str = "",
         clear: bool = True,
         tab_id: str | None = None,
+        sequential: bool = True,
+        delay_ms: float = 20.0,
     ) -> dict[str, Any]:
+        payload = str(text)
         with self._lock:
             css = self._locate_js_selector(ref, selector)
+            if sequential and payload:
+                focus_clear_js = (
+                    f"(() => {{"
+                    f"  const el = document.querySelector({json.dumps(css)});"
+                    f"  if (!el) return {{ok: false}};"
+                    f"  el.scrollIntoView({{block: 'center'}});"
+                    f"  el.focus();"
+                    f"  const shouldClear = {json.dumps(bool(clear))};"
+                    f"  let existing = '';"
+                    f"  if (el.isContentEditable) {{"
+                    f"    if (shouldClear) el.textContent = '';"
+                    f"    else {{"
+                    f"      existing = String(el.textContent || '');"
+                    f"      const r = document.createRange(); r.selectNodeContents(el); r.collapse(false);"
+                    f"      const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);"
+                    f"    }}"
+                    f"  }} else {{"
+                    f"    if (shouldClear) {{"
+                    f"      const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;"
+                    f"      const desc = Object.getOwnPropertyDescriptor(proto, 'value');"
+                    f"      if (desc && desc.set) desc.set.call(el, ''); else el.value = '';"
+                    f"      el.dispatchEvent(new Event('input', {{bubbles: true}}));"
+                    f"    }} else {{"
+                    f"      existing = String(el.value || '');"
+                    f"      if (typeof el.setSelectionRange === 'function') {{"
+                    f"        const n = existing.length; el.setSelectionRange(n, n);"
+                    f"      }}"
+                    f"    }}"
+                    f"  }}"
+                    f"  return {{ok: true, tag: el.tagName.toLowerCase(), existing}};"
+                    f"}})()"
+                )
+
+                def _do_seq(ws: Any, page: dict[str, Any]) -> dict[str, Any]:
+                    emulated = self._enable_focus_emulation(ws)
+                    prep = self._eval_value(ws, focus_clear_js)
+                    if not isinstance(prep, dict) or not prep.get("ok"):
+                        raise CDPError(f"Input element not found: {ref or selector!r}")
+                    existing = str(prep.get("existing") or "")
+                    expected = payload if clear else (existing + payload)
+                    self._dispatch_char_sequential(ws, payload, delay_ms=delay_ms)
+                    verify_js = (
+                        f"(() => {{"
+                        f"  const el = document.querySelector({json.dumps(css)});"
+                        f"  if (!el) return {{ok: false}};"
+                        f"  el.dispatchEvent(new Event('change', {{bubbles: true}}));"
+                        f"  const actual = el.isContentEditable ? String(el.textContent || '') : String(el.value || '');"
+                        f"  return {{ok: true, verified: actual === {json.dumps(expected)}, length: actual.length}};"
+                        f"}})()"
+                    )
+                    res = self._eval_value(ws, verify_js)
+                    verified = bool(res.get("verified", True)) if isinstance(res, dict) else False
+                    return {
+                        "ok": True,
+                        "backgroundSafe": True,
+                        "focusEmulated": emulated,
+                        "verified": verified,
+                        "sequential": True,
+                        "method": "cdp-fill",
+                        "tab": self._compact_tab(page),
+                        "ref": ref,
+                        "length": len(payload),
+                    }
+
+                return self._with_page_ws(tab_id, _do_seq)
+
             js = (
                 f"(() => {{"
                 f"  const el = document.querySelector({json.dumps(css)});"
                 f"  if (!el) return {{ok: false}};"
                 f"  el.scrollIntoView({{block: 'center'}});"
                 f"  el.focus();"
-                f"  const val = {json.dumps(str(text))};"
+                f"  const val = {json.dumps(payload)};"
                 f"  const shouldClear = {json.dumps(bool(clear))};"
                 f"  let expected = val;"
                 f"  let actual = '';"
@@ -1047,10 +1171,11 @@ class BrowserManager:
                     "backgroundSafe": True,
                     "focusEmulated": emulated,
                     "verified": verified,
+                    "sequential": False,
                     "method": "cdp-fill",
                     "tab": self._compact_tab(page),
                     "ref": ref,
-                    "length": len(text),
+                    "length": len(payload),
                 }
 
             return self._with_page_ws(tab_id, _do)
@@ -1095,8 +1220,8 @@ class BrowserManager:
 
             return self._with_page_ws(tab_id, _do)
 
-    def insert_text(self, text: str, *, tab_id: str | None = None) -> dict[str, Any]:
-        """Insert literal text into the page's focused element via CDP Input.insertText.
+    def insert_text(self, text: str, *, tab_id: str | None = None, delay_ms: float = 20.0) -> dict[str, Any]:
+        """Insert literal text sequentially into the page's focused element via CDP.
 
         Tab-scoped; never activates the tab or window. Focus emulation is enabled on the
         page target so DOM focus works while the OS window stays unfocused.
@@ -1115,7 +1240,7 @@ class BrowserManager:
             def _do(ws: Any, page: dict[str, Any]) -> dict[str, Any]:
                 emulated = self._enable_focus_emulation(ws)
                 before = self._eval_value(ws, read_js)
-                ws.send_command("Input.insertText", {"text": payload})
+                self._dispatch_char_sequential(ws, payload, delay_ms=delay_ms)
                 after = self._eval_value(ws, read_js)
                 before_val = str((before or {}).get("value") or "") if isinstance(before, dict) else ""
                 after_val = str((after or {}).get("value") or "") if isinstance(after, dict) else ""
@@ -1125,6 +1250,7 @@ class BrowserManager:
                     "backgroundSafe": True,
                     "focusEmulated": emulated,
                     "verified": verified,
+                    "sequential": True,
                     "method": "cdp-input-text",
                     "tab": self._compact_tab(page),
                     "length": len(payload),

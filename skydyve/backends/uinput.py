@@ -417,11 +417,30 @@ class UInputDevice:
                 for code in reversed(mod_codes):
                     self._emit(kbd_fd, [(EV_KEY, code, 0)])
 
-    def type_text(self, text: str) -> None:
+    def type_char(self, ch: str) -> None:
+        """Emit a single ASCII character press/release sequentially over uinput."""
         with self._lock:
             kbd_fd, _ = self._ensure_open_locked()
             shift_code = KEY_CODES["Shift_L"]
-            for ch in text:
+            code, needs_shift = resolve_evdev_key(ch)
+            if needs_shift:
+                self._emit(kbd_fd, [(EV_KEY, shift_code, 1)])
+            try:
+                self._emit(kbd_fd, [(EV_KEY, code, 1)])
+                self._emit(kbd_fd, [(EV_KEY, code, 0)])
+            finally:
+                if needs_shift:
+                    self._emit(kbd_fd, [(EV_KEY, shift_code, 0)])
+
+    def type_text(self, text: str, *, delay_ms: float | None = None) -> None:
+        d_ms = 20.0 if delay_ms is None else max(0.0, float(delay_ms))
+        sleep_s = d_ms / 1000.0
+        payload = str(text)
+        total = len(payload)
+        with self._lock:
+            kbd_fd, _ = self._ensure_open_locked()
+            shift_code = KEY_CODES["Shift_L"]
+            for idx, ch in enumerate(payload):
                 code, needs_shift = resolve_evdev_key(ch)
                 if needs_shift:
                     self._emit(kbd_fd, [(EV_KEY, shift_code, 1)])
@@ -431,7 +450,8 @@ class UInputDevice:
                 finally:
                     if needs_shift:
                         self._emit(kbd_fd, [(EV_KEY, shift_code, 0)])
-                time.sleep(0.003)
+                if sleep_s > 0 and idx + 1 < total:
+                    time.sleep(sleep_s)
 
     def close(self) -> None:
         with self._lock:

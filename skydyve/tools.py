@@ -441,6 +441,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "window": {"type": "string"},
                 "paste": {"type": "boolean", "default": False},
                 "clear": {"type": "boolean", "default": True},
+                "sequential": {"type": "boolean", "default": True, "description": "Type characters sequentially instead of bulk setting (default true)."},
+                "delayMs": {"type": "number", "description": "Inter-character delay in ms for sequential typing (default from settings: 20)."},
                 "workspace": {"type": "boolean", "default": False},
                 "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
                 "resumeWhenIdle": {"type": "boolean", "default": False, "description": "If focus-free input is impossible, wait for the user to be idle for 10s, then resume foreground input; abort/yield if the user returns."},
@@ -454,8 +456,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "type",
         "description": (
-            "Type literal text into an optional ref/window. Background routes try AT-SPI2 "
-            "EditableText -> CDP -> XSendEvent; unfocused targets never get an implicit focus lease."
+            "Type literal text sequentially into an optional ref/window. Background routes try AT-SPI2 "
+            "EditableText -> CDP -> XSendEvent; unfocused targets never get an implicit focus lease. "
+            "Only pastes when paste:true is explicitly set."
         ),
         "inputSchema": {
             "type": "object",
@@ -464,6 +467,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "ref": {"type": "string"},
                 "window": {"type": "string"},
                 "paste": {"type": "boolean", "default": False},
+                "sequential": {"type": "boolean", "default": True, "description": "Type characters sequentially (default true)."},
+                "delayMs": {"type": "number", "description": "Inter-character delay in ms for sequential typing (default from settings: 20)."},
                 "workspace": {"type": "boolean", "default": False},
                 "force": {"type": "boolean", "default": False, "description": "Proceed even if user input was recently detected (only when explicitly permitted)."},
                 "resumeWhenIdle": {"type": "boolean", "default": False, "description": "If focus-free input is impossible, wait for the user to be idle for 10s, then resume foreground input; abort/yield if the user returns."},
@@ -609,6 +614,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "double": {"type": "boolean", "default": False},
                 "clear": {"type": "boolean", "default": True},
                 "paste": {"type": "boolean", "default": False},
+                "sequential": {"type": "boolean", "default": True, "description": "Type characters sequentially (default true)."},
+                "delayMs": {"type": "number", "description": "Inter-character delay in ms for sequential typing (default from settings: 20)."},
                 "pointer": {"type": "boolean", "default": False},
                 "windowRelative": {"type": "boolean", "default": True},
                 "requireBackground": {"type": "boolean", "default": False, "description": "Fail with needsForeground instead of using explicit raise or idle resume."},
@@ -806,6 +813,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "y": {"type": "number"},
                 "text": {"type": "string"},
                 "key": {"type": "string"},
+                "sequential": {"type": "boolean", "default": True, "description": "Type characters sequentially for fill (default true)."},
+                "delayMs": {"type": "number", "description": "Inter-character delay in ms for sequential fill (default from settings: 20)."},
                 "dx": {"type": "number", "default": 0},
                 "dy": {"type": "number", "default": 600},
                 "expression": {"type": "string"},
@@ -855,6 +864,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "command",
                         "calibrate",
                         "configure",
+                        "connect",
                         "resolve",
                     ],
                     "default": "status",
@@ -872,6 +882,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "ttsRate": {"type": ["string", "null"], "description": "TTS speaking rate (e.g. +0%, +10%)."},
                 "aiProvider": {"type": "string", "enum": ["auto", "gemini", "openai", "elevenlabs", "custom"], "description": "Primary AI voice provider for native voice output."},
                 "aiVoice": {"type": ["string", "null"], "description": "AI voice name/id for the active AI voice provider."},
+                "apiKey": {"type": "string", "description": "API key saved securely to 0600 voice-secrets.json for action='connect' (never echoed)."},
+                "voiceApiUrl": {"type": "string", "description": "Custom HTTP voice bridge URL for action='connect'."},
+                "agentBridge": {"type": "string", "enum": ["auto", "custom", "gemini-api", "openai-api", "agy", "gemini", "claude", "codex", "opencode", "off"], "description": "Autonomous agent voice input bridge."},
+                "agentCommand": {"type": ["string", "null"], "description": "Custom voice agent command template ({audio} placeholder)."},
                 "allowOfflineFallback": {"type": "boolean", "description": "Allow local offline fallback (espeak/piper) when no AI/neural voice is configured."},
                 "audioPath": {"type": "string", "description": "Optional model-generated audio file path for action='speak'."},
                 "audioBase64": {"type": "string", "description": "Optional base64-encoded model audio for action='speak'."},
@@ -1215,6 +1229,11 @@ class SkydyveEngine:
             elif v.get("listening"):
                 recent_logs.append("listening...")
         recent_logs = recent_logs[-4:]
+        bridge_info = v.get("agentBridge") if isinstance(v.get("agentBridge"), dict) else {}
+        bridge_active = str(bridge_info.get("active") or "")
+        mcp_connected = bool(cinfo.get("modelConnected", False))
+        effective_model_connected = mcp_connected or bool(bridge_info.get("enabled", False))
+        effective_model_name = str(cinfo.get("primaryModel") or "") or (f"{bridge_active} (voice)" if bridge_active else "")
         return {
             "online": True,
             "overlayEnabled": overlay_enabled,
@@ -1234,8 +1253,8 @@ class SkydyveEngine:
             "voiceAutoStart": bool(v.get("autoStart", self.settings.get("voiceAutoStart", True))),
             "voiceMode": str(v.get("mode") or "agent"),
             "voicePoweredBy": str(v.get("poweredBy") or "model"),
-            "modelConnected": bool(cinfo.get("modelConnected", False)),
-            "connectedModel": str(cinfo.get("primaryModel") or ""),
+            "modelConnected": effective_model_connected,
+            "connectedModel": effective_model_name,
             "voiceInbox": int(v.get("inboxCount") or 0),
             "voiceLevel": float(v.get("level") or 0.0),
             "voiceError": str(v.get("lastError") or ""),
@@ -2288,13 +2307,21 @@ class SkydyveEngine:
             if action == "fill":
                 if not (dom_ref or selector):
                     return None
-                r = checked(browser.fill(
-                    ref=dom_ref,
-                    selector=selector,
-                    text=str(args.get("text") or ""),
-                    clear=bool(args.get("clear", True)),
-                    tab_id=tab_id,
-                ))
+                fill_kw: dict[str, Any] = {
+                    "ref": dom_ref,
+                    "selector": selector,
+                    "text": str(args.get("text") or ""),
+                    "clear": bool(args.get("clear", True)),
+                    "tab_id": tab_id,
+                    "sequential": (not bool(args.get("paste", False))) and bool(args.get("sequential", True)),
+                    "delay_ms": self._typing_delay_ms(args),
+                }
+                try:
+                    r = checked(browser.fill(**fill_kw))
+                except TypeError:
+                    fill_kw.pop("sequential", None)
+                    fill_kw.pop("delay_ms", None)
+                    r = checked(browser.fill(**fill_kw))
                 if r is None:
                     return None
                 return self._bg_success(
@@ -2304,12 +2331,29 @@ class SkydyveEngine:
                     verified=bool(r.get("verified", True)),
                     tab=r.get("tab") or tab,
                     focusEmulated=bool(r.get("focusEmulated", False)),
+                    sequential=bool(r.get("sequential", True)),
                     ref=(dom_ref or ref_arg),
                 )
             if action == "type":
                 text = str(args.get("text") or "")
+                delay_ms = self._typing_delay_ms(args)
+                sequential = (not bool(args.get("paste", False))) and bool(args.get("sequential", True))
                 if dom_ref or selector:
-                    r = checked(browser.fill(ref=dom_ref, selector=selector, text=text, clear=False, tab_id=tab_id))
+                    fill_kw = {
+                        "ref": dom_ref,
+                        "selector": selector,
+                        "text": text,
+                        "clear": False,
+                        "tab_id": tab_id,
+                        "sequential": sequential,
+                        "delay_ms": delay_ms,
+                    }
+                    try:
+                        r = checked(browser.fill(**fill_kw))
+                    except TypeError:
+                        fill_kw.pop("sequential", None)
+                        fill_kw.pop("delay_ms", None)
+                        r = checked(browser.fill(**fill_kw))
                     if r is None:
                         return None
                     return self._bg_success(
@@ -2319,11 +2363,15 @@ class SkydyveEngine:
                         verified=bool(r.get("verified", True)),
                         tab=r.get("tab") or tab,
                         focusEmulated=bool(r.get("focusEmulated", False)),
+                        sequential=sequential,
                         length=len(text),
                     )
                 insert = getattr(browser, "insert_text", None)
                 if callable(insert):
-                    r = checked(insert(text, tab_id=tab_id))
+                    try:
+                        r = checked(insert(text, tab_id=tab_id, delay_ms=delay_ms))
+                    except TypeError:
+                        r = checked(insert(text, tab_id=tab_id))
                     if r is None:
                         return None
                     return self._bg_success(
@@ -2333,6 +2381,7 @@ class SkydyveEngine:
                         verified=bool(r.get("verified", True)),
                         tab=r.get("tab") or tab,
                         focusEmulated=bool(r.get("focusEmulated", False)),
+                        sequential=bool(r.get("sequential", True)),
                         length=len(text),
                     )
                 return None
@@ -2496,7 +2545,11 @@ class SkydyveEngine:
                 if entry is not None and entry.kind == "ocr" and rel is None:
                     return None
             existing = node_text_value(accessible, redact_password=False) if accessible is not None else None
-            r = xsend_type_text(wid, text, display_name=display)
+            delay_ms = self._typing_delay_ms(args)
+            try:
+                r = xsend_type_text(wid, text, display_name=display, delay_ms=delay_ms)
+            except TypeError:
+                r = xsend_type_text(wid, text, display_name=display)
             if not r.get("ok"):
                 return None
             verified = False
@@ -2639,10 +2692,14 @@ class SkydyveEngine:
                         ref=ref_id,
                     )
             if action == "fill" and caps.get("editableText") and not args.get("paste"):
+                delay_ms = self._typing_delay_ms(args)
+                sequential = bool(args.get("sequential", True))
                 r = set_node_text_verified(
                     accessible,
                     str(args.get("text") or ""),
                     clear=bool(args.get("clear", True)),
+                    sequential=sequential,
+                    delay_ms=delay_ms,
                 )
                 if r.get("ok"):
                     return self._bg_success(
@@ -2652,10 +2709,19 @@ class SkydyveEngine:
                         verified=bool(r.get("verified", False)),
                         ref=ref_id,
                         length=len(str(args.get("text") or "")),
+                        sequential=bool(r.get("sequential", sequential)),
                         note=r.get("reason") or ("readback-verified" if r.get("verified") else None),
                     )
             if action == "type" and caps.get("editableText"):
-                r = set_node_text_verified(accessible, str(args.get("text") or ""), clear=False)
+                delay_ms = self._typing_delay_ms(args)
+                sequential = (not bool(args.get("paste", False))) and bool(args.get("sequential", True))
+                r = set_node_text_verified(
+                    accessible,
+                    str(args.get("text") or ""),
+                    clear=False,
+                    sequential=sequential,
+                    delay_ms=delay_ms,
+                )
                 if r.get("ok"):
                     return self._bg_success(
                         action,
@@ -2664,6 +2730,7 @@ class SkydyveEngine:
                         verified=bool(r.get("verified", False)),
                         ref=ref_id,
                         length=len(str(args.get("text") or "")),
+                        sequential=bool(r.get("sequential", sequential)),
                         note=r.get("reason") or ("readback-verified" if r.get("verified") else None),
                     )
             if action == "scroll" and float(args.get("dx", 0) or 0) == 0.0 and float(args.get("dy", 0) or 0) == 0.0:
@@ -2862,7 +2929,13 @@ class SkydyveEngine:
                 time.sleep(0.03)
             if not lease_ok():
                 return aborted()
-            mode = self._enter_text(text, paste=paste, backend=backend, use_ws=use_ws)
+            mode = self._enter_text(
+                text,
+                paste=paste,
+                backend=backend,
+                use_ws=use_ws,
+                delay_ms=self._typing_delay_ms(args),
+            )
             if not lease_ok():
                 return aborted()
             return done(f"{'idle-resume' if idle_resume else 'focus+' if explicit else 'pointer+'}{mode}", False)
@@ -2877,7 +2950,13 @@ class SkydyveEngine:
                 time.sleep(0.05)
             if not lease_ok():
                 return aborted()
-            mode = self._enter_text(text, paste=paste, backend=backend, use_ws=use_ws)
+            mode = self._enter_text(
+                text,
+                paste=paste,
+                backend=backend,
+                use_ws=use_ws,
+                delay_ms=self._typing_delay_ms(args),
+            )
             if not lease_ok():
                 return aborted()
             return done(f"{'idle-resume+' if idle_resume else ''}{mode}", False, length=len(text))
@@ -4121,6 +4200,7 @@ class SkydyveEngine:
                 paste=bool(args.get("paste", False)),
                 backend=backend,
                 use_ws=use_ws,
+                delay_ms=self._typing_delay_ms(args),
             )
             return {
                 "ok": True,
@@ -4404,6 +4484,22 @@ class SkydyveEngine:
             "workspace": use_ws,
         }
 
+    def _typing_delay_ms(self, args: dict[str, Any] | None = None) -> float:
+        raw = (args or {}).get("delayMs") if isinstance(args, dict) else None
+        if raw is None:
+            raw = self.settings.get("typeCharDelayMs", 20.0) if hasattr(self, "settings") else 20.0
+        try:
+            return max(0.0, float(raw))
+        except (TypeError, ValueError):
+            return 20.0
+
+    @staticmethod
+    def _call_backend_type(target_backend: DesktopBackend, text: str, delay_ms: float) -> None:
+        try:
+            target_backend.type_text(text, delay_ms=delay_ms)
+        except TypeError:
+            target_backend.type_text(text)
+
     def _enter_text(
         self,
         text: str,
@@ -4411,14 +4507,11 @@ class SkydyveEngine:
         *,
         backend: DesktopBackend | None = None,
         use_ws: bool = False,
+        delay_ms: float | None = None,
     ) -> str:
         target_backend = backend or self.backend
-        non_ascii_uinput = False
-        if not use_ws and target_backend.session_type == "wayland":
-            if target_backend.status().get("inputBackend") == "uinput" and not can_type_ascii(text):
-                non_ascii_uinput = True
-        use_paste = paste or ("\n" in text) or (len(text) > 120) or non_ascii_uinput
-        if use_paste:
+        # Only use bulk clipboard paste when explicitly requested via paste=True.
+        if bool(paste):
             prev_clip: str | None = None
             try:
                 prev_clip = target_backend.clipboard_get()
@@ -4437,7 +4530,8 @@ class SkydyveEngine:
                     except Exception:
                         pass
             return "paste"
-        target_backend.type_text(text)
+        use_delay = self._typing_delay_ms({"delayMs": delay_ms} if delay_ms is not None else None)
+        self._call_backend_type(target_backend, text, use_delay)
         self._mark_if_foreground(use_ws)
         return "type"
 
@@ -5045,13 +5139,21 @@ class SkydyveEngine:
                 double=bool(args.get("double", False)),
             )
         if action == "fill":
-            return self.browser.fill(
-                ref=args.get("ref"),
-                selector=args.get("selector"),
-                text=str(args.get("text", "")),
-                clear=bool(args.get("clear", True)),
-                tab_id=tab_id,
-            )
+            fill_kw: dict[str, Any] = {
+                "ref": args.get("ref"),
+                "selector": args.get("selector"),
+                "text": str(args.get("text", "")),
+                "clear": bool(args.get("clear", True)),
+                "tab_id": tab_id,
+                "sequential": bool(args.get("sequential", True)),
+                "delay_ms": self._typing_delay_ms(args),
+            }
+            try:
+                return self.browser.fill(**fill_kw)
+            except TypeError:
+                fill_kw.pop("sequential", None)
+                fill_kw.pop("delay_ms", None)
+                return self.browser.fill(**fill_kw)
         if action == "press":
             return self.browser.press(str(args.get("key") or args.get("combo") or ""), tab_id=tab_id)
         if action == "scroll":
@@ -5175,7 +5277,30 @@ class SkydyveEngine:
                 cfg_kwargs["ai_voice"] = args["aiVoice"]
             if "allowOfflineFallback" in args:
                 cfg_kwargs["allow_offline_fallback"] = args["allowOfflineFallback"]
+            if "agentBridge" in args:
+                cfg_kwargs["agent_bridge"] = args["agentBridge"]
+            if "agentCommand" in args:
+                cfg_kwargs["agent_command"] = args["agentCommand"]
             return self.voice.configure(**cfg_kwargs)
+        if action == "connect":
+            conn_kwargs: dict[str, Any] = {
+                "persist": bool(args.get("persist", True)),
+            }
+            if "agentBridge" in args:
+                conn_kwargs["agent_bridge"] = args["agentBridge"]
+            if "agentCommand" in args:
+                conn_kwargs["agent_command"] = args["agentCommand"]
+            if "aiProvider" in args:
+                conn_kwargs["ai_provider"] = args["aiProvider"]
+            if "aiVoice" in args:
+                conn_kwargs["ai_voice"] = args["aiVoice"]
+            if "apiKey" in args:
+                conn_kwargs["api_key"] = args["apiKey"]
+            if "voiceApiUrl" in args:
+                conn_kwargs["voice_api_url"] = args["voiceApiUrl"]
+            if "allowOfflineFallback" in args:
+                conn_kwargs["allow_offline_fallback"] = args["allowOfflineFallback"]
+            return self.voice.connect(**conn_kwargs)
         if action == "resolve":
             return self.voice.resolve(
                 utterance_id=args.get("id"),

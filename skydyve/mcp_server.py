@@ -418,9 +418,19 @@ def run_stdio_server(
     writer = out_stream if out_stream is not None else sys.stdout
     writer_lock = threading.Lock()
     client: DaemonClient | None = None
+    client_reg_payload: dict[str, Any] | None = None
     active_dispatcher = dispatcher
+
+    def _on_daemon_reconnect(dc: DaemonClient) -> None:
+        if client_reg_payload is None:
+            return
+        try:
+            dc.call("register_client", dict(client_reg_payload), timeout=5.0)
+        except Exception:
+            pass
+
     if active_dispatcher is None:
-        client = DaemonClient(auto_start=True)
+        client = DaemonClient(auto_start=True, on_reconnect=_on_daemon_reconnect)
 
         def _dispatch(name: str, args: dict[str, Any]) -> Any:
             assert client is not None
@@ -455,7 +465,7 @@ def run_stdio_server(
         watch_client = DaemonClient(auto_start=False)
         try:
             while not stop_watcher.is_set():
-                if not subscriptions and not supports_sampling:
+                if not subscriptions and not supports_sampling and registered_client_id is None:
                     stop_watcher.wait(0.25)
                     continue
                 try:
@@ -484,6 +494,27 @@ def run_stdio_server(
                                 "jsonrpc": "2.0",
                                 "method": "notifications/resources/updated",
                                 "params": {"uri": VOICE_INBOX_URI},
+                            }
+                        )
+                    except Exception:
+                        break
+                elif registered_client_id is not None and not res.get("resolvedBy"):
+                    try:
+                        _write_json(
+                            {
+                                "jsonrpc": "2.0",
+                                "method": "notifications/message",
+                                "params": {
+                                    "level": "info",
+                                    "logger": "skydyve.voice",
+                                    "data": {
+                                        "event": "voice_utterance",
+                                        "id": uid,
+                                        "audioPath": res.get("audioPath"),
+                                        "durationMs": res.get("durationMs"),
+                                        "resource": VOICE_INBOX_URI,
+                                    },
+                                },
                             }
                         )
                     except Exception:
@@ -614,22 +645,20 @@ def run_stdio_server(
                 client_info = init_params.get("clientInfo") or {}
                 if client is not None:
                     registered_client_id = f"mcp-{uuid.uuid4().hex[:10]}"
+                    client_reg_payload = {
+                        "clientId": registered_client_id,
+                        "name": str(client_info.get("name") or "mcp-model"),
+                        "version": str(client_info.get("version") or ""),
+                        "protocolVersion": negotiated_protocol,
+                        "supportsSampling": supports_sampling,
+                        "supportsAudio": negotiated_protocol >= "2025-03-26",
+                    }
                     try:
-                        client.call(
-                            "register_client",
-                            {
-                                "clientId": registered_client_id,
-                                "name": str(client_info.get("name") or "mcp-model"),
-                                "version": str(client_info.get("version") or ""),
-                                "protocolVersion": negotiated_protocol,
-                                "supportsSampling": supports_sampling,
-                                "supportsAudio": negotiated_protocol >= "2025-03-26",
-                            },
-                            timeout=5.0,
-                        )
+                        client.call("register_client", dict(client_reg_payload), timeout=5.0)
                     except Exception:
                         registered_client_id = None
-                if supports_sampling:
+                    _ensure_watcher()
+                elif supports_sampling:
                     _ensure_watcher()
             elif method_name == "resources/subscribe" and VOICE_INBOX_URI in subscriptions:
                 _ensure_watcher()

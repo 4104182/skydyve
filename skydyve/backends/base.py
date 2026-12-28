@@ -101,8 +101,8 @@ class DesktopBackend(ABC):
         """Press and release a key or shortcut combo such as 'Control+Shift+T'."""
 
     @abstractmethod
-    def type_text(self, text: str) -> None:
-        """Type literal text using keyboard events."""
+    def type_text(self, text: str, *, delay_ms: float | None = None) -> None:
+        """Type literal text sequentially using keyboard events."""
 
     @abstractmethod
     def screenshot(

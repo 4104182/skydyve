@@ -179,8 +179,9 @@ class X11Backend(DesktopBackend):
     def key_combo(self, combo: str) -> None:
         self._run_xdo(["key", "--clearmodifiers", to_xdotool_combo(combo)])
 
-    def type_text(self, text: str) -> None:
-        self._run_xdo(["type", "--clearmodifiers", "--delay", "8", "--", text])
+    def type_text(self, text: str, *, delay_ms: float | None = None) -> None:
+        delay_str = "8" if delay_ms is None else str(max(0, int(round(delay_ms))))
+        self._run_xdo(["type", "--clearmodifiers", "--delay", delay_str, "--", text])
 
     def screenshot(
         self,
@@ -583,8 +584,11 @@ def xsend_type_text(
     text: str,
     *,
     display_name: str | None = None,
+    delay_ms: float = 20.0,
 ) -> dict[str, Any]:
-    """Send literal text as key press/release pairs via XSendEvent."""
+    """Send literal text sequentially as key press/release pairs via XSendEvent."""
+    import time
+
     try:
         from skydyve.backends.keys import char_to_keysym
     except Exception as exc:
@@ -595,11 +599,14 @@ def xsend_type_text(
     lib, dpy = g
     try:
         win = int(window_id, 0) if isinstance(window_id, str) else int(window_id)
+        payload = str(text)
+        total = len(payload)
+        sleep_s = max(0.0, float(delay_ms)) / 1000.0
         ok = True
         sent = 0
         shift_code = _keycode_for_keysym(lib, dpy, 0xFFE1)  # Shift_L
         need_shift_chars = set('~!@#$%^&*()_+{}|:"<>?')
-        for ch in str(text):
+        for idx, ch in enumerate(payload):
             sym = char_to_keysym(ch)
             code = _keycode_for_keysym(lib, dpy, sym)
             if not code:
@@ -612,11 +619,14 @@ def xsend_type_text(
             ok = _send_key_event(lib, dpy, win, code, False, state) and ok
             if shift and shift_code:
                 ok = _send_key_event(lib, dpy, win, shift_code, False, 0) and ok
+            lib.XFlush(dpy)
             sent += 1
             if not ok:
                 break
+            if sleep_s > 0 and idx + 1 < total:
+                time.sleep(sleep_s)
         lib.XFlush(dpy)
-        return {"ok": bool(ok), "method": "xsend-event", "window": win, "length": sent}
+        return {"ok": bool(ok), "method": "xsend-event", "window": win, "length": sent, "sequential": True}
     except Exception as exc:
         return {"ok": False, "method": "xsend-event", "error": str(exc)}
     finally:

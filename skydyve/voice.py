@@ -23,7 +23,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from skydyve.config import VOICE_DIR, ensure_dirs, load_settings, save_settings
+from skydyve.config import VOICE_DIR, VOICE_SECRETS_PATH, ensure_dirs, load_settings, save_settings
+from skydyve.voice_bridge import (
+    AgentVoiceBridge,
+    VALID_AGENT_BRIDGE_MODES,
+    resolve_voice_credential,
+    save_voice_secrets,
+    secrets_configured_flags,
+)
 
 SAMPLE_RATE = 16000
 CHANNELS = 1
@@ -137,18 +144,36 @@ def _cli_runnable(path: str, args: tuple[str, ...] = ("--version",), timeout: fl
     return ok
 
 
-def detect_ai_voice_providers() -> list[str]:
-    """Detect directly configured AI/agent voice API providers (keys read strictly from env)."""
+def detect_ai_voice_providers(*, secrets_path: Path | None = None) -> list[str]:
+    """Detect directly configured AI/agent voice API providers (env first, then 0600 secrets)."""
     found: list[str] = []
-    if os.environ.get("SKYDYVE_VOICE_API_URL"):
+    if resolve_voice_credential(("SKYDYVE_VOICE_API_URL",), "voiceApiUrl", secrets_path=secrets_path):
         found.append("custom")
-    if os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
+    if resolve_voice_credential(("GEMINI_API_KEY", "GOOGLE_API_KEY"), "geminiApiKey", secrets_path=secrets_path):
         found.append("gemini")
-    if os.environ.get("OPENAI_API_KEY"):
+    if resolve_voice_credential(("OPENAI_API_KEY",), "openaiApiKey", secrets_path=secrets_path):
         found.append("openai")
-    if os.environ.get("ELEVENLABS_API_KEY"):
+    if resolve_voice_credential(("ELEVENLABS_API_KEY",), "elevenlabsApiKey", secrets_path=secrets_path):
         found.append("elevenlabs")
     return found
+
+
+def _resolve_edge_tts_cmd(which: Callable[[str], str | None] = shutil.which) -> tuple[list[str] | None, str | None]:
+    """Return (argv_prefix, broken_shim_path) for neural edge-tts, falling back to runnable uvx."""
+    broken_path: str | None = None
+    edge_bin = _which_binary("edge-tts", which)
+    if edge_bin:
+        if which is not shutil.which or _cli_runnable(edge_bin, ("--version",)):
+            return [edge_bin], None
+        broken_path = edge_bin
+    uvx_bin = _which_binary("uvx", which)
+    if not uvx_bin and which is shutil.which:
+        brew_uvx = Path("/home/linuxbrew/.linuxbrew/bin/uvx")
+        if brew_uvx.is_file() and os.access(brew_uvx, os.X_OK):
+            uvx_bin = str(brew_uvx)
+    if uvx_bin and (which is not shutil.which or _cli_runnable(uvx_bin, ("--from", "edge-tts", "edge-tts", "--version"), timeout=10.0)):
+        return [uvx_bin, "--from", "edge-tts", "edge-tts"], broken_path
+    return None, broken_path
 
 
 def detect_tts_backends(
@@ -156,10 +181,11 @@ def detect_tts_backends(
     *,
     tts_command: str | None = None,
     ai_provider: str = "auto",
+    secrets_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Detect available voice output engines (AI voice -> custom -> verified edge-tts -> offline fallback)."""
+    """Detect available voice output engines (AI voice -> custom -> verified edge-tts/uvx -> offline fallback)."""
     env_cmd = tts_command or os.environ.get("SKYDYVE_TTS_CMD")
-    ai_avail = detect_ai_voice_providers()
+    ai_avail = detect_ai_voice_providers(secrets_path=secrets_path)
     available: list[str] = []
     broken: list[str] = []
     prov = str(ai_provider or "auto").strip().lower()
@@ -171,13 +197,14 @@ def detect_tts_backends(
                     available.append(tag)
     if env_cmd and "custom" not in available:
         available.append("custom")
-    for binary in ("edge-tts", "piper", "espeak-ng", "espeak", "spd-say", "festival", "flite"):
+    edge_argv, edge_broken = _resolve_edge_tts_cmd(which)
+    if edge_broken:
+        broken.append("edge-tts")
+    if edge_argv:
+        available.append("edge-tts")
+    for binary in ("piper", "espeak-ng", "espeak", "spd-say", "festival", "flite"):
         resolved = _which_binary(binary, which)
         if not resolved:
-            continue
-        # When using the real host shutil.which, verify edge-tts actually imports & runs.
-        if binary == "edge-tts" and which is shutil.which and not _cli_runnable(resolved, ("--version",)):
-            broken.append(binary)
             continue
         available.append(binary)
     player = detect_audio_player(which=which)
@@ -186,6 +213,7 @@ def detect_tts_backends(
         "available": available,
         "aiProviders": ai_avail,
         "broken": broken,
+        "edgeViaUvx": bool(edge_argv and len(edge_argv) > 1),
         "player": player,
         "hasTts": bool(available),
         "hasAiVoice": bool(ai_avail or env_cmd),
@@ -332,6 +360,7 @@ def _synthesize_ai_voice(
     *,
     provider: str = "auto",
     voice: str = "",
+    secrets_path: Path | None = None,
     which: Callable[[str], str | None] = shutil.which,
     stop_event: threading.Event | None = None,
     process_cb: Callable[[subprocess.Popen[Any] | None], None] | None = None,
@@ -342,12 +371,12 @@ def _synthesize_ai_voice(
     temp_files: list[Path] = []
     try:
         # 1. Custom HTTP voice bridge (SKYDYVE_VOICE_API_URL)
-        bridge_url = os.environ.get("SKYDYVE_VOICE_API_URL")
+        bridge_url = resolve_voice_credential(("SKYDYVE_VOICE_API_URL",), "voiceApiUrl", secrets_path=secrets_path)
         if bridge_url and prov in ("auto", "custom"):
             try:
                 payload = json.dumps({"text": text, "voice": voice or None}).encode("utf-8")
                 headers = {"Content-Type": "application/json"}
-                token = os.environ.get("SKYDYVE_VOICE_API_KEY")
+                token = resolve_voice_credential(("SKYDYVE_VOICE_API_KEY",), "voiceApiKey", secrets_path=secrets_path)
                 if token:
                     headers["Authorization"] = f"Bearer {token}"
                 req = urllib.request.Request(bridge_url, data=payload, headers=headers, method="POST")
@@ -373,8 +402,8 @@ def _synthesize_ai_voice(
             except Exception as exc:
                 errors.append(f"ai-bridge: {exc}")
 
-        # 2. Gemini native audio (GEMINI_API_KEY / GOOGLE_API_KEY)
-        gemini_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        # 2. Gemini native audio (GEMINI_API_KEY / GOOGLE_API_KEY / voice-secrets.json)
+        gemini_key = resolve_voice_credential(("GEMINI_API_KEY", "GOOGLE_API_KEY"), "geminiApiKey", secrets_path=secrets_path)
         if gemini_key and prov in ("auto", "gemini"):
             try:
                 model = os.environ.get("SKYDYVE_GEMINI_TTS_MODEL", "gemini-2.5-flash-preview-tts")
@@ -423,8 +452,8 @@ def _synthesize_ai_voice(
             except Exception as exc:
                 errors.append(f"ai-gemini: {exc}")
 
-        # 3. OpenAI native speech (OPENAI_API_KEY)
-        openai_key = os.environ.get("OPENAI_API_KEY")
+        # 3. OpenAI native speech (OPENAI_API_KEY / voice-secrets.json)
+        openai_key = resolve_voice_credential(("OPENAI_API_KEY",), "openaiApiKey", secrets_path=secrets_path)
         if openai_key and prov in ("auto", "openai"):
             try:
                 model = os.environ.get("SKYDYVE_OPENAI_TTS_MODEL", "gpt-4o-mini-tts")
@@ -446,8 +475,8 @@ def _synthesize_ai_voice(
             except Exception as exc:
                 errors.append(f"ai-openai: {exc}")
 
-        # 4. ElevenLabs speech (ELEVENLABS_API_KEY)
-        el_key = os.environ.get("ELEVENLABS_API_KEY")
+        # 4. ElevenLabs speech (ELEVENLABS_API_KEY / voice-secrets.json)
+        el_key = resolve_voice_credential(("ELEVENLABS_API_KEY",), "elevenlabsApiKey", secrets_path=secrets_path)
         if el_key and prov in ("auto", "elevenlabs"):
             try:
                 vid = voice or os.environ.get("SKYDYVE_ELEVENLABS_VOICE_ID", "EXAVITQu4vr4xnSDxMaL")
@@ -485,6 +514,7 @@ def synthesize_and_play(
     ai_provider: str = "auto",
     ai_voice: str = "",
     allow_offline_fallback: bool = True,
+    secrets_path: Path | None = None,
     tts_command: str | None = None,
     tts_voice: str = DEFAULT_TTS_VOICE,
     tts_rate: str = DEFAULT_TTS_RATE,
@@ -538,6 +568,7 @@ def synthesize_and_play(
             cleaned,
             provider=ai_provider,
             voice=ai_voice,
+            secrets_path=secrets_path,
             which=which,
             stop_event=stop_event,
             process_cb=process_cb,
@@ -566,16 +597,16 @@ def synthesize_and_play(
             except Exception as exc:
                 errors.append(f"custom: {exc}")
 
-        # 4. Verified runnable neural edge-tts (skip broken orphaned shims cleanly).
-        edge_bin = _which_binary("edge-tts", which)
-        if edge_bin and (which is not shutil.which or _cli_runnable(edge_bin, ("--version",))):
+        # 4. Verified runnable neural edge-tts (with automatic uvx fallback if shim is broken).
+        edge_argv, edge_broken = _resolve_edge_tts_cmd(which)
+        if edge_argv:
             ensure_dirs()
             fd, raw_tmp = tempfile.mkstemp(prefix="skydyve-tts-", suffix=".mp3", dir=str(VOICE_DIR))
             os.close(fd)
             tmp_mp3 = Path(raw_tmp)
             temp_files.append(tmp_mp3)
             argv = [
-                edge_bin,
+                *edge_argv,
                 "--voice",
                 str(tts_voice or DEFAULT_TTS_VOICE),
                 "--rate",
@@ -585,11 +616,19 @@ def synthesize_and_play(
                 "--write-media",
                 str(tmp_mp3),
             ]
-            ok, err = _run_tts_process(argv, timeout=10.0, stop_event=stop_event, process_cb=process_cb)
+            ok, err = _run_tts_process(argv, timeout=20.0, stop_event=stop_event, process_cb=process_cb)
             if ok and tmp_mp3.is_file() and tmp_mp3.stat().st_size > 0:
                 play_ok, play_err = _play_audio_file(tmp_mp3, which=which, stop_event=stop_event, process_cb=process_cb)
                 if play_ok:
-                    return {"ok": True, "engine": "edge-tts", "outputMode": "edge-tts", "text": cleaned, "played": True, "voice": str(tts_voice or DEFAULT_TTS_VOICE)}
+                    return {
+                        "ok": True,
+                        "engine": "edge-tts",
+                        "outputMode": "edge-tts",
+                        "text": cleaned,
+                        "played": True,
+                        "voice": str(tts_voice or DEFAULT_TTS_VOICE),
+                        "viaUvx": len(edge_argv) > 1,
+                    }
                 if stop_event is not None and stop_event.is_set():
                     return {"ok": False, "engine": "edge-tts", "outputMode": "edge-tts", "text": cleaned, "played": False, "stopped": True, "error": play_err}
                 errors.append(f"edge-tts playback: {play_err}")
@@ -597,8 +636,8 @@ def synthesize_and_play(
                 if stop_event is not None and stop_event.is_set():
                     return {"ok": False, "engine": "edge-tts", "outputMode": "edge-tts", "text": cleaned, "played": False, "stopped": True, "error": err}
                 errors.append(f"edge-tts: {err or 'empty output'}")
-        elif edge_bin:
-            errors.append(f"edge-tts: skipped broken shim at {edge_bin}")
+        elif edge_broken:
+            errors.append(f"edge-tts: skipped broken shim at {edge_broken}")
 
         if not allow_offline_fallback:
             return {
@@ -1371,11 +1410,19 @@ class VoiceManager:
         calibrate_fn: Callable[..., dict[str, Any]] | None = None,
         speak_fn: Callable[..., dict[str, Any]] | None = None,
         settings_path: Path | None = None,
+        secrets_path: Path | None = None,
+        bridge: AgentVoiceBridge | None = None,
         which: Callable[[str], str | None] = shutil.which,
         state_callback: Callable[[], None] | None = None,
         client_info_provider: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self._settings_path = settings_path
+        if secrets_path is not None:
+            self._secrets_path: Path = Path(secrets_path)
+        elif settings_path is not None:
+            self._secrets_path = Path(settings_path).parent / "voice-secrets.json"
+        else:
+            self._secrets_path = VOICE_SECRETS_PATH
         settings = load_settings(settings_path)
         self._dispatcher = dispatcher
         self._memory = memory
@@ -1428,6 +1475,15 @@ class VoiceManager:
         self._ai_provider: str = str(settings.get("voiceAiProvider") or "auto").strip().lower()
         self._ai_voice: str = str(settings.get("voiceAiVoice") or "").strip()
         self._allow_offline_fallback: bool = bool(settings.get("voiceAllowOfflineFallback", True))
+        self._agent_bridge_mode: str = str(settings.get("voiceAgentBridge") or "auto").strip().lower()
+        self._agent_command: str | None = settings.get("voiceAgentCommand")
+        self._agent_bridge: AgentVoiceBridge = bridge or AgentVoiceBridge(
+            mode=self._agent_bridge_mode,
+            agent_command=self._agent_command,
+            secrets_path=self._secrets_path,
+            which=self._which,
+            transcribe_fn=lambda p: self._transcribe_fn(p, stt_command=self._stt_command, stt_url=self._stt_url),
+        )
         self._last_output_mode: str = "none"
         self._reminder_enabled: bool = bool(settings.get("voiceReminderEnabled", True))
         self._last_error: str | None = None
@@ -1599,7 +1655,10 @@ class VoiceManager:
                 which=self._which,
                 tts_command=self._tts_command,
                 ai_provider=self._ai_provider,
+                secrets_path=self._secrets_path,
             )
+            bridge_info = self._agent_bridge.status()
+            sec_flags = secrets_configured_flags(self._secrets_path)
             return {
                 "ok": True,
                 "backgroundSafe": True,
@@ -1607,6 +1666,8 @@ class VoiceManager:
                 "recorder": rec,
                 "stt": stt,
                 "tts": tts_info,
+                "agentBridge": bridge_info,
+                "secretsConfigured": sec_flags,
                 "talkBack": self._talk_back,
                 "speaking": self._speaking,
                 "aiProvider": self._ai_provider,
@@ -1658,6 +1719,7 @@ class VoiceManager:
         wake_word: str | None = None,
         acoustic: dict[str, Any] | None = None,
         include_audio: str | None = None,
+        from_ptt: bool = False,
     ) -> dict[str, Any]:
         use_wake = self._wake_word if wake_word is None else wake_word
         use_include = _normalize_include_audio(include_audio) if include_audio is not None else self._include_audio
@@ -1739,7 +1801,71 @@ class VoiceManager:
                 ucb(dict(entry))
             except Exception:
                 pass
+        if self._mode == "agent" and transcript is None and engine == "audio-only" and audio_path:
+            if self._agent_bridge.is_enabled():
+                has_samp = False
+                provider = self._client_info_provider
+                if callable(provider):
+                    try:
+                        pinfo = provider()
+                        has_samp = bool(isinstance(pinfo, dict) and pinfo.get("supportsSampling"))
+                    except Exception:
+                        has_samp = False
+                self._agent_bridge.submit(
+                    entry,
+                    wake_word=use_wake,
+                    require_wake_word=(not from_ptt) and bool(use_wake),
+                    has_sampling_client=has_samp,
+                    on_dictate=lambda uid, txt: self.dictate(txt, utterance_id=uid, final=True),
+                    on_resolve=self._on_bridge_resolve,
+                    on_discard=self._discard_unmatched,
+                )
         return entry
+
+    def _on_bridge_resolve(
+        self,
+        utterance_id: str,
+        transcript: str,
+        intent: str,
+        reply: str,
+        audio_base64: str,
+    ) -> None:
+        if audio_base64:
+            self.resolve(
+                utterance_id=utterance_id,
+                transcript=transcript,
+                intent=intent,
+                reply=reply or "[Audio reply]",
+                speak=False,
+            )
+            self.speak(
+                reply or "[Audio reply]",
+                audio_base64=audio_base64,
+                wait=False,
+                model=self._agent_bridge.status().get("active") or "",
+                utterance_id=utterance_id,
+            )
+        else:
+            self.resolve(
+                utterance_id=utterance_id,
+                transcript=transcript,
+                intent=intent,
+                reply=reply or None,
+                speak=bool(reply) if reply else False,
+            )
+
+    def _discard_unmatched(self, utterance_id: str) -> None:
+        """Cleanly drop an unmatched background utterance placeholder (no wake word)."""
+        with self._lock:
+            self._inbox = deque(
+                (item for item in self._inbox if item.get("id") != utterance_id),
+                maxlen=MAX_INBOX_ITEMS,
+            )
+            self._dialogue = deque(
+                (d for d in self._dialogue if not (d.get("id") == utterance_id and d.get("live"))),
+                maxlen=MAX_DIALOGUE_ITEMS,
+            )
+        self._emit_state()
 
     def listen(
         self,
@@ -1753,6 +1879,7 @@ class VoiceManager:
         keep_audio: bool = True,
         include_audio: str | None = None,
         _stop_event: threading.Event | None = None,
+        _from_ptt: bool = False,
     ) -> dict[str, Any]:
         """Record one spoken utterance on demand, transcribe (or return audioPath), and hand off to agent."""
         use_include = _normalize_include_audio(include_audio) if include_audio is not None else self._include_audio
@@ -1848,6 +1975,7 @@ class VoiceManager:
             wake_word=wake_word,
             acoustic=acoustic,
             include_audio=use_include,
+            from_ptt=_from_ptt,
         )
         self._restore_idle_state()
         self._emit_state()
@@ -1919,6 +2047,8 @@ class VoiceManager:
         ai_provider: Any = _UNSET,
         ai_voice: Any = _UNSET,
         allow_offline_fallback: bool | None = None,
+        agent_bridge: Any = _UNSET,
+        agent_command: Any = _UNSET,
         persist: bool = False,
     ) -> dict[str, Any]:
         """Dynamically tune Voice Mode settings at runtime and optionally persist to settings.json."""
@@ -1999,6 +2129,18 @@ class VoiceManager:
             if allow_offline_fallback is not None:
                 self._allow_offline_fallback = bool(allow_offline_fallback)
                 updates["voiceAllowOfflineFallback"] = self._allow_offline_fallback
+            if agent_bridge is not _UNSET:
+                cleaned_ab = str(agent_bridge or "auto").strip().lower()
+                if cleaned_ab not in VALID_AGENT_BRIDGE_MODES:
+                    raise ValueError(f"Invalid agentBridge {agent_bridge!r}; expected one of {VALID_AGENT_BRIDGE_MODES}.")
+                self._agent_bridge_mode = cleaned_ab
+                self._agent_bridge.configure(mode=cleaned_ab)
+                updates["voiceAgentBridge"] = cleaned_ab
+            if agent_command is not _UNSET:
+                cleaned_ac = str(agent_command).strip() if agent_command is not None else ""
+                self._agent_command = cleaned_ac or None
+                self._agent_bridge.configure(agent_command=self._agent_command)
+                updates["voiceAgentCommand"] = self._agent_command
 
         persisted = False
         if persist and updates:
@@ -2013,6 +2155,62 @@ class VoiceManager:
                 self.stop()
 
         return {**self.status(), "persisted": persisted}
+
+    def connect(
+        self,
+        *,
+        agent_bridge: Any = _UNSET,
+        agent_command: Any = _UNSET,
+        ai_provider: Any = _UNSET,
+        ai_voice: Any = _UNSET,
+        api_key: str | None = None,
+        voice_api_url: str | None = None,
+        allow_offline_fallback: bool | None = None,
+        persist: bool = True,
+    ) -> dict[str, Any]:
+        """Plug in agent voice input/output credentials securely (0600 storage, never echoed)."""
+        sec_updates: dict[str, str | None] = {}
+        prov_norm = (
+            str(ai_provider).strip().lower()
+            if (ai_provider is not _UNSET and ai_provider is not None)
+            else self._ai_provider
+        )
+        if api_key is not None and str(api_key).strip():
+            key_val = str(api_key).strip()
+            if prov_norm == "gemini":
+                sec_updates["geminiApiKey"] = key_val
+            elif prov_norm == "openai":
+                sec_updates["openaiApiKey"] = key_val
+            elif prov_norm == "elevenlabs":
+                sec_updates["elevenlabsApiKey"] = key_val
+            elif prov_norm == "custom":
+                sec_updates["voiceApiKey"] = key_val
+            else:
+                # Infer provider from common key prefixes when ai_provider is 'auto'
+                if key_val.startswith("AIza"):
+                    sec_updates["geminiApiKey"] = key_val
+                    prov_norm = "gemini"
+                    ai_provider = "gemini"
+                elif key_val.startswith("sk-"):
+                    sec_updates["openaiApiKey"] = key_val
+                    prov_norm = "openai"
+                    ai_provider = "openai"
+                else:
+                    sec_updates["voiceApiKey"] = key_val
+        if voice_api_url is not None and str(voice_api_url).strip():
+            sec_updates["voiceApiUrl"] = str(voice_api_url).strip()
+        if agent_command is not _UNSET and agent_command is not None:
+            sec_updates["agentCommand"] = str(agent_command).strip() or None
+        if sec_updates and persist:
+            save_voice_secrets(sec_updates, path=self._secrets_path)
+        return self.configure(
+            agent_bridge=agent_bridge,
+            agent_command=agent_command,
+            ai_provider=ai_provider,
+            ai_voice=ai_voice,
+            allow_offline_fallback=allow_offline_fallback,
+            persist=persist,
+        )
 
     def dictate(
         self,
@@ -2063,6 +2261,7 @@ class VoiceManager:
             return {"ok": False, "backgroundSafe": True, "error": "Provide `text`, `audioPath`, or `audioBase64` to speak."}
 
         # Interrupt any active talk-back cleanly before starting the new turn.
+        self._agent_bridge.stop()
         self.stop_speaking(restore_state=False)
 
         display_text = cleaned or "[Audio reply]"
@@ -2094,6 +2293,7 @@ class VoiceManager:
                     "ai_provider": self._ai_provider,
                     "ai_voice": voice or self._ai_voice,
                     "allow_offline_fallback": self._allow_offline_fallback,
+                    "secrets_path": self._secrets_path,
                     "tts_command": self._tts_command,
                     "tts_voice": use_voice,
                     "tts_rate": use_rate,
@@ -2376,6 +2576,7 @@ class VoiceManager:
 
     def stop(self) -> dict[str, Any]:
         """Stop continuous listening, talk-back speech, and any in-flight push-to-talk capture."""
+        self._agent_bridge.stop()
         self.stop_speaking(restore_state=False)
         self._stop_event.set()
         self._ptt_stop_event.set()
@@ -2460,7 +2661,7 @@ class VoiceManager:
 
     def _ptt_worker(self, timeout: float, ev: threading.Event) -> None:
         try:
-            self.listen(timeout=timeout, _stop_event=ev)
+            self.listen(timeout=timeout, _stop_event=ev, _from_ptt=True)
         except Exception as exc:
             with self._lock:
                 self._last_error = str(exc)

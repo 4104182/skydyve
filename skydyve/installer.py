@@ -1408,6 +1408,63 @@ def setup_uinput_rule(
         }
 
 
+def ensure_neural_tts(
+    *,
+    which: Callable[[str], str | None] = shutil.which,
+    runner: Callable[..., Any] = subprocess.run,
+) -> dict[str, Any]:
+    """Repair or install neural edge-tts via uv/pipx if missing or broken shim (non-fatal)."""
+    edge_bin = which("edge-tts")
+    if not edge_bin and which is shutil.which:
+        local_edge = Path.home() / ".local" / "bin" / "edge-tts"
+        if local_edge.is_file() and os.access(local_edge, os.X_OK):
+            edge_bin = str(local_edge)
+    if edge_bin:
+        try:
+            probe = runner(
+                [edge_bin, "--version"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+            if int(getattr(probe, "returncode", 1)) == 0:
+                return {"ok": True, "installed": True, "repaired": False, "engine": "edge-tts", "path": edge_bin}
+        except Exception:
+            pass
+    uv_bin = which("uv")
+    if not uv_bin and which is shutil.which:
+        brew_uv = Path("/home/linuxbrew/.linuxbrew/bin/uv")
+        if brew_uv.is_file() and os.access(brew_uv, os.X_OK):
+            uv_bin = str(brew_uv)
+    if uv_bin:
+        try:
+            proc = runner(
+                [uv_bin, "tool", "install", "--force", "edge-tts"],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if int(getattr(proc, "returncode", 1)) == 0:
+                return {"ok": True, "installed": True, "repaired": True, "engine": "edge-tts", "method": "uv"}
+        except Exception as exc:
+            return {"ok": False, "installed": False, "repaired": False, "engine": "edge-tts", "method": "uv", "error": str(exc)}
+    pipx_bin = which("pipx")
+    if pipx_bin:
+        try:
+            proc = runner(
+                [pipx_bin, "install", "--force", "edge-tts"],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if int(getattr(proc, "returncode", 1)) == 0:
+                return {"ok": True, "installed": True, "repaired": True, "engine": "edge-tts", "method": "pipx"}
+        except Exception as exc:
+            return {"ok": False, "installed": False, "repaired": False, "engine": "edge-tts", "method": "pipx", "error": str(exc)}
+    return {"ok": False, "installed": False, "repaired": False, "engine": "edge-tts", "error": "Neither uv nor pipx available"}
+
+
 def run_install(
     *,
     auto_install_deps: bool = True,
@@ -1543,6 +1600,16 @@ def run_install(
     installed_skills = [] if no_skills else install_skills()
     _emit("mcp", "done", f"{len(configured)} agent(s), {len(installed_skills)} skill dir(s)")
 
+    tts_res = None
+    if auto_install_deps and not effective_non_interactive:
+        _emit("tts", "running", "Checking neural voice output (edge-tts)...")
+        tts_res = ensure_neural_tts()
+        _emit(
+            "tts",
+            "done" if tts_res.get("ok") else "warn",
+            "Neural edge-tts ready" if tts_res.get("ok") else "Fallback ready (run uv tool install edge-tts)",
+        )
+
     pair_res = None
     required_deps_ok = not deps.get("missingRequired")
     if not no_pair and deps["sessionType"] == "wayland" and required_deps_ok:
@@ -1586,6 +1653,7 @@ def run_install(
         "accessibility": a11y_res,
         "uinput": uinput_res,
         "extension": ext_res,
+        "neuralTts": tts_res,
         "configuredAgents": configured,
         "installedSkills": installed_skills,
         "pairing": pair_res,

@@ -128,6 +128,17 @@ def compute_tool_timeout(
         return max(default, float(params.get("timeout", 10.0)) + 15.0)
     if name == "system":
         return 15.0
+    if name in ("type", "fill", "window_input") or (
+        name == "browser" and str(params.get("action") or "").lower() == "fill"
+    ):
+        if not params.get("paste") and params.get("sequential", True) is not False:
+            txt_len = len(str(params.get("text") or ""))
+            try:
+                delay_ms = max(0.0, float(params.get("delayMs", 20.0)))
+            except (TypeError, ValueError):
+                delay_ms = 20.0
+            if txt_len > 0:
+                return max(default, (txt_len * delay_ms / 1000.0) + 30.0)
     if name == "voice":
         action = str(params.get("action") or "status").lower().replace("-", "_")
         if action == "listen":
@@ -197,9 +208,16 @@ def _read_rpc_response(sock: socket.socket, line_buf: bytearray | None = None) -
 class DaemonClient:
     """Thread-safe persistent keep-alive Unix socket client for the Skydyve daemon."""
 
-    def __init__(self, *, auto_start: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        auto_start: bool = True,
+        on_reconnect: Any = None,
+    ) -> None:
         self._auto_start = auto_start
-        self._lock = threading.Lock()
+        self._on_reconnect = on_reconnect
+        self._in_reconnect = False
+        self._lock = threading.RLock()
         self._sock: socket.socket | None = None
         self._buf = bytearray()
 
@@ -217,6 +235,15 @@ class DaemonClient:
             sock = _connect_daemon_socket(timeout)
         self._sock = sock
         self._buf = bytearray()
+        cb = self._on_reconnect
+        if callable(cb) and not self._in_reconnect:
+            self._in_reconnect = True
+            try:
+                cb(self)
+            except Exception:
+                pass
+            finally:
+                self._in_reconnect = False
         return sock
 
     def _reset_locked(self) -> None:

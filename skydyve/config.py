@@ -81,11 +81,13 @@ def _runtime_dir() -> Path:
 RUNTIME_DIR: Path = _runtime_dir()
 
 SETTINGS_PATH: Path = CONFIG_DIR / "settings.json"
+VOICE_SECRETS_PATH: Path = CONFIG_DIR / "voice-secrets.json"
 RESTORE_TOKEN_PATH: Path = DATA_DIR / "restore-token"
 LOG_PATH: Path = DATA_DIR / "daemon.log"
 HISTORY_PATH: Path = DATA_DIR / "history.jsonl"
 SESSION_PATH: Path = DATA_DIR / "session.json"
 WINDOW_REGISTRY_PATH: Path = DATA_DIR / "window-registry.json"
+VOICE_CONVERSATION_PATH: Path = DATA_DIR / "voice-conversation-id"
 BROWSER_PROFILE_DIR: Path = DATA_DIR / "browser-profile"
 
 SOCKET_PATH: Path = RUNTIME_DIR / "skydyve.sock"
@@ -134,6 +136,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "voiceAiProvider": "auto",
     "voiceAiVoice": "",
     "voiceAllowOfflineFallback": True,
+    "voiceAgentBridge": "auto",
+    "voiceAgentCommand": None,
+    "typeCharDelayMs": 20,
     "hudOpacity": 0.50,
     "zOrderPolicy": "background",
     "backgroundPlacement": "below",

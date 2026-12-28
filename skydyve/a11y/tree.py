@@ -1285,29 +1285,73 @@ def set_node_text_verified(
     *,
     clear: bool = True,
     paste: bool = False,
+    sequential: bool = True,
+    delay_ms: float = 20.0,
 ) -> dict[str, Any]:
-    """Write an editable node without focus and verify via AT-SPI2 readback.
+    """Write an editable node without focus (sequentially by default) and verify via AT-SPI2 readback.
 
     Never calls ``grab_focus`` or synthesizes input. Returns a structured result
     with ``ok`` and ``verified`` so callers can fall back honestly.
     """
     if node is None or not node_is_editable(node):
         return {"ok": False, "verified": False, "reason": "editable-text-unsupported"}
-    target_text = str(text)
+    raw_text = str(text)
+    existing = ""
     if not clear:
-        existing = node_text_value(node, redact_password=False)
-        if existing is None:
-            existing = ""
-        target_text = existing + target_text
+        existing_val = node_text_value(node, redact_password=False)
+        existing = "" if existing_val is None else existing_val
+    target_text = raw_text if clear else (existing + raw_text)
     role = _node_role(node)
     redact = role == "password text"
     applied = False
+    sleep_s = max(0.0, float(delay_ms)) / 1000.0
     try:
-        if clear:
+        if sequential and not paste and len(raw_text) > 1:
+            if clear:
+                cleared = set_node_text(node, "")
+                if cleared:
+                    if insert_node_text(node, raw_text[0], position=0):
+                        applied = True
+                        for idx, ch in enumerate(raw_text[1:], start=1):
+                            if sleep_s > 0:
+                                time.sleep(sleep_s)
+                            if not insert_node_text(node, ch, position=idx):
+                                applied = False
+                                break
+                    else:
+                        # Node exposes set_text only; step prefix-by-prefix sequentially.
+                        applied = True
+                        for idx in range(len(raw_text)):
+                            if not set_node_text(node, raw_text[: idx + 1]):
+                                applied = False
+                                break
+                            if sleep_s > 0 and idx + 1 < len(raw_text):
+                                time.sleep(sleep_s)
+                else:
+                    applied = set_node_text(node, target_text)
+            else:
+                base_pos = _text_counts(node)
+                if base_pos is not None and insert_node_text(node, raw_text[0], position=int(base_pos)):
+                    applied = True
+                    for idx, ch in enumerate(raw_text[1:], start=1):
+                        if sleep_s > 0:
+                            time.sleep(sleep_s)
+                        if not insert_node_text(node, ch, position=int(base_pos) + idx):
+                            applied = False
+                            break
+                else:
+                    applied = True
+                    for idx in range(len(raw_text)):
+                        if not set_node_text(node, existing + raw_text[: idx + 1]):
+                            applied = False
+                            break
+                        if sleep_s > 0 and idx + 1 < len(raw_text):
+                            time.sleep(sleep_s)
+        elif clear:
             applied = set_node_text(node, target_text)
         else:
             pos = _text_counts(node)
-            if pos is not None and insert_node_text(node, str(text), position=pos):
+            if pos is not None and insert_node_text(node, raw_text, position=pos):
                 applied = True
             else:
                 applied = set_node_text(node, target_text)
@@ -1328,6 +1372,7 @@ def set_node_text_verified(
         "ok": True,
         "verified": bool(verified),
         "value": actual if not redact else "[redacted]",
+        "sequential": bool(sequential and not paste),
         "reason": None if verified else "readback-mismatch",
     }
 
