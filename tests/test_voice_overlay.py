@@ -405,7 +405,7 @@ class TestDaemonOverlayWiring(unittest.TestCase):
         fake_engine.overlay_action.return_value = {"ok": True}
         with patch("skydyve.daemon.create_backend", return_value=fake_backend), patch(
             "skydyve.daemon.SkydyveEngine", return_value=fake_engine
-        ), patch("skydyve.daemon.GLib", None):
+        ), patch("skydyve.daemon.configure_logging", return_value=MagicMock()), patch("skydyve.daemon.GLib", None):
             d = daemon_mod.SkydyveDaemon()
         overlay = MagicMock()
         with patch("skydyve.daemon.OverlayService", return_value=overlay):

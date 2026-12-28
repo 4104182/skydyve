@@ -345,7 +345,7 @@ class TestOsAccess(unittest.TestCase):
 
         with patch("skydyve.daemon.create_backend", return_value=fake_backend), patch(
             "skydyve.daemon.load_settings", return_value={"remoteAccessOnDemand": True}
-        ), patch("skydyve.daemon.SkydyveEngine"):
+        ), patch("skydyve.daemon.configure_logging", return_value=MagicMock()), patch("skydyve.daemon.SkydyveEngine"):
             daemon = SkydyveDaemon()
             self.assertFalse(daemon._start_background_reconnect())
             fake_backend.connect.assert_not_called()

@@ -1,18 +1,20 @@
 """Zero-dependency full-screen, mouse-interactive terminal TUI for Skydyve.
 
 Features:
-- Takes over the entire terminal using the alternate screen buffer (`\\x1b[?1049h`)
-- Full SGR-1006 mouse & pointer support (`\\x1b[?1000h\\x1b[?1002h\\x1b[?1003h\\x1b[?1006h`):
-  live hover highlighting, left-click checkboxes/agents/steps/buttons, scroll-wheel log pane
-- Opens `/dev/tty` directly when available (works even when piped via `curl | bash`)
-- Atomic synchronized-output frame writes (`\\x1b[?2026h ... \\x1b[?2026l`) for zero flicker
-- Live `SIGWINCH` reflow from 80x24 up to ultrawide terminals
-- Clean `suspend()` / `resume()` for interactive `sudo` passwords or GUI portal pairing
+- Alternate screen buffer (`\\x1b[?1049h`) with rounded Unicode chrome
+- Full SGR-1006 & X10 mouse support: live hover highlighting, click-to-toggle,
+  click-to-inspect steps, scroll-wheel log pane
+- Row-level differential rendering with synchronized output (`\\x1b[?2026h`)
+  and 100 ms time-based spinner animation (zero flicker, low CPU)
+- Proper cell-width handling via `unicodedata` so borders stay aligned everywhere
+- Safe `suspend()` / `resume()` toggling `O_NONBLOCK` cleanly for `sudo` prompts
+- Opens `/dev/tty` directly when available (works under piped `curl | bash`)
 - Guaranteed terminal restoration in `finally:` and on `SIGINT` / `SIGTERM`
 """
 
 from __future__ import annotations
 
+import fcntl
 import os
 import re
 import select
@@ -20,9 +22,11 @@ import shutil
 import signal
 import sys
 import termios
+import textwrap
 import threading
 import time
 import tty
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Callable, TextIO
 
@@ -37,7 +41,7 @@ INSTALL_STEPS: list[tuple[str, str]] = [
     ("uinput", "/dev/uinput uaccess rule"),
     ("extension", "GNOME Bridge & Honeycomb HUD"),
     ("mcp", "MCP server & global SKILL.md"),
-    ("voice", "Voice module (audio + neural TTS)"),
+    ("voice", "Voice module (TTS + local STT)"),
     ("pairing", "Wayland RemoteDesktop pairing"),
 ]
 
@@ -52,6 +56,20 @@ UNINSTALL_STEPS: list[tuple[str, str]] = [
 ]
 
 DEFAULT_AGENTS: list[str] = ["gemini", "claude", "cursor", "opencode", "codex"]
+
+_OPTION_DESCRIPTIONS: dict[str, str] = {
+    "opt:deps": "Checks apt/dnf/pacman and installs ONLY missing Linux desktop prerequisites.",
+    "opt:ocr": "Installs tesseract-ocr as an optional fallback when AT-SPI2 trees are sparse.",
+    "opt:workspace": "Installs Xvfb + Openbox for isolated hidden background desktops.",
+    "opt:voice": "Installs missing audio packages, neural edge-tts, and isolated faster-whisper STT.",
+    "opt:a11y": "Enables silent session accessibility bus (never launches an audio screen reader).",
+    "opt:uinput": "Writes /etc/udev/rules.d/80-skydyve-uinput.rules for fast kernel input.",
+    "opt:extension": "Installs GNOME Shell bridge & flush top-right 50% B&W honeycomb HUD.",
+    "opt:skills": "Installs SKILL.md globally into ~/.agents/skills and detected AI clients.",
+    "opt:pair": "Pairs Wayland RemoteDesktop portal once and saves a restore token.",
+    "btn:install": "Starts installation with the selected options and agents.",
+    "btn:cancel": "Exits without making any changes to your system.",
+}
 
 _SPINNER = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -117,27 +135,40 @@ def _color_enabled(out_fd: int | None = None, stream: TextIO | None = None) -> b
     return False
 
 
+def _char_width(ch: str) -> int:
+    if not ch:
+        return 0
+    if unicodedata.combining(ch):
+        return 0
+    eaw = unicodedata.east_asian_width(ch)
+    return 2 if eaw in ("W", "F") else 1
+
+
 def _visible_len(text: str) -> int:
-    return len(_ANSI_RE.sub("", text))
+    plain = _ANSI_RE.sub("", text)
+    return sum(_char_width(ch) for ch in plain)
 
 
 def _pad_clip(text: str, width: int) -> str:
-    """Pad or clip a possibly ANSI-styled string to an exact visible column width."""
+    """Pad or clip a possibly ANSI-styled string to an exact terminal cell width."""
     if width <= 0:
         return ""
     out: list[str] = []
     vis = 0
     i = 0
     n = len(text)
-    while i < n and vis < width:
+    while i < n:
         if text[i] == "\x1b":
             m = _ANSI_RE.match(text, i)
             if m:
                 out.append(m.group(0))
                 i = m.end()
                 continue
+        cw = _char_width(text[i])
+        if vis + cw > width:
+            break
         out.append(text[i])
-        vis += 1
+        vis += cw
         i += 1
     if vis < width:
         out.append(" " * (width - vis))
@@ -148,6 +179,18 @@ def _sgr(code: str, text: str, color: bool) -> str:
     if not color:
         return text
     return f"\x1b[{code}m{text}{RESET}"
+
+
+def _wrap_lines(lines: list[str], width: int) -> list[str]:
+    w = max(12, width)
+    out: list[str] = []
+    for ln in lines:
+        if not ln:
+            out.append("")
+            continue
+        wrapped = textwrap.wrap(ln, width=w, replace_whitespace=False, drop_whitespace=False, subsequent_indent="  ")
+        out.extend(wrapped if wrapped else [""])
+    return out
 
 
 @dataclass(frozen=True)
@@ -204,7 +247,6 @@ def parse_input_events(data: bytes) -> tuple[list[InputEvent], bytes]:
                         events.append(InputEvent("mouse_up", x=col, y=row, button=btn & 3))
                     i = m.end()
                     continue
-                # Incomplete SGR sequence? Keep tail if short.
                 if n - i < 24:
                     return events, text[i:].encode("utf-8")
             # Legacy X10 mouse: ESC [ M cb cx cy
@@ -226,7 +268,6 @@ def parse_input_events(data: bytes) -> tuple[list[InputEvent], bytes]:
                     events.append(InputEvent("mouse_down", x=cx, y=cy, button=cb & 3))
                 i += 6
                 continue
-            # CSI arrow/nav keys
             seq_map = {
                 "\x1b[A": "up",
                 "\x1b[B": "down",
@@ -258,7 +299,6 @@ def parse_input_events(data: bytes) -> tuple[list[InputEvent], bytes]:
                 i += 1
                 continue
             if text.startswith("\x1b[", i) and n - i < 8:
-                # Could be split CSI sequence
                 tail = text[i:]
                 if not any(c.isalpha() or c == "~" for c in tail[2:]):
                     return events, tail.encode("utf-8")
@@ -285,7 +325,7 @@ def parse_input_events(data: bytes) -> tuple[list[InputEvent], bytes]:
 
 
 class FullScreenTerm:
-    """Alternate-screen raw terminal manager with SGR-1006 mouse & SIGWINCH handling."""
+    """Alternate-screen raw terminal manager with differential rendering & SGR-1006 mouse."""
 
     def __init__(
         self,
@@ -302,9 +342,11 @@ class FullScreenTerm:
         self._forced_cols = cols
         self._forced_rows = rows
         self._saved_termios: list[Any] | None = None
+        self._saved_flags: int | None = None
         self._active = False
         self._suspended = False
         self._resized = True
+        self._prev_lines: list[str] = []
         self._prev_winch: Any = None
         self._prev_int: Any = None
         self._prev_term: Any = None
@@ -326,6 +368,19 @@ class FullScreenTerm:
             except OSError:
                 self._out_fd = sys.stdout.fileno()
         self.color = _color_enabled(out_fd=self._out_fd)
+
+    def _set_nonblock(self, nonblock: bool) -> None:
+        if self._in_fd is None:
+            return
+        try:
+            flags = fcntl.fcntl(self._in_fd, fcntl.F_GETFL)
+            if self._saved_flags is None:
+                self._saved_flags = flags
+            new_flags = (flags | os.O_NONBLOCK) if nonblock else (flags & ~os.O_NONBLOCK)
+            if new_flags != flags:
+                fcntl.fcntl(self._in_fd, fcntl.F_SETFL, new_flags)
+        except OSError:
+            pass
 
     def size(self) -> tuple[int, int]:
         if self._forced_cols and self._forced_rows:
@@ -367,6 +422,7 @@ class FullScreenTerm:
                 tty.setraw(self._in_fd)
             except termios.error:
                 self._saved_termios = None
+        self._set_nonblock(True)
         if threading.current_thread() is threading.main_thread():
             try:
                 self._prev_winch = signal.signal(signal.SIGWINCH, self._on_winch)
@@ -381,12 +437,14 @@ class FullScreenTerm:
         self._active = True
         self._suspended = False
         self._resized = True
+        self._prev_lines = []
 
     def suspend(self) -> None:
-        """Temporarily leave alternate screen & restore tty for sudo/GUI prompts."""
+        """Temporarily leave alternate screen & restore blocking tty for sudo/GUI prompts."""
         if not self._active or self._suspended:
             return
-        self._write_raw(MOUSE_OFF + CURSOR_SHOW + ALT_EXIT)
+        self._write_raw(MOUSE_OFF + CURSOR_SHOW + ALT_EXIT + RESET)
+        self._set_nonblock(False)
         if self._in_fd is not None and self._saved_termios is not None:
             try:
                 termios.tcsetattr(self._in_fd, termios.TCSADRAIN, self._saved_termios)
@@ -403,9 +461,11 @@ class FullScreenTerm:
                 tty.setraw(self._in_fd)
             except termios.error:
                 pass
+        self._set_nonblock(True)
         self._write_raw(ALT_ENTER + CURSOR_HIDE + MOUSE_ON + "\x1b[2J\x1b[H")
         self._suspended = False
         self._resized = True
+        self._prev_lines = []
 
     def exit(self) -> None:
         if self._active:
@@ -413,6 +473,12 @@ class FullScreenTerm:
                 self._write_raw(MOUSE_OFF + CURSOR_SHOW + ALT_EXIT + RESET)
             except Exception:
                 pass
+            if self._in_fd is not None and self._saved_flags is not None:
+                try:
+                    fcntl.fcntl(self._in_fd, fcntl.F_SETFL, self._saved_flags)
+                except OSError:
+                    pass
+                self._saved_flags = None
             if self._in_fd is not None and self._saved_termios is not None:
                 try:
                     termios.tcsetattr(self._in_fd, termios.TCSADRAIN, self._saved_termios)
@@ -431,6 +497,7 @@ class FullScreenTerm:
                     pass
             self._active = False
             self._suspended = False
+            self._prev_lines = []
         if self._owns_in and self._in_fd is not None:
             try:
                 os.close(self._in_fd)
@@ -456,21 +523,25 @@ class FullScreenTerm:
 
     def consume_resized(self) -> bool:
         r = self._resized
+        if r:
+            self._prev_lines = []
         self._resized = False
         return r
 
     def render(self, lines: list[str]) -> None:
+        """Render only changed rows inside a synchronized output frame."""
         if not self._active or self._suspended:
             return
         cols, rows = self.size()
-        parts: list[str] = [SYNC_START]
-        for row_idx in range(rows):
-            content = lines[row_idx] if row_idx < len(lines) else ""
-            parts.append(f"\x1b[{row_idx + 1};1H")
-            parts.append(_pad_clip(content, cols))
-            parts.append(RESET)
-        parts.append(SYNC_END)
-        self._write_raw("".join(parts))
+        new_frame = [_pad_clip(lines[i] if i < len(lines) else "", cols) for i in range(rows)]
+        parts: list[str] = []
+        for row_idx, content in enumerate(new_frame):
+            if row_idx < len(self._prev_lines) and self._prev_lines[row_idx] == content:
+                continue
+            parts.append(f"\x1b[{row_idx + 1};1H{content}{RESET}")
+        self._prev_lines = new_frame
+        if parts:
+            self._write_raw(SYNC_START + "".join(parts) + SYNC_END)
 
     def poll_events(self, timeout: float = 0.05) -> list[InputEvent]:
         if self._in_fd is None or self._suspended:
@@ -495,19 +566,27 @@ class FullScreenTerm:
         return events
 
 
-def _format_button(label: str, *, focused: bool, hovered: bool, primary: bool, danger: bool, color: bool) -> str:
-    txt = f"[ {label} ]"
+def _format_button(
+    label: str,
+    *,
+    focused: bool,
+    hovered: bool,
+    primary: bool,
+    danger: bool,
+    color: bool,
+) -> str:
+    txt = f" {label} "
     if danger:
         if hovered or focused:
             return _sgr("1;30;101", txt, color)
-        return _sgr("1;91", txt, color)
+        return _sgr("1;91;40", f"[{label}]", color)
     if primary:
         if hovered or focused:
             return _sgr("1;30;107", txt, color)
-        return _sgr("1;97", txt, color)
+        return _sgr("1;97;40", f"[{label}]", color)
     if hovered or focused:
         return _sgr("1;30;47", txt, color)
-    return _sgr("37", txt, color)
+    return _sgr("37", f"[{label}]", color)
 
 
 def _progress_bar(done: int, total: int, width: int, color: bool) -> str:
@@ -542,7 +621,7 @@ class InstallOptions:
 
 
 class InstallApp:
-    """Full-screen, mouse-interactive 3-phase installer TUI (setup -> run -> summary)."""
+    """Full-screen, mouse-interactive 3-phase installer TUI (config -> running -> done)."""
 
     def __init__(
         self,
@@ -559,12 +638,13 @@ class InstallApp:
         self._lock = threading.RLock()
         self._phase = "running" if self.yes else "config"
         self._step_states: dict[str, tuple[str, str]] = {k: ("pending", "") for k, _ in INSTALL_STEPS}
+        self._step_started: dict[str, float] = {}
+        self._step_elapsed: dict[str, float] = {}
         self._selected_step: str = INSTALL_STEPS[0][0]
         self._logs: list[str] = [
-            f"▸ Detected {self.session_type} desktop session",
-            "▸ Plain B&W 6-triangle logo & 50%-glass honeycomb HUD queued",
-            "▸ Primary AI/agent native voice pipeline enabled",
-            "▸ Mouse ready: click options, hover controls, scroll this log",
+            f"Session: {self.session_type} desktop detected",
+            "Voice module bundled (neural edge-tts + isolated faster-whisper STT)",
+            "Click or hover any option on the left for details; wheel scrolls logs",
         ]
         self._log_scroll = 0  # 0 = pinned to bottom
         self._hover_id: str | None = None
@@ -575,6 +655,7 @@ class InstallApp:
         self._worker_err: str | None = None
         self._cancelled = False
         self._spin_idx = 0
+        self._last_spin_at = 0.0
         self._started_at = time.monotonic()
         self._dirty = True
 
@@ -587,11 +668,16 @@ class InstallApp:
             self._dirty = True
 
     def update(self, step: str, state: str, detail: str = "") -> None:
+        now = time.monotonic()
         with self._lock:
             if step in self._step_states:
+                if state == "running":
+                    self._step_started[step] = now
+                elif step in self._step_started and step not in self._step_elapsed:
+                    self._step_elapsed[step] = now - self._step_started[step]
                 self._step_states[step] = (state, detail)
                 self._selected_step = step
-        icon = {"running": "▸", "done": "✔", "warn": "▲", "error": "✖", "skip": "–"}.get(state, "·")
+        icon = {"running": ">", "done": "+", "warn": "!", "error": "x", "skip": "-"}.get(state, ".")
         label = dict(INSTALL_STEPS).get(step, step)
         self._log(f"{icon} {label}: {detail or state}")
 
@@ -600,6 +686,7 @@ class InstallApp:
 
     def resume(self) -> None:
         self.term.resume()
+        self._dirty = True
 
     def _toggle_items(self) -> list[tuple[str, str, bool]]:
         o = self.options
@@ -607,10 +694,10 @@ class InstallApp:
             ("opt:deps", "System dependencies (missing only)", o.auto_install_deps),
             ("opt:ocr", "OCR fallback (tesseract)", o.include_ocr),
             ("opt:workspace", "Hidden workspace (Xvfb/Openbox)", o.include_workspace),
-            ("opt:voice", "Voice module deps (audio + neural TTS)", o.include_voice),
-            ("opt:a11y", "Silent accessibility bus (no reader)", not o.no_a11y),
+            ("opt:voice", "Voice module (TTS + local STT)", o.include_voice),
+            ("opt:a11y", "Silent accessibility bus", not o.no_a11y),
             ("opt:uinput", "/dev/uinput uaccess rule", not o.no_uinput),
-            ("opt:extension", "GNOME Bridge & 50% Honeycomb HUD", not o.no_extension),
+            ("opt:extension", "GNOME Bridge & Honeycomb HUD", not o.no_extension),
             ("opt:skills", "Global SKILL.md files", not o.no_skills),
             ("opt:pair", "Wayland RemoteDesktop pairing", not o.no_pair),
         ]
@@ -641,7 +728,7 @@ class InstallApp:
                 o.agents.remove(name)
             else:
                 o.agents.append(name)
-        self._log(f"▸ Toggled {item_id}")
+        self._dirty = True
 
     def _focus_order(self) -> list[str]:
         if self._phase == "config":
@@ -650,63 +737,83 @@ class InstallApp:
             return ["btn:exit"]
         return [k for k, _ in INSTALL_STEPS]
 
+    def _inspector_text(self, active_id: str | None) -> str:
+        if not active_id:
+            return "Select an option to see what Skydyve configures."
+        if active_id in _OPTION_DESCRIPTIONS:
+            return _OPTION_DESCRIPTIONS[active_id]
+        if active_id.startswith("agent:"):
+            name = active_id.split(":", 1)[1]
+            on = name in self.options.agents
+            return f"Registers `skydyve mcp` in {name} ({'enabled' if on else 'skipped'}). Press 'a' for all, 'n' for none."
+        return "Click to inspect step details."
+
     def _build_frame(self, cols: int, rows: int) -> tuple[list[str], list[HitRegion]]:
         c = self.term.color
-        b = lambda s: _sgr("97", s, c)  # crisp monochrome B&W border
+        b = lambda s: _sgr("37", s, c)
+        b_hi = lambda s: _sgr("1;97", s, c)
         dim = lambda s: _sgr("2;37", s, c)
         bold = lambda s: _sgr("1;97", s, c)
+        ok_c = lambda s: _sgr("1;92", s, c)
+        warn_c = lambda s: _sgr("1;93", s, c)
+        err_c = lambda s: _sgr("1;91", s, c)
         hits: list[HitRegion] = []
         lines: list[str] = []
 
-        left_w = max(34, min(46, cols // 2 - 1))
+        left_w = max(36, min(46, cols // 2 - 1))
         right_w = max(20, cols - left_w - 3)
-        body_h = max(8, rows - 4)  # header(1+1) + footer(1+1)
+        body_h = max(10, rows - 4)
 
-        # Top border & header bar
-        lines.append(b("┌" + "─" * (cols - 2) + "┐"))
-        title = f"  ⬡ SKYDYVE // INSTALLER v{__version__}"
-        badge = f"SESSION: {self.session_type}  ·  MOUSE + KEYBOARD  "
+        # Header bar (rounded corners)
+        lines.append(b("╭" + "─" * (cols - 2) + "╮"))
+        phase_lbl = {"config": "SETUP", "running": "INSTALLING", "done": "COMPLETE"}.get(self._phase, "")
+        title = f"  SKYDYVE INSTALLER v{__version__}  ·  {phase_lbl}"
+        badge = f"{self.session_type}  ·  MOUSE + KEYS  "
         gap = max(1, (cols - 2) - _visible_len(title) - _visible_len(badge))
         lines.append(_full_box_line(bold(title) + " " * gap + dim(badge), cols, b))
         lines.append(b("├" + "─" * left_w + "┬" + "─" * right_w + "┤"))
 
-        # Left pane rows & hit regions (row index 1-based starts at 4)
         left_rows: list[str] = []
         focus_list = self._focus_order()
         focused_id = focus_list[self._focus_idx % len(focus_list)] if focus_list else None
+        active_id = self._hover_id or focused_id
 
         if self._phase == "config":
-            left_rows.append(bold("  INSTALL CONFIGURATION"))
+            left_rows.append(bold("  COMPONENTS"))
             left_rows.append(dim("  " + "─" * max(10, left_w - 4)))
             for opt_id, label, checked in self._toggle_items():
                 y = 4 + len(left_rows)
-                mark = bold("[x]") if checked else dim("[ ]")
-                raw = f"  {mark} {label}"
-                if self._hover_id == opt_id or focused_id == opt_id:
-                    raw = _sgr("1;30;47", f"  {'[x]' if checked else '[ ]'} {label}", c)
+                mark = "[x]" if checked else "[ ]"
+                is_hi = self._hover_id == opt_id or focused_id == opt_id
+                if is_hi:
+                    row_txt = _sgr("1;30;47", f"  {mark} {label}", c)
+                else:
+                    row_txt = f"  {bold(mark) if checked else dim(mark)} {label if checked else dim(label)}"
                 hits.append(HitRegion(opt_id, 2, y, 1 + left_w, y, "checkbox"))
-                left_rows.append(raw)
+                left_rows.append(row_txt)
             left_rows.append("")
-            left_rows.append(bold("  AI AGENTS (click to toggle)"))
-            # 2 pills per row
+            left_rows.append(bold(f"  AI AGENTS ({len(self.options.agents)}/{len(DEFAULT_AGENTS)})"))
             pair_rows = [DEFAULT_AGENTS[i : i + 2] for i in range(0, len(DEFAULT_AGENTS), 2)]
             for prow in pair_rows:
                 y = 4 + len(left_rows)
                 parts: list[str] = []
-                cursor_x = 4  # 1-based after "│  "
+                cursor_x = 4
                 for agent in prow:
                     aid = f"agent:{agent}"
                     on = agent in self.options.agents
-                    pill = f"{'[x]' if on else '[ ]'} {agent}"
-                    pill_padded = pill.ljust(16)
-                    styled = _sgr("1;30;47", pill_padded, c) if (self._hover_id == aid or focused_id == aid) else (bold(pill_padded) if on else dim(pill_padded))
-                    hits.append(HitRegion(aid, cursor_x, y, cursor_x + len(pill_padded) - 1, y, "agent"))
+                    pill = f"{'[x]' if on else '[ ]'} {agent}".ljust(15)
+                    if self._hover_id == aid or focused_id == aid:
+                        styled = _sgr("1;30;47", pill, c)
+                    else:
+                        styled = bold(pill) if on else dim(pill)
+                    hits.append(HitRegion(aid, cursor_x, y, cursor_x + len(pill) - 1, y, "agent"))
                     parts.append(styled)
-                    cursor_x += len(pill_padded) + 2
+                    cursor_x += len(pill) + 2
                 left_rows.append("  " + "  ".join(parts))
         else:
             with self._lock:
                 states = dict(self._step_states)
+                elapsed_map = dict(self._step_elapsed)
                 sel_step = self._selected_step
             done_cnt = sum(1 for st, _ in states.values() if st in ("done", "skip", "warn", "error"))
             elapsed = time.monotonic() - self._started_at
@@ -715,58 +822,83 @@ class InstallApp:
             left_rows.append(dim("  " + "─" * max(10, left_w - 4)))
             spin = _SPINNER[self._spin_idx % len(_SPINNER)]
             for key, label in INSTALL_STEPS:
-                st, detail = states.get(key, ("pending", ""))
+                st, _detail = states.get(key, ("pending", ""))
                 y = 4 + len(left_rows)
                 icon = {
-                    "pending": dim("○"),
+                    "pending": dim("o"),
                     "running": bold(spin),
-                    "done": _sgr("1;92", "✔", c),
-                    "warn": _sgr("1;93", "▲", c),
-                    "error": _sgr("1;91", "✖", c),
-                    "skip": dim("–"),
-                }.get(st, dim("·"))
-                short = label[: max(8, left_w - 7)]
-                row_txt = f"  {icon} {short}"
-                if self._hover_id == key or sel_step == key:
-                    row_txt = _sgr("7", f"  {'●' if sel_step == key else '▸'} {short}", c)
+                    "done": ok_c("+"),
+                    "warn": warn_c("!"),
+                    "error": err_c("x"),
+                    "skip": dim("-"),
+                }.get(st, dim("."))
+                dt_str = f"{elapsed_map[key]:.1f}s" if key in elapsed_map else ""
+                max_lbl = max(8, left_w - 8 - len(dt_str))
+                short = label[:max_lbl].ljust(max_lbl)
+                is_sel = self._hover_id == key or sel_step == key
+                if is_sel:
+                    row_txt = _sgr("7", f"  {'>' if sel_step == key else '.'} {short} {dt_str}", c)
+                else:
+                    row_txt = f"  {icon} {short} {dim(dt_str)}"
                 hits.append(HitRegion(key, 2, y, 1 + left_w, y, "step"))
                 left_rows.append(row_txt)
+
             if self._phase == "done" and isinstance(self._result, dict):
                 ext = self._result.get("extension") or {}
                 left_rows.append("")
                 if ext.get("needsRelogin"):
-                    left_rows.append(_sgr("1;93", "  ▲ Log out/in once for HUD v3", c))
+                    left_rows.append(warn_c("  ! Log out/in once for HUD v4"))
+                elif self._worker_err:
+                    left_rows.append(err_c(f"  x Error: {self._worker_err[:left_w - 10]}"))
                 else:
-                    left_rows.append(_sgr("1;92", "  ✔ Installation complete", c))
+                    left_rows.append(ok_c("  + Ready to use"))
 
-        # Right pane: scrollable live event log + inspector
+        # Right pane: Inspector + wrapped scrollable log
         with self._lock:
             logs_copy = list(self._logs)
             sel_state, sel_detail = self._step_states.get(self._selected_step, ("pending", ""))
+
         right_rows: list[str] = []
-        hdr_label = "  LIVE EVENT LOG" if self._phase != "done" else "  SUMMARY & EVENT LOG"
-        max_log_lines = max(2, body_h - 4)
-        max_scroll = max(0, len(logs_copy) - max_log_lines)
+        if self._phase == "config":
+            right_rows.append(b_hi("  DETAILS"))
+            right_rows.append(dim("  " + "─" * max(8, right_w - 4)))
+            for wln in _wrap_lines([self._inspector_text(active_id)], right_w - 4)[:2]:
+                right_rows.append("  " + wln)
+            right_rows.append("")
+        elif self._phase == "done" and isinstance(self._result, dict):
+            right_rows.append(b_hi("  INSTALL SUMMARY"))
+            right_rows.append(dim("  " + "─" * max(8, right_w - 4)))
+            v_info = ((self._result.get("dependencies") or {}).get("voice") or {})
+            ag_cnt = len(self._result.get("configuredAgents") or [])
+            sk_cnt = len(self._result.get("installedSkills") or [])
+            right_rows.append(f"  Launcher : {self._result.get('launcher', '~/.local/bin/skydyve')}")
+            right_rows.append(f"  Agents   : {ag_cnt} MCP config(s)  |  Skills: {sk_cnt}")
+            right_rows.append(
+                f"  Voice IO : {'ready' if v_info.get('ready') else 'partial'}"
+                f" (TTS={v_info.get('neuralTts')}, STT={v_info.get('localStt')})"
+            )
+            right_rows.append("")
+        else:
+            sel_lbl = dict(INSTALL_STEPS).get(self._selected_step, self._selected_step)
+            right_rows.append(b_hi(f"  STEP: {sel_lbl}"))
+            right_rows.append(dim(f"  Status: {sel_state}  {sel_detail}"[: right_w - 2]))
+            right_rows.append("")
+
+        header_used = len(right_rows) + 2  # +2 for log heading & rule
+        max_log_lines = max(2, body_h - header_used)
+        wrapped_logs = _wrap_lines(logs_copy, right_w - 4)
+        max_scroll = max(0, len(wrapped_logs) - max_log_lines)
         self._log_scroll = max(0, min(max_scroll, self._log_scroll))
-        end_idx = len(logs_copy) - self._log_scroll
+        end_idx = len(wrapped_logs) - self._log_scroll
         start_idx = max(0, end_idx - max_log_lines)
         pct = 100 if max_scroll == 0 else int(round(((max_scroll - self._log_scroll) / max_scroll) * 100))
-        scroll_tag = dim(f"[{pct:3d}% ▲▼]")
+        hdr_label = "  EVENT LOG"
+        scroll_tag = dim(f"[{pct:3d}%]")
         r_gap = max(1, right_w - _visible_len(hdr_label) - _visible_len(scroll_tag) - 2)
         right_rows.append(bold(hdr_label) + " " * r_gap + scroll_tag)
         right_rows.append(dim("  " + "─" * max(8, right_w - 4)))
-        if self._phase == "done" and isinstance(self._result, dict):
-            summary_line = f"  BIN: {self._result.get('launcher', '~/.local/bin/skydyve')}"
-            right_rows.append(bold(summary_line))
-        elif self._phase == "running":
-            sel_lbl = dict(INSTALL_STEPS).get(self._selected_step, self._selected_step)
-            right_rows.append(dim(f"  STEP: {sel_lbl} [{sel_state}] {sel_detail}"))
-        else:
-            right_rows.append(dim("  Hover/click left items · wheel scrolls log"))
-        visible_logs = logs_copy[start_idx:end_idx]
-        for ln in visible_logs:
+        for ln in wrapped_logs[start_idx:end_idx]:
             right_rows.append("  " + ln)
-        # Register entire right pane as a wheel-scrollable hit region
         hits.append(HitRegion("pane:log", left_w + 3, 4, cols - 1, 3 + body_h, "pane"))
 
         for r_i in range(body_h):
@@ -774,12 +906,12 @@ class InstallApp:
             r_txt = right_rows[r_i] if r_i < len(right_rows) else ""
             lines.append(_split_box_line(l_txt, r_txt, left_w, right_w, b))
 
-        # Footer dock with clickable buttons
+        # Footer dock
         lines.append(b("├" + "─" * left_w + "┴" + "─" * right_w + "┤"))
         foot_y = 4 + body_h + 1
         if self._phase == "config":
             b1 = _format_button(
-                "▶ INSTALL SKYDYVE",
+                "INSTALL SKYDYVE",
                 focused=(focused_id == "btn:install"),
                 hovered=(self._hover_id == "btn:install"),
                 primary=True,
@@ -787,7 +919,7 @@ class InstallApp:
                 color=c,
             )
             b2 = _format_button(
-                "✕ CANCEL",
+                "CANCEL",
                 focused=(focused_id == "btn:cancel"),
                 hovered=(self._hover_id == "btn:cancel"),
                 primary=False,
@@ -798,26 +930,26 @@ class InstallApp:
             b2_w = _visible_len(b2)
             hits.append(HitRegion("btn:install", 4, foot_y, 3 + b1_w, foot_y, "button"))
             hits.append(HitRegion("btn:cancel", 4 + b1_w + 3, foot_y, 3 + b1_w + 3 + b2_w, foot_y, "button"))
-            hint = dim("  Mouse: Click/Hover/Scroll · Tab · Space · Q")
+            hint = dim("  Click/Space: toggle  ·  a/n: agents  ·  Enter: install  ·  q: quit")
             lines.append(_full_box_line(f"  {b1}   {b2}{hint}", cols, b))
         elif self._phase == "running":
-            hint = dim("  Installing... scroll log with wheel · resize anytime")
-            lines.append(_full_box_line(f"  {bold(_SPINNER[self._spin_idx % len(_SPINNER)])} Running Skydyve setup...{hint}", cols, b))
+            spin = _SPINNER[self._spin_idx % len(_SPINNER)]
+            hint = dim("  Mouse wheel / PgUp / PgDn scrolls log")
+            lines.append(_full_box_line(f"  {bold(spin)} Installing Skydyve...{hint}", cols, b))
         else:
             bx = _format_button(
-                "✓ DONE / EXIT",
+                "DONE / EXIT",
                 focused=True,
                 hovered=(self._hover_id == "btn:exit"),
                 primary=True,
                 danger=False,
                 color=c,
             )
-            bx_w = _visible_len(bx)
-            hits.append(HitRegion("btn:exit", 4, foot_y, 3 + bx_w, foot_y, "button"))
-            hint = dim("  Click DONE or press Enter / Q to exit")
+            hits.append(HitRegion("btn:exit", 4, foot_y, 3 + _visible_len(bx), foot_y, "button"))
+            hint = dim("  Click DONE or press Enter / q to finish")
             lines.append(_full_box_line(f"  {bx}{hint}", cols, b))
 
-        lines.append(b("└" + "─" * (cols - 2) + "┘"))
+        lines.append(b("╰" + "─" * (cols - 2) + "╯"))
         return lines, hits
 
     def _hit_at(self, x: int, y: int) -> HitRegion | None:
@@ -829,6 +961,8 @@ class InstallApp:
     def _start_worker(self, runner_fn: Callable[[InstallOptions, InstallApp], dict[str, Any]]) -> None:
         self._phase = "running"
         self._started_at = time.monotonic()
+        self._last_spin_at = self._started_at
+        self._dirty = True
 
         def _work() -> None:
             try:
@@ -838,13 +972,13 @@ class InstallApp:
             except Exception as exc:
                 with self._lock:
                     self._worker_err = str(exc)
-                self._log(f"✖ Error: {exc}")
+                self._log(f"x Error: {exc}")
             finally:
                 self._phase = "done"
+                self._dirty = True
                 self._worker_done.set()
 
-        t = threading.Thread(target=_work, name="skydyve-tui-install", daemon=True)
-        t.start()
+        threading.Thread(target=_work, name="skydyve-tui-install", daemon=True).start()
 
     def run(
         self,
@@ -858,8 +992,14 @@ class InstallApp:
             if self.yes:
                 self._start_worker(runner_fn)
             while not self.term.interrupted:
+                now = time.monotonic()
+                if self._phase == "running" and (now - self._last_spin_at) >= 0.10:
+                    self._spin_idx += 1
+                    self._last_spin_at = now
+                    self._dirty = True
+
                 resized = self.term.consume_resized()
-                if self._dirty or resized or self._phase == "running":
+                if self._dirty or resized:
                     cols, rows = self.term.size()
                     lines, self._hits = self._build_frame(cols, rows)
                     self.term.render(lines)
@@ -870,18 +1010,21 @@ class InstallApp:
                     break
 
                 events = self.term.poll_events(0.05)
-                if self._phase == "running":
-                    self._spin_idx += 1
-                if events:
-                    self._dirty = True
                 for ev in events:
                     if ev.kind == "mouse_move":
                         hit = self._hit_at(ev.x, ev.y)
-                        self._hover_id = hit.region_id if hit and hit.kind != "pane" else None
+                        new_hover = hit.region_id if hit and hit.kind != "pane" else None
+                        if new_hover != self._hover_id:
+                            self._hover_id = new_hover
+                            self._dirty = True
                     elif ev.kind == "wheel_up":
                         self._log_scroll += 3
+                        self._dirty = True
                     elif ev.kind == "wheel_down":
-                        self._log_scroll = max(0, self._log_scroll - 3)
+                        new_s = max(0, self._log_scroll - 3)
+                        if new_s != self._log_scroll:
+                            self._log_scroll = new_s
+                            self._dirty = True
                     elif ev.kind == "mouse_down":
                         hit = self._hit_at(ev.x, ev.y)
                         if hit is None:
@@ -891,6 +1034,7 @@ class InstallApp:
                         elif hit.kind == "step":
                             with self._lock:
                                 self._selected_step = hit.region_id
+                            self._dirty = True
                         elif hit.region_id == "btn:install" and self._phase == "config":
                             self._start_worker(runner_fn)
                         elif hit.region_id == "btn:cancel" and self._phase == "config":
@@ -910,15 +1054,27 @@ class InstallApp:
                                 return {"cancelled": True}
                             if self._phase == "done":
                                 return self._result or {"ok": False, "error": self._worker_err}
+                        if self._phase == "config" and ev.value == "a":
+                            self.options.agents = list(DEFAULT_AGENTS)
+                            self._dirty = True
+                            continue
+                        if self._phase == "config" and ev.value == "n":
+                            self.options.agents = []
+                            self._dirty = True
+                            continue
                         focus_list = self._focus_order()
                         if ev.value in ("tab", "down", "right") and focus_list:
                             self._focus_idx = (self._focus_idx + 1) % len(focus_list)
+                            self._dirty = True
                         elif ev.value in ("shift_tab", "up", "left") and focus_list:
                             self._focus_idx = (self._focus_idx - 1) % len(focus_list)
+                            self._dirty = True
                         elif ev.value == "page_up":
                             self._log_scroll += 6
+                            self._dirty = True
                         elif ev.value == "page_down":
                             self._log_scroll = max(0, self._log_scroll - 6)
+                            self._dirty = True
                         elif ev.value in ("space", "enter") and focus_list:
                             fid = focus_list[self._focus_idx % len(focus_list)]
                             if self._phase == "config":
@@ -948,8 +1104,8 @@ class UninstallApp:
         self._phase = "running" if self.yes else "confirm"
         self._step_states: dict[str, tuple[str, str]] = {k: ("pending", "") for k, _ in UNINSTALL_STEPS}
         self._logs: list[str] = [
-            "▸ Review everything Skydyve will remove on the left.",
-            "▸ Click [ ✕ KEEP SKYDYVE ] or press Esc/Q to abort safely.",
+            "Review everything Skydyve will remove on the left.",
+            "Click [KEEP SKYDYVE] or press Esc / q to abort safely.",
         ]
         self._log_scroll = 0
         self._hover_id: str | None = None
@@ -958,6 +1114,7 @@ class UninstallApp:
         self._result: dict[str, Any] | None = None
         self._worker_err: str | None = None
         self._spin_idx = 0
+        self._last_spin_at = 0.0
         self._dirty = True
 
     def update(self, step: str, state: str, detail: str = "") -> None:
@@ -965,7 +1122,7 @@ class UninstallApp:
             if step in self._step_states:
                 self._step_states[step] = (state, detail)
             ts = time.strftime("%H:%M:%S")
-            icon = {"running": "▸", "done": "✔", "warn": "▲", "error": "✖", "skip": "–"}.get(state, "·")
+            icon = {"running": ">", "done": "+", "warn": "!", "error": "x", "skip": "-"}.get(state, ".")
             self._logs.append(f"[{ts}] {icon} {dict(UNINSTALL_STEPS).get(step, step)}: {detail or state}")
             self._dirty = True
 
@@ -974,30 +1131,31 @@ class UninstallApp:
         red_b = lambda s: _sgr("1;91", s, c)
         bold = lambda s: _sgr("1;97", s, c)
         dim = lambda s: _sgr("2;37", s, c)
+        ok_c = lambda s: _sgr("1;92", s, c)
         hits: list[HitRegion] = []
         lines: list[str] = []
         left_w = max(36, min(48, cols // 2 - 1))
         right_w = max(18, cols - left_w - 3)
         body_h = max(8, rows - 4)
 
-        lines.append(red_b("┌" + "─" * (cols - 2) + "┐"))
-        title = f"  ⬡ SKYDYVE // UNINSTALL v{__version__}"
-        badge = "DESTRUCTIVE ACTION  ·  MOUSE + KEYBOARD  "
+        lines.append(red_b("╭" + "─" * (cols - 2) + "╮"))
+        title = f"  SKYDYVE UNINSTALL v{__version__}"
+        badge = "DESTRUCTIVE ACTION  ·  MOUSE + KEYS  "
         gap = max(1, (cols - 2) - _visible_len(title) - _visible_len(badge))
         lines.append(_full_box_line(red_b(title) + " " * gap + dim(badge), cols, red_b))
         lines.append(red_b("├" + "─" * left_w + "┬" + "─" * right_w + "┤"))
 
         left_rows: list[str] = []
         if self._phase == "confirm":
-            left_rows.append(red_b("  ▲ ITEMS TO BE REMOVED"))
+            left_rows.append(red_b("  ITEMS TO BE REMOVED"))
             left_rows.append(dim("  " + "─" * max(10, left_w - 4)))
-            left_rows.append("  • Stop daemon & delete ~/.local/bin/skydyve")
-            left_rows.append("  • Remove MCP entries from AI clients")
-            left_rows.append("  • Remove global SKILL.md files")
-            left_rows.append("  • Remove plain B&W logo & .desktop entries")
-            left_rows.append("  • Remove GNOME Bridge & Honeycomb HUD")
-            left_rows.append("  • Revert silent accessibility settings")
-            left_rows.append("  • Delete ~/.config & ~/.local/share/skydyve")
+            left_rows.append("  * Stop daemon & delete ~/.local/bin/skydyve")
+            left_rows.append("  * Remove MCP entries from AI clients")
+            left_rows.append("  * Remove global SKILL.md files")
+            left_rows.append("  * Remove plain B&W logo & .desktop entries")
+            left_rows.append("  * Remove GNOME Bridge & Honeycomb HUD")
+            left_rows.append("  * Revert silent accessibility settings")
+            left_rows.append("  * Delete ~/.config & ~/.local/share/skydyve")
         else:
             with self._lock:
                 states = dict(self._step_states)
@@ -1008,29 +1166,38 @@ class UninstallApp:
             spin = _SPINNER[self._spin_idx % len(_SPINNER)]
             for key, label in UNINSTALL_STEPS:
                 st, _ = states.get(key, ("pending", ""))
-                icon = {"pending": dim("○"), "running": bold(spin), "done": _sgr("1;92", "✔", c), "error": red_b("✖")}.get(st, dim("·"))
+                icon = {"pending": dim("o"), "running": bold(spin), "done": ok_c("+"), "error": red_b("x")}.get(st, dim("-"))
                 left_rows.append(f"  {icon} {label[: max(8, left_w - 7)]}")
 
         with self._lock:
             logs_copy = list(self._logs)
+        wrapped_logs = _wrap_lines(logs_copy, right_w - 4)
         max_log = max(2, body_h - 3)
-        max_scroll = max(0, len(logs_copy) - max_log)
+        max_scroll = max(0, len(wrapped_logs) - max_log)
         self._log_scroll = max(0, min(max_scroll, self._log_scroll))
-        end = len(logs_copy) - self._log_scroll
+        end = len(wrapped_logs) - self._log_scroll
         start = max(0, end - max_log)
         right_rows = [bold("  UNINSTALL LOG"), dim("  " + "─" * max(8, right_w - 4))]
-        for ln in logs_copy[start:end]:
+        for ln in wrapped_logs[start:end]:
             right_rows.append("  " + ln)
         hits.append(HitRegion("pane:log", left_w + 3, 4, cols - 1, 3 + body_h, "pane"))
 
         for r_i in range(body_h):
-            lines.append(_split_box_line(left_rows[r_i] if r_i < len(left_rows) else "", right_rows[r_i] if r_i < len(right_rows) else "", left_w, right_w, red_b))
+            lines.append(
+                _split_box_line(
+                    left_rows[r_i] if r_i < len(left_rows) else "",
+                    right_rows[r_i] if r_i < len(right_rows) else "",
+                    left_w,
+                    right_w,
+                    red_b,
+                )
+            )
 
         lines.append(red_b("├" + "─" * left_w + "┴" + "─" * right_w + "┤"))
         foot_y = 4 + body_h + 1
         if self._phase == "confirm":
             b_keep = _format_button(
-                "✕ KEEP SKYDYVE (DEFAULT)",
+                "KEEP SKYDYVE",
                 focused=(self._focus_idx == 0),
                 hovered=(self._hover_id == "btn:keep"),
                 primary=True,
@@ -1038,7 +1205,7 @@ class UninstallApp:
                 color=c,
             )
             b_go = _format_button(
-                "⚠ CONFIRM UNINSTALL",
+                "CONFIRM UNINSTALL",
                 focused=(self._focus_idx == 1),
                 hovered=(self._hover_id == "btn:confirm"),
                 primary=False,
@@ -1049,18 +1216,21 @@ class UninstallApp:
             w2 = _visible_len(b_go)
             hits.append(HitRegion("btn:keep", 4, foot_y, 3 + w1, foot_y, "button"))
             hits.append(HitRegion("btn:confirm", 4 + w1 + 3, foot_y, 3 + w1 + 3 + w2, foot_y, "button"))
-            lines.append(_full_box_line(f"  {b_keep}   {b_go}", cols, red_b))
+            hint = dim("  Tab: switch  ·  Enter: confirm  ·  Esc/q: abort")
+            lines.append(_full_box_line(f"  {b_keep}   {b_go}{hint}", cols, red_b))
         elif self._phase == "running":
             lines.append(_full_box_line(f"  {bold(_SPINNER[self._spin_idx % len(_SPINNER)])} Removing Skydyve...", cols, red_b))
         else:
-            bx = _format_button("✓ EXIT", focused=True, hovered=(self._hover_id == "btn:exit"), primary=True, danger=False, color=c)
+            bx = _format_button("EXIT", focused=True, hovered=(self._hover_id == "btn:exit"), primary=True, danger=False, color=c)
             hits.append(HitRegion("btn:exit", 4, foot_y, 3 + _visible_len(bx), foot_y, "button"))
-            lines.append(_full_box_line(f"  {bx}  {dim('Click EXIT or press Enter / Q')}", cols, red_b))
-        lines.append(red_b("└" + "─" * (cols - 2) + "┘"))
+            lines.append(_full_box_line(f"  {bx}  {dim('Click EXIT or press Enter / q')}", cols, red_b))
+        lines.append(red_b("╰" + "─" * (cols - 2) + "╯"))
         return lines, hits
 
     def _start_worker(self, runner_fn: Callable[[UninstallApp], dict[str, Any]]) -> None:
         self._phase = "running"
+        self._last_spin_at = time.monotonic()
+        self._dirty = True
 
         def _work() -> None:
             try:
@@ -1068,9 +1238,10 @@ class UninstallApp:
             except Exception as exc:
                 self._worker_err = str(exc)
                 with self._lock:
-                    self._logs.append(f"✖ Error: {exc}")
+                    self._logs.append(f"x Error: {exc}")
             finally:
                 self._phase = "done"
+                self._dirty = True
 
         threading.Thread(target=_work, name="skydyve-tui-uninstall", daemon=True).start()
 
@@ -1085,8 +1256,13 @@ class UninstallApp:
             if self.yes:
                 self._start_worker(runner_fn)
             while not self.term.interrupted:
+                now = time.monotonic()
+                if self._phase == "running" and (now - self._last_spin_at) >= 0.10:
+                    self._spin_idx += 1
+                    self._last_spin_at = now
+                    self._dirty = True
                 resized = self.term.consume_resized()
-                if self._dirty or resized or self._phase == "running":
+                if self._dirty or resized:
                     cols, rows = self.term.size()
                     lines, self._hits = self._build_frame(cols, rows)
                     self.term.render(lines)
@@ -1095,18 +1271,21 @@ class UninstallApp:
                     time.sleep(0.05)
                     break
                 events = self.term.poll_events(0.05)
-                if self._phase == "running":
-                    self._spin_idx += 1
-                if events:
-                    self._dirty = True
                 for ev in events:
                     if ev.kind == "mouse_move":
                         hit = next((h for h in reversed(self._hits) if h.contains(ev.x, ev.y)), None)
-                        self._hover_id = hit.region_id if hit and hit.kind != "pane" else None
+                        new_hover = hit.region_id if hit and hit.kind != "pane" else None
+                        if new_hover != self._hover_id:
+                            self._hover_id = new_hover
+                            self._dirty = True
                     elif ev.kind == "wheel_up":
                         self._log_scroll += 3
+                        self._dirty = True
                     elif ev.kind == "wheel_down":
-                        self._log_scroll = max(0, self._log_scroll - 3)
+                        new_s = max(0, self._log_scroll - 3)
+                        if new_s != self._log_scroll:
+                            self._log_scroll = new_s
+                            self._dirty = True
                     elif ev.kind == "mouse_down":
                         hit = next((h for h in reversed(self._hits) if h.contains(ev.x, ev.y)), None)
                         if hit is None:
@@ -1125,6 +1304,7 @@ class UninstallApp:
                                 return self._result or {"ok": False, "error": self._worker_err}
                         elif ev.value in ("tab", "shift_tab", "left", "right", "up", "down") and self._phase == "confirm":
                             self._focus_idx = 1 - self._focus_idx
+                            self._dirty = True
                         elif ev.value in ("enter", "space"):
                             if self._phase == "confirm":
                                 if self._focus_idx == 1:

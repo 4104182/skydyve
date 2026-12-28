@@ -240,6 +240,45 @@ class TestFullScreenAppsInPty(unittest.TestCase):
                 t2.join(timeout=2.0)
             p2.close()
 
+    def test_differential_render_and_agent_shortcuts_and_suspend(self) -> None:
+        p = _PtyHarness()
+        t: threading.Thread | None = None
+        try:
+            term = FullScreenTerm(in_fd=p.slave, out_fd=p.slave, cols=100, rows=28)
+            term.enter()
+            frame = ["╭" + "─" * 98 + "╮", "│ hello" + " " * 92 + "│"]
+            term.render(frame)
+            time.sleep(0.05)
+            size_after_first = len(p.output())
+            # Identical frame should produce zero extra bytes (row-level diff!)
+            term.render(frame)
+            time.sleep(0.05)
+            self.assertEqual(len(p.output()), size_after_first)
+            # Suspend & resume round-trip safely
+            term.suspend()
+            term.resume()
+            term.exit()
+
+            # Keyboard 'n' clears all agents, 'a' selects all agents
+            app = InstallApp(options=InstallOptions(), yes=False, term=FullScreenTerm(in_fd=p.slave, out_fd=p.slave, cols=100, rows=28))
+            res: dict = {}
+            t = threading.Thread(target=lambda: res.update(app.run(lambda _o, _u: {"ok": True})), daemon=True)
+            t.start()
+            self.assertTrue(p.wait_for(lambda: len(app._hits) > 0))
+            p.send(b"n")
+            self.assertTrue(p.wait_for(lambda: len(app.options.agents) == 0))
+            p.send(b"a")
+            self.assertTrue(p.wait_for(lambda: len(app.options.agents) == 5))
+            p.send(b"q")
+            t.join(timeout=3.0)
+            self.assertFalse(t.is_alive())
+            self.assertTrue(res.get("cancelled"))
+        finally:
+            if t is not None and t.is_alive():
+                app.term._interrupted = True
+                t.join(timeout=2.0)
+            p.close()
+
 
 if __name__ == "__main__":
     unittest.main()

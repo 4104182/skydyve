@@ -10,6 +10,8 @@ main() {
   local NO_DEPS=0
   local YES=0
   local NON_INTERACTIVE=0
+  local PLAIN=0
+  local JSON_OUT=0
   local NO_MODIFY_PATH=0
   local PASS_ARGS=()
 
@@ -18,7 +20,8 @@ main() {
 Skydyve one-line installer
 
 Supports both remote one-line installation (curl | bash) and local checkouts,
-with interactive confirmation for humans and -y / --non-interactive for agents.
+with a full-screen mouse-interactive TUI for humans and -y / --non-interactive
+for agents.
 
 Usage:
   curl -fsSL https://raw.githubusercontent.com/MO3-Labs/skydyve/main/install.sh | bash
@@ -28,13 +31,15 @@ Usage:
 Options:
   -y, --yes           Skip confirmation prompts (agent-friendly)
   --non-interactive   Never prompt for sudo password or GUI pairing (uses sudo -n)
+  --plain             Disable the full-screen TUI and print plain output
+  --json-out          Print full JSON result instead of the TUI
   --dir <path>        Install checkout directory (remote install only)
   --repo <url>        Git repository URL (default: https://github.com/MO3-Labs/skydyve.git)
   --ref <branch|tag>  Git branch or tag (default: main)
   --no-deps           Check dependencies only; do not auto-install missing packages
   --no-ocr-deps       Do not auto-install optional tesseract-ocr when missing
   --no-workspace-deps Do not auto-install optional Xvfb/Openbox background workspace packages
-  --no-voice-deps     Do not auto-install missing voice module packages or neural edge-tts
+  --no-voice-deps     Do not auto-install missing voice module packages, neural edge-tts, or local STT
   --no-a11y           Skip session-wide accessibility setup
   --no-pair           Skip interactive Wayland portal pairing
   --no-skills         Skip installing global SKILL.md files
@@ -57,6 +62,15 @@ EOF
         NON_INTERACTIVE=1
         YES=1
         PASS_ARGS+=("--non-interactive")
+        shift
+        ;;
+      --plain)
+        PLAIN=1
+        PASS_ARGS+=("--plain")
+        shift
+        ;;
+      --json-out)
+        JSON_OUT=1
         shift
         ;;
       --dir)
@@ -134,7 +148,7 @@ EOF
         sudo_cmd=(sudo)
       fi
     fi
-    echo "skydyve installer: installing missing prerequisite '$pkg' via $mgr..."
+    echo "skydyve installer: installing missing prerequisite '$pkg' via $mgr..." >&2
     case "$mgr" in
       apt-get)
         if ! "${sudo_cmd[@]}" apt-get install -y "$pkg"; then
@@ -151,38 +165,27 @@ EOF
     esac
   }
 
-  # Sci-fi TUI styling (TTY/color aware; respects NO_COLOR and non-TTY output)
+  # Styling (TTY/color aware; respects NO_COLOR and --json-out)
   local USE_COLOR=0
-  if [[ -z "${NO_COLOR:-}" && -t 2 ]]; then
+  if [[ -z "${NO_COLOR:-}" && -t 2 && "$JSON_OUT" -eq 0 ]]; then
     USE_COLOR=1
   fi
-  local C_RESET="" C_CYAN="" C_GREEN="" C_AMBER="" C_RED="" C_DIM="" C_BOLD=""
+  local C_RESET="" C_CYAN="" C_GREEN="" C_RED="" C_DIM="" C_BOLD=""
   if [[ "$USE_COLOR" -eq 1 ]]; then
     C_RESET=$'\033[0m'
     C_CYAN=$'\033[38;5;51m'
     C_GREEN=$'\033[38;5;49m'
-    C_AMBER=$'\033[38;5;221m'
     C_RED=$'\033[38;5;203m'
     C_DIM=$'\033[38;5;244m'
     C_BOLD=$'\033[1m'
   fi
 
-  tui_step() { printf '%s▸%s %s\n' "$C_CYAN" "$C_RESET" "$1" >&2; }
-  tui_ok()   { printf '%s✔%s %s\n' "$C_GREEN" "$C_RESET" "$1" >&2; }
-  tui_err()  { printf '%s✖%s %s\n' "$C_RED" "$C_RESET" "$1" >&2; }
-
-  tui_banner() {
-    printf '%s┌────────────────────────────────────────────────────────────────┐%s\n' "$C_CYAN" "$C_RESET" >&2
-    printf '%s│%s  %s⬡ SKYDYVE // ONE-LINE INSTALLER%s                               %s│%s\n' "$C_CYAN" "$C_RESET" "$C_BOLD$C_CYAN" "$C_RESET" "$C_CYAN" "$C_RESET" >&2
-    printf '%s│%s  %sUniversal Linux Desktop Agent · Voice HUD · MCP Server%s       %s│%s\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET" >&2
-    printf '%s└────────────────────────────────────────────────────────────────┘%s\n' "$C_CYAN" "$C_RESET" >&2
+  tui_step() {
+    if [[ "$JSON_OUT" -eq 0 ]]; then
+      printf '%s>%s %s\n' "$C_CYAN" "$C_RESET" "$1" >&2
+    fi
   }
-
-  confirm_install() {
-    # Interactive runs launch directly into the full-screen mouse-interactive Skydyve TUI,
-    # which handles option toggles and confirmation natively.
-    return 0
-  }
+  tui_err() { printf '%s!%s %s\n' "$C_RED" "$C_RESET" "$1" >&2; }
 
   fetch_tarball() {
     local base_url="${REPO_URL%.git}"
@@ -190,7 +193,7 @@ EOF
     local tmp_tar
     tmp_tar="$(mktemp /tmp/skydyve-src.XXXXXX.tar.gz)"
     trap 'rm -f "${tmp_tar:-}"' RETURN
-    echo "skydyve installer: downloading archive from $archive_url..."
+    tui_step "Downloading archive from $archive_url..."
     curl -fsSL "$archive_url" -o "$tmp_tar"
     mkdir -p "$INSTALL_DIR"
     tar -xzf "$tmp_tar" -C "$INSTALL_DIR" --strip-components=1
@@ -222,12 +225,10 @@ EOF
         updated+=("$fallback")
       fi
     fi
-    if [[ "${#updated[@]}" -gt 0 ]]; then
-      echo "skydyve installer: added ~/.local/bin to PATH in: ${updated[*]}"
+    if [[ "${#updated[@]}" -gt 0 && "$JSON_OUT" -eq 0 ]]; then
+      printf '%s>%s Added ~/.local/bin to PATH in: %s\n' "$C_CYAN" "$C_RESET" "${updated[*]}" >&2
     fi
   }
-
-  confirm_install
 
   # Detect local checkout safely (empty/unset when executed via `curl | bash`)
   local SCRIPT_DIR=""
@@ -242,12 +243,18 @@ EOF
     mkdir -p "$(dirname "$INSTALL_DIR")"
     if command -v git >/dev/null 2>&1 || bootstrap_pkg git; then
       if [[ -d "$INSTALL_DIR/.git" ]]; then
-        tui_step "Updating existing checkout in $INSTALL_DIR..."
-        git -C "$INSTALL_DIR" fetch --depth 1 origin "$REF"
-        git -C "$INSTALL_DIR" checkout -f FETCH_HEAD
+        tui_step "Updating existing checkout in $INSTALL_DIR ($REF)..."
+        if ! git -C "$INSTALL_DIR" fetch --depth 1 origin "$REF"; then
+          tui_err "Could not fetch $REPO_URL ($REF). If the repo is private, check 'gh auth status' or use --repo with SSH."
+          exit 1
+        fi
+        git -C "$INSTALL_DIR" checkout -B "$REF" FETCH_HEAD >/dev/null
       else
         tui_step "Cloning $REPO_URL ($REF) into $INSTALL_DIR..."
-        git clone --depth 1 --branch "$REF" "$REPO_URL" "$INSTALL_DIR"
+        if ! git clone --depth 1 --branch "$REF" "$REPO_URL" "$INSTALL_DIR"; then
+          tui_err "Could not clone $REPO_URL ($REF). If the repo is private, check 'gh auth status' or use --repo with SSH."
+          exit 1
+        fi
       fi
     elif command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
       fetch_tarball
@@ -260,18 +267,22 @@ EOF
 
   bootstrap_pkg python3
 
-  tui_step "Running Skydyve setup from $APP_DIR..."
-  PYTHONPATH="$APP_DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m skydyve install "${PASS_ARGS[@]}"
+  local GLOBAL_FLAGS=()
+  if [[ "$JSON_OUT" -eq 1 ]]; then
+    GLOBAL_FLAGS+=("--json-out")
+  fi
+
+  tui_step "Launching Skydyve setup from $APP_DIR..."
+  PYTHONPATH="$APP_DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m skydyve "${GLOBAL_FLAGS[@]}" install "${PASS_ARGS[@]}"
 
   ensure_local_bin_on_path
-  tui_ok "Setup complete."
 
-    echo ""
-    printf '%s┌─ SKYDYVE // INSTALLED ─────────────────────────────────────────┐%s\n' "$C_GREEN" "$C_RESET" >&2
-    printf '%s│%s  %s✔%s Binary  : %s\n' "$C_GREEN" "$C_RESET" "$C_GREEN" "$C_RESET" "$HOME/.local/bin/skydyve" >&2
-    printf '%s│%s  %s✔%s Verify  : skydyve status  |  skydyve hud state\n' "$C_GREEN" "$C_RESET" "$C_GREEN" "$C_RESET" >&2
-    printf '%s│%s  %s✔%s Log     : %s\n' "$C_GREEN" "$C_RESET" "$C_GREEN" "$C_RESET" "${XDG_DATA_HOME:-$HOME/.local/share}/skydyve/daemon.log" >&2
-    printf '%s└────────────────────────────────────────────────────────────────┘%s\n' "$C_GREEN" "$C_RESET" >&2
+  # Restart running daemon cleanly so upgraded code takes effect immediately.
+  if [[ -x "$HOME/.local/bin/skydyve" && "$NON_INTERACTIVE" -eq 0 && "$JSON_OUT" -eq 0 ]]; then
+    if "$HOME/.local/bin/skydyve" restart >/dev/null 2>&1; then
+      printf '%s+%s Daemon restarted with latest build.\n' "$C_GREEN" "$C_RESET" >&2
+    fi
+  fi
 }
 
 main "$@"

@@ -711,7 +711,20 @@ def main(argv: list[str] | None = None) -> int:
                 if res.get("cancelled"):
                     print("Skydyve installation cancelled.")
                     return 0
-                print(json.dumps(res, indent=2))
+                if ns.json_out or ns.plain:
+                    print(json.dumps(res, indent=2))
+                else:
+                    ext = res.get("extension") or {}
+                    voice_d = (res.get("dependencies") or {}).get("voice") or {}
+                    agents_n = len(res.get("configuredAgents") or [])
+                    print(f"Skydyve installed: {res.get('launcher', '~/.local/bin/skydyve')}")
+                    print(
+                        f"  MCP agents: {agents_n}  |  Voice: {'ready' if voice_d.get('ready') else 'partial'}"
+                        f" (TTS={voice_d.get('neuralTts')}, STT={voice_d.get('localStt')})"
+                    )
+                    if ext.get("needsRelogin"):
+                        print("  Note: log out and back in once so GNOME Shell loads the updated HUD/bridge extension.")
+                    print(f"  Verify: skydyve doctor  |  skydyve status  |  skydyve voice status")
             else:
                 res = run_install(
                     auto_install_deps=not ns.no_deps,
@@ -741,7 +754,12 @@ def main(argv: list[str] | None = None) -> int:
                 if res.get("cancelled"):
                     print("Skydyve uninstall cancelled.")
                     return 0
-                print(json.dumps(res, indent=2))
+                if ns.json_out or ns.plain:
+                    print(json.dumps(res, indent=2))
+                else:
+                    print(f"Skydyve uninstalled (removed {len(res.get('removedAgents') or [])} agent config(s)).")
+                    if res.get("uinputNote"):
+                        print(f"  Note: {res['uinputNote']}")
                 return 0
             if not ns.yes:
                 if not ns.json_out:
