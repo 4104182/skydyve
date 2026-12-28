@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from skydyve.config import VOICE_DIR, VOICE_SECRETS_PATH, ensure_dirs, load_settings, save_settings
+from skydyve.config import DATA_DIR, VOICE_DIR, VOICE_SECRETS_PATH, ensure_dirs, load_settings, save_settings
 from skydyve.voice_bridge import (
     AgentVoiceBridge,
     VALID_AGENT_BRIDGE_MODES,
@@ -119,6 +119,10 @@ def _which_binary(name: str, which: Callable[[str], str | None] = shutil.which) 
         local_bin = Path.home() / ".local" / "bin" / name
         if local_bin.is_file() and os.access(local_bin, os.X_OK):
             return str(local_bin)
+        if name == "edge-tts":
+            venv_bin = DATA_DIR / "voice-venv" / "bin" / "edge-tts"
+            if venv_bin.is_file() and os.access(venv_bin, os.X_OK):
+                return str(venv_bin)
     return None
 
 

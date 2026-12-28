@@ -10,8 +10,17 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []
 
+[project.optional-dependencies]
+voice = ["edge-tts>=7.0"]
+
 [project.scripts]
 skydyve = "skydyve.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["skydyve*"]
+
+[tool.setuptools.package-data]
+skydyve = [
+  "assets/*",
+  "extension/skydyve-bridge@mo3-labs/*",
+]

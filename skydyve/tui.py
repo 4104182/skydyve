@@ -37,6 +37,7 @@ INSTALL_STEPS: list[tuple[str, str]] = [
     ("uinput", "/dev/uinput uaccess rule"),
     ("extension", "GNOME Bridge & Honeycomb HUD"),
     ("mcp", "MCP server & global SKILL.md"),
+    ("voice", "Voice module (audio + neural TTS)"),
     ("pairing", "Wayland RemoteDesktop pairing"),
 ]
 
@@ -531,6 +532,7 @@ class InstallOptions:
     auto_install_deps: bool = True
     include_ocr: bool = True
     include_workspace: bool = True
+    include_voice: bool = True
     no_a11y: bool = False
     no_pair: bool = False
     no_skills: bool = False
@@ -605,6 +607,7 @@ class InstallApp:
             ("opt:deps", "System dependencies (missing only)", o.auto_install_deps),
             ("opt:ocr", "OCR fallback (tesseract)", o.include_ocr),
             ("opt:workspace", "Hidden workspace (Xvfb/Openbox)", o.include_workspace),
+            ("opt:voice", "Voice module deps (audio + neural TTS)", o.include_voice),
             ("opt:a11y", "Silent accessibility bus (no reader)", not o.no_a11y),
             ("opt:uinput", "/dev/uinput uaccess rule", not o.no_uinput),
             ("opt:extension", "GNOME Bridge & 50% Honeycomb HUD", not o.no_extension),
@@ -620,6 +623,8 @@ class InstallApp:
             o.include_ocr = not o.include_ocr
         elif item_id == "opt:workspace":
             o.include_workspace = not o.include_workspace
+        elif item_id == "opt:voice":
+            o.include_voice = not o.include_voice
         elif item_id == "opt:a11y":
             o.no_a11y = not o.no_a11y
         elif item_id == "opt:uinput":

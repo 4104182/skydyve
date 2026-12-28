@@ -100,6 +100,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_inst.add_argument("--no-deps", action="store_true", help="Check dependencies only; do not auto-install missing system packages.")
     p_inst.add_argument("--no-ocr-deps", action="store_true", help="Do not auto-install optional tesseract-ocr when missing.")
     p_inst.add_argument("--no-workspace-deps", action="store_true", help="Do not auto-install optional Xvfb/Openbox background workspace packages.")
+    p_inst.add_argument("--no-voice-deps", action="store_true", help="Do not auto-install missing voice module packages or neural edge-tts.")
     p_inst.add_argument("--no-a11y", action="store_true", help="Skip session-wide accessibility setup.")
     p_inst.add_argument("--no-pair", action="store_true", help="Skip interactive Wayland portal pairing.")
     p_inst.add_argument("--no-skills", action="store_true", help="Skip installing global SKILL.md files.")
@@ -677,6 +678,7 @@ def main(argv: list[str] | None = None) -> int:
                     auto_install_deps=not ns.no_deps,
                     include_ocr=not ns.no_ocr_deps,
                     include_workspace=not ns.no_workspace_deps,
+                    include_voice=not ns.no_voice_deps,
                     no_a11y=ns.no_a11y,
                     no_pair=ns.no_pair,
                     no_skills=ns.no_skills,
@@ -691,6 +693,7 @@ def main(argv: list[str] | None = None) -> int:
                         auto_install_deps=selected.auto_install_deps,
                         include_ocr=selected.include_ocr,
                         include_workspace=selected.include_workspace,
+                        include_voice=selected.include_voice,
                         no_a11y=selected.no_a11y,
                         no_pair=selected.no_pair,
                         no_skills=selected.no_skills,
@@ -714,6 +717,7 @@ def main(argv: list[str] | None = None) -> int:
                     auto_install_deps=not ns.no_deps,
                     include_ocr=not ns.no_ocr_deps,
                     include_workspace=not ns.no_workspace_deps,
+                    include_voice=not ns.no_voice_deps,
                     no_a11y=ns.no_a11y,
                     no_pair=ns.no_pair,
                     no_skills=ns.no_skills,

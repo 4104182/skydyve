@@ -615,6 +615,70 @@ class TestInstaller(unittest.TestCase):
             self.assertTrue(os.access(launcher, os.X_OK))
             self.assertIn("from skydyve.__main__ import main", launcher.read_text(encoding="utf-8"))
 
+    def test_voice_module_packaged_and_machine_aware_deps(self) -> None:
+        from skydyve.installer import ensure_neural_tts, missing_package_list
+
+        # Machine lacking voice audio + fallback TTS gets only those packages across apt/dnf/pacman
+        deps_missing = {
+            "sessionType": "wayland",
+            "required": {"gi": True, "atspi": True, "gdk": True, "pil": True, "gst": True, "pipewiresrc": True, "wlClipboard": True},
+            "optional": {"tesseractOcr": True, "xvfb": True, "openbox": True, "voiceRecorder": False, "voicePlayer": False, "voiceFallbackTts": False},
+        }
+        self.assertEqual(missing_package_list(deps_missing, "apt-get"), ["espeak-ng", "ffmpeg", "pipewire-bin"])
+        self.assertEqual(missing_package_list(deps_missing, "dnf"), ["espeak-ng", "ffmpeg-free", "pipewire-utils"])
+        self.assertEqual(missing_package_list(deps_missing, "pacman"), ["espeak-ng", "ffmpeg", "pipewire"])
+        self.assertEqual(missing_package_list(deps_missing, "apt-get", include_voice=False), [])
+
+        # Machine already having voice packages gets zero redundant installs
+        deps_full = {
+            "sessionType": "wayland",
+            "required": dict(deps_missing["required"]),
+            "optional": {"tesseractOcr": True, "xvfb": True, "openbox": True, "voiceRecorder": True, "voicePlayer": True, "voiceFallbackTts": True},
+        }
+        self.assertEqual(missing_package_list(deps_full, "apt-get"), [])
+
+        # ensure_neural_tts is a no-op when runnable edge-tts already exists
+        noop = ensure_neural_tts(
+            which=lambda b: "/usr/bin/edge-tts" if b == "edge-tts" else None,
+            runner=lambda cmd, **_k: subprocess.CompletedProcess(cmd, 0),
+        )
+        self.assertTrue(noop["ok"])
+        self.assertFalse(noop["needed"])
+
+        # ensure_neural_tts falls back to isolated venv when neither uv nor pipx is present
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp) / "voice-venv"
+            bdir = Path(tmp) / "bin"
+            (vdir / "bin").mkdir(parents=True, exist_ok=True)
+            (vdir / "bin" / "edge-tts").write_text("#!/bin/sh\n", encoding="utf-8")
+            (vdir / "bin" / "edge-tts").chmod(0o755)
+            cmds: list[list[str]] = []
+
+            def fake_venv_run(cmd, **_k):
+                cmds.append(list(cmd))
+                if cmd[-1] == "--version":
+                    return subprocess.CompletedProcess(cmd, 1)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            res_venv = ensure_neural_tts(which=lambda _b: None, runner=fake_venv_run, venv_dir=vdir, bin_dir=bdir)
+            self.assertTrue(res_venv["ok"])
+            self.assertTrue(res_venv["needed"])
+            self.assertEqual(res_venv["method"], "venv")
+            self.assertTrue((bdir / "edge-tts").is_symlink())
+            self.assertTrue(any("-m" in c and "venv" in c for c in cmds))
+
+        # pyproject.toml bundles assets and GNOME bridge/HUD extension
+        repo_root = Path(__file__).resolve().parent.parent
+        pyproj = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn("[tool.setuptools.package-data]", pyproj)
+        self.assertIn("assets/*", pyproj)
+        self.assertIn("extension/skydyve-bridge@mo3-labs/*", pyproj)
+        self.assertIn('voice = ["edge-tts>=7.0"]', pyproj)
+
+        help_res = subprocess.run(["bash", str(repo_root / "install.sh"), "--help"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(help_res.returncode, 0)
+        self.assertIn("--no-voice-deps", help_res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

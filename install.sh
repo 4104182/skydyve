@@ -34,6 +34,7 @@ Options:
   --no-deps           Check dependencies only; do not auto-install missing packages
   --no-ocr-deps       Do not auto-install optional tesseract-ocr when missing
   --no-workspace-deps Do not auto-install optional Xvfb/Openbox background workspace packages
+  --no-voice-deps     Do not auto-install missing voice module packages or neural edge-tts
   --no-a11y           Skip session-wide accessibility setup
   --no-pair           Skip interactive Wayland portal pairing
   --no-skills         Skip installing global SKILL.md files
@@ -76,7 +77,7 @@ EOF
         PASS_ARGS+=("$1")
         shift
         ;;
-      --no-ocr-deps|--no-workspace-deps|--no-a11y|--no-pair|--no-skills|--no-uinput|--no-extension)
+      --no-ocr-deps|--no-workspace-deps|--no-voice-deps|--no-a11y|--no-pair|--no-skills|--no-uinput|--no-extension)
         PASS_ARGS+=("$1")
         shift
         ;;

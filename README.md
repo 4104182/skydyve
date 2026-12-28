@@ -27,6 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/MO3-Labs/skydyve/main/install.sh | 
 | `--no-deps`            | Check dependencies only; do not invoke the system package manager.                                                     |
 | `--no-ocr-deps`        | Skip auto-installing optional `tesseract-ocr` / `tesseract`.                                                           |
 | `--no-workspace-deps`  | Skip auto-installing optional `xvfb` / `openbox` (and Wayland workspace X11 helpers).                                  |
+| `--no-voice-deps`      | Skip auto-installing missing voice module packages (`pipewire-bin`/`ffmpeg`/`espeak-ng`) and neural `edge-tts`.          |
 | `--no-a11y`            | Skip session-wide accessibility setup (`gsettings`, `environment.d`, D-Bus).                                           |
 | `--no-pair`            | Skip interactive Wayland portal pairing during install (run `skydyve pair` later).                                      |
 | `--no-skills`          | Skip installing global `SKILL.md` files.                                                                               |

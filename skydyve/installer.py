@@ -435,6 +435,9 @@ PACKAGE_MANAGERS: dict[str, dict[str, str]] = {
         "tesseractOcr": "tesseract-ocr",
         "xvfb": "xvfb",
         "openbox": "openbox",
+        "voiceRecorder": "pipewire-bin",
+        "voicePlayer": "ffmpeg",
+        "voiceFallbackTts": "espeak-ng",
     },
     "dnf": {
         "gi": "python3-gobject",
@@ -451,6 +454,9 @@ PACKAGE_MANAGERS: dict[str, dict[str, str]] = {
         "tesseractOcr": "tesseract",
         "xvfb": "xorg-x11-server-Xvfb",
         "openbox": "openbox",
+        "voiceRecorder": "pipewire-utils",
+        "voicePlayer": "ffmpeg-free",
+        "voiceFallbackTts": "espeak-ng",
     },
     "pacman": {
         "gi": "python-gobject",
@@ -467,6 +473,9 @@ PACKAGE_MANAGERS: dict[str, dict[str, str]] = {
         "tesseractOcr": "tesseract",
         "xvfb": "xorg-server-xvfb",
         "openbox": "openbox",
+        "voiceRecorder": "pipewire",
+        "voicePlayer": "ffmpeg",
+        "voiceFallbackTts": "espeak-ng",
     },
 }
 
@@ -485,6 +494,7 @@ def missing_package_list(
     *,
     include_ocr: bool = True,
     include_workspace: bool = True,
+    include_voice: bool = True,
 ) -> list[str]:
     """Return deduplicated sorted system packages missing for this session type."""
     mgr = pkg_mgr if pkg_mgr in PACKAGE_MANAGERS else "apt-get"
@@ -519,6 +529,10 @@ def missing_package_list(
             for key in ("xdotool", "wmctrl", "xclip", "import"):
                 if req.get(key) is False:
                     missing_keys.append(key)
+    if include_voice:
+        for key in ("voiceRecorder", "voicePlayer", "voiceFallbackTts"):
+            if opt.get(key) is False:
+                missing_keys.append(key)
 
     return sorted({pkg_map[k] for k in missing_keys if k in pkg_map})
 
@@ -549,6 +563,7 @@ def install_missing_dependencies(
     *,
     include_ocr: bool = True,
     include_workspace: bool = True,
+    include_voice: bool = True,
     runner: Any = subprocess.run,
     which: Any = shutil.which,
     is_root: bool | None = None,
@@ -562,12 +577,14 @@ def install_missing_dependencies(
         pkg_mgr,
         include_ocr=include_ocr,
         include_workspace=include_workspace,
+        include_voice=include_voice,
     )
     required_missing = missing_package_list(
         report,
         pkg_mgr,
         include_ocr=False,
         include_workspace=False,
+        include_voice=False,
     )
     optional_missing = [p for p in packages if p not in required_missing]
 
@@ -858,6 +875,47 @@ def check_dependencies() -> dict[str, Any]:
         name: bool(shutil.which(name)) for name in ("wmctrl", "xdotool", "xprop", "xwininfo")
     }
 
+    # Voice module live stack probe
+    try:
+        from skydyve.voice import detect_audio_player, detect_audio_recorder, detect_tts_backends
+        from skydyve.voice_bridge import detect_agent_bridges
+
+        voice_rec = detect_audio_recorder()
+        voice_player = detect_audio_player()
+        voice_mp3_player = next((c for c in ("ffplay", "pw-play", "paplay", "mpv") if shutil.which(c)), None)
+        tts_info = detect_tts_backends()
+        bridge_info = detect_agent_bridges()
+        voice_neural_ok = "edge-tts" in (tts_info.get("available") or [])
+        voice_neural_broken = "edge-tts" in (tts_info.get("broken") or [])
+        voice_offline_tts = any(
+            x in (tts_info.get("available") or [])
+            for x in ("espeak-ng", "espeak", "piper", "spd-say", "festival", "flite")
+        )
+        voice_ai_providers = list(tts_info.get("aiProviders") or [])
+    except Exception:
+        voice_rec = None
+        voice_player = None
+        voice_mp3_player = None
+        voice_neural_ok = False
+        voice_neural_broken = False
+        voice_offline_tts = False
+        voice_ai_providers = []
+        bridge_info = {"active": None, "available": [], "hasAgentBridge": False}
+
+    pkg_mgr_now = detect_package_manager()
+    voice_opt_probe = {
+        "voiceRecorder": bool(voice_rec),
+        "voicePlayer": bool(voice_mp3_player),
+        "voiceFallbackTts": bool(voice_offline_tts),
+    }
+    voice_missing_pkgs = missing_package_list(
+        {"sessionType": session, "required": {}, "optional": voice_opt_probe},
+        pkg_mgr_now,
+        include_ocr=False,
+        include_workspace=False,
+        include_voice=True,
+    )
+
     return {
         "sessionType": session,
         "wm": wm_info,
@@ -878,6 +936,18 @@ def check_dependencies() -> dict[str, Any]:
         "needsExtension": needs_extension,
         "needsRelogin": needs_relogin,
         "ewmhTools": ewmh_tools,
+        "voice": {
+            "recorder": voice_rec,
+            "player": voice_player,
+            "mp3Player": voice_mp3_player,
+            "neuralTts": voice_neural_ok,
+            "neuralTtsBroken": voice_neural_broken,
+            "offlineTts": voice_offline_tts,
+            "aiProviders": voice_ai_providers,
+            "agentBridge": bridge_info,
+            "missingSystemPackages": voice_missing_pkgs,
+            "ready": bool(voice_rec and voice_mp3_player and (voice_neural_ok or voice_ai_providers or voice_offline_tts)),
+        },
         "required": {
             "gi": has_gi,
             "atspi": has_atspi,
@@ -895,6 +965,10 @@ def check_dependencies() -> dict[str, Any]:
             "tesseractOcr": has_tesseract,
             "xvfb": has_xvfb,
             "openbox": has_openbox,
+            "voiceRecorder": bool(voice_rec),
+            "voicePlayer": bool(voice_mp3_player),
+            "voiceFallbackTts": bool(voice_offline_tts),
+            "neuralTts": voice_neural_ok,
         },
         "kernel": {
             "uinputExists": uinput_exists,
@@ -1412,14 +1486,25 @@ def ensure_neural_tts(
     *,
     which: Callable[[str], str | None] = shutil.which,
     runner: Callable[..., Any] = subprocess.run,
+    venv_dir: Path | None = None,
+    bin_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Repair or install neural edge-tts via uv/pipx if missing or broken shim (non-fatal)."""
-    edge_bin = which("edge-tts")
-    if not edge_bin and which is shutil.which:
-        local_edge = Path.home() / ".local" / "bin" / "edge-tts"
-        if local_edge.is_file() and os.access(local_edge, os.X_OK):
-            edge_bin = str(local_edge)
-    if edge_bin:
+    """Ensure runnable neural edge-tts is installed (PATH -> ~/.local/bin -> uv -> pipx -> isolated venv)."""
+    v_dir = Path(venv_dir) if venv_dir is not None else (DATA_DIR / "voice-venv")
+    b_dir = Path(bin_dir) if bin_dir is not None else (Path.home() / ".local" / "bin")
+    candidates: list[str] = []
+    found_on_path = which("edge-tts")
+    if found_on_path:
+        candidates.append(found_on_path)
+    if which is shutil.which or bin_dir is not None:
+        local_edge = b_dir / "edge-tts"
+        if local_edge.is_file() and os.access(local_edge, os.X_OK) and str(local_edge) not in candidates:
+            candidates.append(str(local_edge))
+    venv_edge = v_dir / "bin" / "edge-tts"
+    if venv_edge.is_file() and os.access(venv_edge, os.X_OK) and str(venv_edge) not in candidates:
+        candidates.append(str(venv_edge))
+
+    for edge_bin in candidates:
         try:
             probe = runner(
                 [edge_bin, "--version"],
@@ -1429,9 +1514,10 @@ def ensure_neural_tts(
                 timeout=5,
             )
             if int(getattr(probe, "returncode", 1)) == 0:
-                return {"ok": True, "installed": True, "repaired": False, "engine": "edge-tts", "path": edge_bin}
+                return {"ok": True, "needed": False, "installed": True, "repaired": False, "engine": "edge-tts", "path": edge_bin}
         except Exception:
             pass
+
     uv_bin = which("uv")
     if not uv_bin and which is shutil.which:
         brew_uv = Path("/home/linuxbrew/.linuxbrew/bin/uv")
@@ -1446,9 +1532,12 @@ def ensure_neural_tts(
                 timeout=120,
             )
             if int(getattr(proc, "returncode", 1)) == 0:
-                return {"ok": True, "installed": True, "repaired": True, "engine": "edge-tts", "method": "uv"}
+                return {"ok": True, "needed": True, "installed": True, "repaired": True, "engine": "edge-tts", "method": "uv"}
         except Exception as exc:
-            return {"ok": False, "installed": False, "repaired": False, "engine": "edge-tts", "method": "uv", "error": str(exc)}
+            uv_err = str(exc)
+    else:
+        uv_err = ""
+
     pipx_bin = which("pipx")
     if pipx_bin:
         try:
@@ -1459,10 +1548,60 @@ def ensure_neural_tts(
                 timeout=120,
             )
             if int(getattr(proc, "returncode", 1)) == 0:
-                return {"ok": True, "installed": True, "repaired": True, "engine": "edge-tts", "method": "pipx"}
+                return {"ok": True, "needed": True, "installed": True, "repaired": True, "engine": "edge-tts", "method": "pipx"}
         except Exception as exc:
-            return {"ok": False, "installed": False, "repaired": False, "engine": "edge-tts", "method": "pipx", "error": str(exc)}
-    return {"ok": False, "installed": False, "repaired": False, "engine": "edge-tts", "error": "Neither uv nor pipx available"}
+            pipx_err = str(exc)
+    else:
+        pipx_err = ""
+
+    # Pure-stdlib isolated venv fallback when neither uv nor pipx is available.
+    try:
+        v_dir.parent.mkdir(parents=True, exist_ok=True)
+        mk = runner(
+            [sys.executable, "-m", "venv", str(v_dir)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if int(getattr(mk, "returncode", 1)) == 0:
+            v_pip = v_dir / "bin" / "pip"
+            inst = runner(
+                [str(v_pip), "install", "--upgrade", "edge-tts"],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if int(getattr(inst, "returncode", 1)) == 0:
+                shim_path = b_dir / "edge-tts"
+                try:
+                    b_dir.mkdir(parents=True, exist_ok=True)
+                    if shim_path.is_symlink() or shim_path.exists():
+                        shim_path.unlink()
+                    shim_path.symlink_to(venv_edge)
+                except OSError:
+                    pass
+                return {
+                    "ok": True,
+                    "needed": True,
+                    "installed": True,
+                    "repaired": True,
+                    "engine": "edge-tts",
+                    "method": "venv",
+                    "path": str(venv_edge),
+                }
+    except Exception as exc:
+        venv_err = str(exc)
+    else:
+        venv_err = ""
+
+    return {
+        "ok": False,
+        "needed": True,
+        "installed": False,
+        "repaired": False,
+        "engine": "edge-tts",
+        "error": "; ".join(e for e in (uv_err, pipx_err, venv_err) if e) or "Could not install edge-tts (uv, pipx, or venv pip failed).",
+    }
 
 
 def run_install(
@@ -1470,6 +1609,7 @@ def run_install(
     auto_install_deps: bool = True,
     include_ocr: bool = True,
     include_workspace: bool = True,
+    include_voice: bool = True,
     no_a11y: bool = False,
     no_pair: bool = False,
     no_skills: bool = False,
@@ -1516,6 +1656,7 @@ def run_install(
                 pkg_mgr,
                 include_ocr=include_ocr,
                 include_workspace=include_workspace,
+                include_voice=include_voice,
             )
             if pkg_mgr
             else []
@@ -1528,6 +1669,7 @@ def run_install(
                 deps,
                 include_ocr=include_ocr,
                 include_workspace=include_workspace,
+                include_voice=include_voice,
                 non_interactive=effective_non_interactive,
             )
         finally:
@@ -1601,14 +1743,16 @@ def run_install(
     _emit("mcp", "done", f"{len(configured)} agent(s), {len(installed_skills)} skill dir(s)")
 
     tts_res = None
-    if auto_install_deps and not effective_non_interactive:
-        _emit("tts", "running", "Checking neural voice output (edge-tts)...")
+    if auto_install_deps and include_voice:
+        _emit("voice", "running", "Checking voice module (audio + neural edge-tts)...")
         tts_res = ensure_neural_tts()
-        _emit(
-            "tts",
-            "done" if tts_res.get("ok") else "warn",
-            "Neural edge-tts ready" if tts_res.get("ok") else "Fallback ready (run uv tool install edge-tts)",
-        )
+        if tts_res.get("ok"):
+            detail = "Neural edge-tts already ready" if not tts_res.get("needed") else f"Installed edge-tts via {tts_res.get('method')}"
+            _emit("voice", "done", detail)
+        else:
+            _emit("voice", "warn", "Fallback ready (offline/API voice available)")
+    else:
+        _emit("voice", "skip", "Skipped (--no-voice-deps)" if not include_voice else "Skipped (--no-deps)")
 
     pair_res = None
     required_deps_ok = not deps.get("missingRequired")
