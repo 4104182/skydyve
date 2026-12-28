@@ -52,6 +52,157 @@ def autostart_path(home_dir: Path | None = None) -> Path:
     return autostart_dir(home_dir) / AUTOSTART_FILENAME
 
 
+def _render_logo_png(target: Path, size: int) -> bool:
+    """Render the Skydyve faceted 6-triangle hexagon logo PNG using pure Pillow (zero extra deps)."""
+    try:
+        from PIL import Image, ImageDraw
+    except Exception:
+        return False
+    try:
+        scale = 4
+        s = size * scale
+        img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+
+        def pt(x: float, y: float) -> tuple[float, float]:
+            return (x * s / 256.0, y * s / 256.0)
+
+        center = (128.0, 128.0)
+        verts = [
+            (128.0, 24.0),
+            (218.0, 76.0),
+            (218.0, 180.0),
+            (128.0, 232.0),
+            (38.0, 180.0),
+            (38.0, 76.0),
+        ]
+        colors = [
+            (245, 245, 245, 255),  # top-right white
+            (172, 172, 172, 255),  # right light gray
+            (62, 62, 62, 255),     # bottom-right charcoal
+            (26, 26, 26, 255),     # bottom-left near-black
+            (110, 110, 110, 255),  # left mid gray
+            (220, 220, 220, 255),  # top-left silver
+        ]
+        seam_w = max(2, int(round(5.0 * s / 256.0)))
+        for i in range(6):
+            tri = [pt(*verts[i]), pt(*verts[(i + 1) % 6]), pt(*center)]
+            draw.polygon(tri, fill=colors[i])
+            draw.line(tri + [tri[0]], fill=(0, 0, 0, 255), width=seam_w)
+
+        hex_pts = [pt(*v) for v in verts]
+        draw.line(hex_pts + [hex_pts[0]], fill=(255, 255, 255, 230), width=max(2, int(round(3.5 * s / 256.0))))
+        r_out = 10.0 * s / 256.0
+        r_in = 5.5 * s / 256.0
+        cx, cy = pt(*center)
+        draw.ellipse((cx - r_out, cy - r_out, cx + r_out, cy + r_out), fill=(0, 0, 0, 255))
+        draw.ellipse((cx - r_in, cy - r_in, cx + r_in, cy + r_in), fill=(255, 255, 255, 255))
+
+        out = img.resize((size, size), Image.Resampling.LANCZOS)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        out.save(target, format="PNG", compress_level=1)
+        return True
+    except Exception:
+        return False
+
+
+def logo_source_path() -> Path:
+    return Path(__file__).resolve().parent / "assets" / "skydyve.svg"
+
+
+def install_logo_and_desktop(
+    home_dir: Path | None = None,
+    launcher_path: Path | None = None,
+    *,
+    source_svg: Path | None = None,
+    which: Any = shutil.which,
+    runner: Any = subprocess.run,
+) -> dict[str, Any]:
+    """Install the Skydyve SVG/PNG icons and user desktop entry for process identity."""
+    home = home_dir or Path.home()
+    hicolor = home / ".local" / "share" / "icons" / "hicolor"
+    svg_src = source_svg or logo_source_path()
+    svg_dest = hicolor / "scalable" / "apps" / "skydyve.svg"
+    png_paths: list[str] = []
+    svg_installed = False
+    error: str | None = None
+
+    try:
+        if svg_src.is_file():
+            svg_dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(svg_src, svg_dest)
+            os.chmod(svg_dest, 0o644)
+            svg_installed = True
+        for sz in (48, 128):
+            png_dest = hicolor / f"{sz}x{sz}" / "apps" / "skydyve.png"
+            if _render_logo_png(png_dest, sz):
+                png_paths.append(str(png_dest))
+        if (svg_installed or png_paths) and which("gtk-update-icon-cache"):
+            try:
+                runner(
+                    ["gtk-update-icon-cache", "-f", "-t", str(hicolor)],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+            except Exception:
+                pass
+    except OSError as exc:
+        error = str(exc)
+
+    launcher = launcher_path or (home / ".local" / "bin" / "skydyve")
+    desktop_path = home / ".local" / "share" / "applications" / "skydyve.desktop"
+    desktop_content = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Skydyve\n"
+        "Comment=Skydyve OS-level desktop agent and voice HUD\n"
+        f"Exec={launcher} serve\n"
+        "Icon=skydyve\n"
+        "StartupWMClass=Skydyve\n"
+        "Terminal=false\n"
+        "NoDisplay=true\n"
+    )
+    desktop_installed = False
+    try:
+        desktop_path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write(desktop_path, desktop_content, mode=0o644)
+        desktop_installed = True
+    except OSError as exc:
+        if error is None:
+            error = str(exc)
+
+    return {
+        "installed": bool(svg_installed and desktop_installed),
+        "svgPath": str(svg_dest) if svg_installed else None,
+        "pngPaths": png_paths,
+        "desktopPath": str(desktop_path),
+        "iconName": "skydyve",
+        **({"error": error} if error else {}),
+    }
+
+
+def uninstall_logo_and_desktop(home_dir: Path | None = None) -> dict[str, Any]:
+    """Remove installed Skydyve icons and user desktop entry."""
+    home = home_dir or Path.home()
+    hicolor = home / ".local" / "share" / "icons" / "hicolor"
+    candidates = [
+        hicolor / "scalable" / "apps" / "skydyve.svg",
+        hicolor / "48x48" / "apps" / "skydyve.png",
+        hicolor / "128x128" / "apps" / "skydyve.png",
+        home / ".local" / "share" / "applications" / "skydyve.desktop",
+    ]
+    removed: list[str] = []
+    for p in candidates:
+        if p.exists():
+            try:
+                p.unlink()
+                removed.append(str(p))
+            except OSError:
+                pass
+    return {"removed": removed}
+
+
 def install_daemon_autostart(
     home_dir: Path | None = None,
     launcher_path: Path | None = None,
@@ -67,7 +218,8 @@ def install_daemon_autostart(
         "Name=Skydyve Daemon\n"
         "Comment=Skydyve default-on Voice Mode and top-right HUD daemon\n"
         f"Exec={exec_line}\n"
-        "Icon=audio-input-microphone\n"
+        "Icon=skydyve\n"
+        "StartupWMClass=Skydyve\n"
         "Terminal=false\n"
         "NoDisplay=true\n"
         "X-GNOME-Autostart-enabled=true\n"
@@ -1247,34 +1399,115 @@ def run_install(
     yes: bool = False,
     non_interactive: bool = False,
     agents: list[str] | None = None,
+    progress_callback: Any = None,
+    pause_ui: Any = None,
+    resume_ui: Any = None,
 ) -> dict[str, Any]:
-    """Check/install missing deps, launcher, global skills, session a11y, uinput rule, MCP configs, and pairing."""
+    """Check/install missing deps, launcher, logo, skills, a11y, uinput, extension, MCP configs, and pairing."""
+    def _emit(step: str, state: str, detail: str = "") -> None:
+        if callable(progress_callback):
+            try:
+                progress_callback(step, state, detail)
+            except Exception:
+                pass
+
+    def _pause() -> None:
+        if callable(pause_ui):
+            try:
+                pause_ui()
+            except Exception:
+                pass
+
+    def _resume() -> None:
+        if callable(resume_ui):
+            try:
+                resume_ui()
+            except Exception:
+                pass
+
     effective_non_interactive = non_interactive or (yes and not sys.stdin.isatty())
     deps = check_dependencies()
     dep_install: dict[str, Any] | None = None
     if auto_install_deps:
-        dep_install = install_missing_dependencies(
-            deps,
-            include_ocr=include_ocr,
-            include_workspace=include_workspace,
-            non_interactive=effective_non_interactive,
-        )
+        _emit("deps", "running", "Checking required and optional system packages...")
+        if not effective_non_interactive:
+            _pause()
+        try:
+            dep_install = install_missing_dependencies(
+                deps,
+                include_ocr=include_ocr,
+                include_workspace=include_workspace,
+                non_interactive=effective_non_interactive,
+            )
+        finally:
+            if not effective_non_interactive:
+                _resume()
         if dep_install.get("needed") and dep_install.get("ok"):
             deps = check_dependencies()
+        if not dep_install.get("needed"):
+            _emit("deps", "done", "All required packages already installed")
+        elif dep_install.get("requiredOk", dep_install.get("ok")):
+            _emit("deps", "done" if dep_install.get("ok") else "warn", "Required ready (optional partial)")
+        else:
+            _emit("deps", "error", str(dep_install.get("error") or "Missing required packages"))
+    else:
+        _emit("deps", "skip", "Skipped (--no-deps)")
 
+    _emit("launcher", "running", "Installing ~/.local/bin/skydyve launcher...")
     launcher = install_launcher()
+    _emit("launcher", "done", str(launcher))
+
+    _emit("logo", "running", "Installing Skydyve icon & desktop entry...")
+    logo_res = install_logo_and_desktop(launcher_path=launcher)
+    _emit("logo", "done" if logo_res.get("installed") else "warn", logo_res.get("svgPath") or "icon partial")
+
+    _emit("autostart", "running", "Configuring login autostart...")
     autostart_res = install_daemon_autostart(launcher_path=launcher)
+    _emit("autostart", "done" if autostart_res.get("installed") else "warn", autostart_res.get("path", ""))
+
     a11y_res = None
     if not no_a11y:
+        _emit("a11y", "running", "Enabling silent accessibility bus (no audio reader)...")
         a11y_res = install_a11y_session(apply_live=True)
+        _emit("a11y", "done", "AT-SPI2 enabled silently")
+    else:
+        _emit("a11y", "skip", "Skipped (--no-a11y)")
+
     uinput_res = None
     if not no_uinput:
-        uinput_res = setup_uinput_rule(non_interactive=effective_non_interactive)
+        _emit("uinput", "running", "Setting up /dev/uinput uaccess rule...")
+        if not effective_non_interactive:
+            _pause()
+        try:
+            uinput_res = setup_uinput_rule(non_interactive=effective_non_interactive)
+        finally:
+            if not effective_non_interactive:
+                _resume()
+        _emit(
+            "uinput",
+            "done" if uinput_res.get("uinputAccessible") else "warn",
+            "Accessible" if uinput_res.get("uinputAccessible") else "Needs udev/sudo (fallback ready)",
+        )
+    else:
+        _emit("uinput", "skip", "Skipped (--no-uinput)")
+
     ext_res = None
     if not no_extension:
+        _emit("extension", "running", "Installing GNOME Shell bridge & sculpted HUD...")
         ext_res = install_gnome_extension()
+        if ext_res.get("needsRelogin"):
+            _emit("extension", "warn", "Installed — one logout/login loads extension")
+        elif ext_res.get("installed"):
+            _emit("extension", "done", "Bridge & HUD active")
+        else:
+            _emit("extension", "warn", str(ext_res.get("error") or "Extension unavailable"))
+    else:
+        _emit("extension", "skip", "Skipped (--no-extension)")
+
+    _emit("mcp", "running", "Registering MCP server & global skills...")
     configured = configure_agents(str(launcher), agents=agents)
     installed_skills = [] if no_skills else install_skills()
+    _emit("mcp", "done", f"{len(configured)} agent(s), {len(installed_skills)} skill dir(s)")
 
     pair_res = None
     required_deps_ok = not deps.get("missingRequired")
@@ -1289,14 +1522,29 @@ def run_install(
                     "GNOME Remote Desktop / Screen Sharing prompt."
                 ),
             }
+            _emit("pairing", "skip", "Skipped in non-interactive mode (run `skydyve pair`)")
         else:
-            pair_res = send_request("pair", {}, timeout=180.0, auto_start=True)
+            _emit("pairing", "running", "Checking Wayland RemoteDesktop portal pairing...")
+            _pause()
+            try:
+                pair_res = send_request("pair", {}, timeout=180.0, auto_start=True)
+            finally:
+                _resume()
+            _emit(
+                "pairing",
+                "done" if (isinstance(pair_res, dict) and (pair_res.get("connected") or pair_res.get("paired"))) else "warn",
+                "Paired (on-demand standby)" if (isinstance(pair_res, dict) and (pair_res.get("paired") or pair_res.get("standby"))) else "Pending",
+            )
+    else:
+        reason = "Skipped (--no-pair)" if no_pair else ("Not Wayland" if deps["sessionType"] != "wayland" else "Required deps missing")
+        _emit("pairing", "skip", reason)
 
     # Refresh dependency/state report so envDInstalled, skills, uinput, and restoreToken are accurate.
     deps = check_dependencies()
 
     return {
         "launcher": str(launcher),
+        "logo": logo_res,
         "autostart": autostart_res,
         "nonInteractive": effective_non_interactive,
         "dependencyInstall": dep_install,
@@ -1310,13 +1558,43 @@ def run_install(
     }
 
 
-def run_uninstall() -> dict[str, Any]:
-    """Remove Skydyve MCP entries, global skills, launcher, session a11y drop-in, daemon, and runtime files."""
+def run_uninstall(
+    *,
+    progress_callback: Any = None,
+) -> dict[str, Any]:
+    """Remove Skydyve MCP entries, global skills, launcher, logo, session a11y drop-in, daemon, and runtime files."""
+    def _emit(step: str, state: str, detail: str = "") -> None:
+        if callable(progress_callback):
+            try:
+                progress_callback(step, state, detail)
+            except Exception:
+                pass
+
+    _emit("agents", "running", "Removing Skydyve MCP entries from AI clients...")
     removed_agents = unconfigure_agents()
+    _emit("agents", "done", f"{len(removed_agents)} agent config(s) cleaned")
+
+    _emit("skills", "running", "Removing global SKILL.md files...")
     removed_skills = uninstall_skills()
+    _emit("skills", "done", f"{len(removed_skills)} skill dir(s) removed")
+
+    _emit("a11y", "running", "Reverting silent accessibility session settings...")
     a11y_res = uninstall_a11y_session(apply_live=True)
+    _emit("a11y", "done", "Accessibility settings reverted")
+
+    _emit("extension", "running", "Removing GNOME Shell bridge & sculpted HUD...")
     ext_res = uninstall_gnome_extension()
+    _emit("extension", "done" if ext_res.get("removed") else "skip", "Removed" if ext_res.get("removed") else "Not installed")
+
+    _emit("autostart", "running", "Removing login autostart entry...")
     autostart_res = uninstall_daemon_autostart()
+    _emit("autostart", "done" if autostart_res.get("removed") else "skip", "Removed" if autostart_res.get("removed") else "Not present")
+
+    _emit("logo", "running", "Removing Skydyve logo icons & desktop entry...")
+    logo_res = uninstall_logo_and_desktop()
+    _emit("logo", "done" if logo_res.get("removed") else "skip", f"{len(logo_res.get('removed') or [])} file(s) removed")
+
+    _emit("cleanup", "running", "Stopping daemon and clearing runtime/data/launcher...")
     stop_daemon()
     clear_restore_token()
 
@@ -1340,6 +1618,7 @@ def run_uninstall() -> dict[str, Any]:
                 pass
         else:
             uinput_note = f"To remove the uinput udev rule, run: sudo rm -f {UDEV_UINPUT_RULE_PATH} && sudo udevadm control --reload-rules"
+    _emit("cleanup", "done", "Daemon stopped and local state removed")
 
     out: dict[str, Any] = {
         "removedAgents": removed_agents,
@@ -1348,6 +1627,7 @@ def run_uninstall() -> dict[str, Any]:
         "accessibility": a11y_res,
         "extension": ext_res,
         "autostart": autostart_res,
+        "logo": logo_res,
     }
     if uinput_note:
         out["uinputNote"] = uinput_note

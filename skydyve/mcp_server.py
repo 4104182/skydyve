@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import json
 import sys
+import threading
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -14,6 +16,7 @@ from skydyve.protocol import DaemonClient, compute_tool_timeout, send_request
 from skydyve.tools import TOOL_SCHEMAS
 
 SKILL_URI = "skill://skydyve/SKILL.md"
+VOICE_INBOX_URI = "voice://skydyve/inbox"
 MAX_INLINE_AUDIO_BYTES = 5 * 1024 * 1024
 SERVER_INSTRUCTIONS = (
     "Skydyve controls the user's real Linux desktop and hidden background browsers without "
@@ -58,10 +61,14 @@ SERVER_INSTRUCTIONS = (
     "when status reports needsRelogin, tell the user. "
     "Voice Mode is primarily powered by you (the consuming model): in default `mode: 'agent'` "
     "Skydyve bypasses local STT and returns raw `audio-only` audio (`poweredBy: 'model'`) plus "
-    "acoustic telemetry; you transcribe via the attached MCP audio block or `audioPath`, interpret "
-    "intent with `memory` and desktop context, log via `voice { action: 'resolve' }`, and tune "
-    "VAD via `voice { action: 'calibrate' }` / `voice { action: 'configure' }`. Keep mode='agent' "
-    "unless the user explicitly opts into hybrid/local STT."
+    "acoustic telemetry; the consuming model hears via inline MCP audio/wav or `audioPath`, "
+    "prints user dictation (`voice { action: 'dictate' }` or `transcript` in `resolve`), "
+    "interprets intent with `memory` and desktop context, logs via `voice { action: 'resolve', "
+    "id, transcript, intent, reply, speak: true }`, and **talks back aloud** via `voice { action: "
+    "'speak', text }` (or automatic talk-back when `reply` is passed in `resolve`). Both user "
+    "dictation (`YOU ▸`) and Skydyve's reply (`SKYDYVE ◂`) render distinctly in the HUD's open "
+    "dialogue bay. Tune VAD via `voice { action: 'calibrate' }` / `voice { action: 'configure' }`. "
+    "Keep mode='agent' unless the user explicitly opts into hybrid/local STT."
 )
 
 
@@ -168,6 +175,7 @@ def handle_message(
     dispatcher: Callable[[str, dict[str, Any]], Any] | None = None,
     *,
     protocol_version: str = "2024-11-05",
+    subscriptions: set[str] | None = None,
 ) -> dict[str, Any] | None:
     """Handle one MCP JSON-RPC 2.0 message and return a response dict (or None for notifications)."""
     method = msg.get("method", "")
@@ -194,7 +202,7 @@ def handle_message(
                 "protocolVersion": proto,
                 "capabilities": {
                     "tools": {"listChanged": False},
-                    "resources": {"listChanged": False},
+                    "resources": {"listChanged": False, "subscribe": True},
                 },
                 "serverInfo": {"name": "skydyve", "version": __version__},
                 "instructions": SERVER_INSTRUCTIONS,
@@ -222,7 +230,13 @@ def handle_message(
                         "name": "skydyve",
                         "description": "How to understand, navigate, and automate a Linux desktop with Skydyve.",
                         "mimeType": "text/markdown",
-                    }
+                    },
+                    {
+                        "uri": VOICE_INBOX_URI,
+                        "name": "voice-inbox",
+                        "description": "Pending model-powered Voice Mode utterances awaiting transcription/interpretation.",
+                        "mimeType": "application/json",
+                    },
                 ]
             },
         }
@@ -243,11 +257,62 @@ def handle_message(
                     ]
                 },
             }
+        if uri == VOICE_INBOX_URI:
+            try:
+                if provided_dispatcher is None:
+                    inbox = send_request(
+                        "tool",
+                        {"name": "voice", "args": {"action": "poll", "clear": False, "includeAudio": "never"}},
+                        timeout=15.0,
+                        meta=request_meta or None,
+                    )
+                else:
+                    inbox = provided_dispatcher(
+                        "voice",
+                        {"action": "poll", "clear": False, "includeAudio": "never"},
+                    )
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": {
+                        "contents": [
+                            {
+                                "uri": VOICE_INBOX_URI,
+                                "mimeType": "application/json",
+                                "text": json.dumps(inbox, indent=2),
+                            }
+                        ]
+                    },
+                }
+            except Exception as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "error": {"code": -32000, "message": f"Failed to read voice inbox: {exc}"},
+                }
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
             "error": {"code": -32002, "message": f"Resource not found: {uri}"},
         }
+
+    if method == "resources/subscribe":
+        uri = str(params.get("uri") or "")
+        if uri != VOICE_INBOX_URI:
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32002, "message": f"Resource not subscribable: {uri}"},
+            }
+        if subscriptions is not None:
+            subscriptions.add(uri)
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+
+    if method == "resources/unsubscribe":
+        uri = str(params.get("uri") or "")
+        if subscriptions is not None:
+            subscriptions.discard(uri)
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
 
     if method == "tools/call":
         tool_name = str(params.get("name") or "")
@@ -290,6 +355,43 @@ def handle_message(
     }
 
 
+def _parse_sampling_payload(text: str) -> tuple[str, str]:
+    """Parse JSON {transcript, reply} from a sampling response, falling back to plain text."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return "", ""
+    # Strip optional markdown code fence around JSON.
+    if cleaned.startswith("```"):
+        lines = [ln for ln in cleaned.splitlines() if not ln.strip().startswith("```")]
+        cleaned = "\n".join(lines).strip()
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            tr = str(parsed.get("transcript") or "").strip()
+            rp = str(parsed.get("reply") or "").strip()
+            if tr or rp:
+                return tr, rp or tr
+    except Exception:
+        pass
+    return cleaned, cleaned
+
+
+def _extract_sampling_text(result: Any) -> str:
+    if not isinstance(result, dict):
+        return ""
+    content = result.get("content")
+    if isinstance(content, dict) and content.get("type") == "text":
+        return str(content.get("text") or "").strip()
+    if isinstance(content, list):
+        parts = [
+            str(item.get("text") or "").strip()
+            for item in content
+            if isinstance(item, dict) and item.get("type") == "text"
+        ]
+        return " ".join(p for p in parts if p).strip()
+    return ""
+
+
 def run_stdio_server(
     in_stream: Any = None,
     out_stream: Any = None,
@@ -299,6 +401,7 @@ def run_stdio_server(
     set_process_name(with_glib=True)
     reader = in_stream if in_stream is not None else sys.stdin
     writer = out_stream if out_stream is not None else sys.stdout
+    writer_lock = threading.Lock()
     client: DaemonClient | None = None
     active_dispatcher = dispatcher
     if active_dispatcher is None:
@@ -318,7 +421,115 @@ def run_stdio_server(
 
         active_dispatcher = _dispatch
 
+    def _write_json(obj: dict[str, Any]) -> None:
+        with writer_lock:
+            writer.write(json.dumps(obj) + "\n")
+            writer.flush()
+
     negotiated_protocol = "2024-11-05"
+    registered_client_id: str | None = None
+    subscriptions: set[str] = set()
+    supports_sampling = False
+    pending_sampling: dict[str, dict[str, Any]] = {}
+    stop_watcher = threading.Event()
+    watcher_thread: threading.Thread | None = None
+    watcher_lock = threading.Lock()
+    seen_ids: set[str] = set()
+
+    def _voice_watch_loop() -> None:
+        watch_client = DaemonClient(auto_start=False)
+        try:
+            while not stop_watcher.is_set():
+                if not subscriptions and not supports_sampling:
+                    stop_watcher.wait(0.25)
+                    continue
+                try:
+                    res = watch_client.call(
+                        "tool",
+                        {"name": "voice", "args": {"action": "wait", "timeout": 15.0, "clear": False, "includeAudio": "never"}},
+                        timeout=30.0,
+                    )
+                except Exception:
+                    stop_watcher.wait(0.5)
+                    continue
+                if stop_watcher.is_set() or not isinstance(res, dict) or not res.get("received"):
+                    continue
+                uid = str(res.get("id") or "")
+                if not uid or uid in seen_ids:
+                    stop_watcher.wait(0.25)
+                    continue
+                seen_ids.add(uid)
+                if len(seen_ids) > 200:
+                    seen_ids.clear()
+                    seen_ids.add(uid)
+                if VOICE_INBOX_URI in subscriptions:
+                    try:
+                        _write_json(
+                            {
+                                "jsonrpc": "2.0",
+                                "method": "notifications/resources/updated",
+                                "params": {"uri": VOICE_INBOX_URI},
+                            }
+                        )
+                    except Exception:
+                        break
+                if supports_sampling:
+                    apath = res.get("audioPath")
+                    content_blocks: list[dict[str, Any]] = [
+                        {
+                            "type": "text",
+                            "text": (
+                                f"Skydyve captured voice utterance {uid} "
+                                f"({res.get('durationMs', 0)}ms, audioPath={apath}). "
+                                'Respond with compact JSON only: {"transcript":"...","reply":"..."} '
+                                "containing the user's exact words and your brief spoken reply."
+                            ),
+                        }
+                    ]
+                    if apath and negotiated_protocol >= "2025-03-26":
+                        wp = Path(str(apath))
+                        if wp.is_file() and wp.suffix.lower() == ".wav":
+                            try:
+                                if wp.stat().st_size <= MAX_INLINE_AUDIO_BYTES:
+                                    content_blocks.append(
+                                        {
+                                            "type": "audio",
+                                            "data": base64.b64encode(wp.read_bytes()).decode("ascii"),
+                                            "mimeType": "audio/wav",
+                                        }
+                                    )
+                            except OSError:
+                                pass
+                    req_id = f"samp-{uuid.uuid4().hex[:8]}"
+                    pending_sampling[req_id] = {"id": uid}
+                    try:
+                        _write_json(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "method": "sampling/createMessage",
+                                "params": {
+                                    "messages": [{"role": "user", "content": content_blocks[0] if len(content_blocks) == 1 else content_blocks}],
+                                    "maxTokens": 256,
+                                },
+                            }
+                        )
+                    except Exception:
+                        pending_sampling.pop(req_id, None)
+                        break
+        finally:
+            watch_client.close()
+
+    def _ensure_watcher() -> None:
+        nonlocal watcher_thread
+        if client is None:
+            return
+        with watcher_lock:
+            if watcher_thread is not None and watcher_thread.is_alive():
+                return
+            watcher_thread = threading.Thread(target=_voice_watch_loop, name="skydyve-mcp-voice", daemon=True)
+            watcher_thread.start()
+
     try:
         for line in reader:
             raw = line.strip()
@@ -327,29 +538,85 @@ def run_stdio_server(
             try:
                 msg = json.loads(raw)
             except json.JSONDecodeError as exc:
-                err_resp = {
-                    "jsonrpc": "2.0",
-                    "id": None,
-                    "error": {"code": -32700, "message": f"Parse error: {exc}"},
-                }
-                writer.write(json.dumps(err_resp) + "\n")
-                writer.flush()
+                _write_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                    }
+                )
                 continue
+
+            # Handle responses to server-initiated sampling/createMessage requests.
+            if "method" not in msg and msg.get("id") is not None:
+                samp_id = str(msg["id"])
+                info = pending_sampling.pop(samp_id, None)
+                if info is not None and "result" in msg:
+                    text = _extract_sampling_text(msg.get("result"))
+                    transcript, reply = _parse_sampling_payload(text)
+                    if transcript or reply:
+                        try:
+                            active_dispatcher(
+                                "voice",
+                                {
+                                    "action": "resolve",
+                                    "id": info["id"],
+                                    "transcript": transcript,
+                                    "intent": (transcript or reply)[:80],
+                                    "reply": reply,
+                                    "speak": True,
+                                },
+                            )
+                        except Exception:
+                            pass
+                continue
+
             resp = handle_message(
                 msg,
                 dispatcher=active_dispatcher,
                 protocol_version=negotiated_protocol,
+                subscriptions=subscriptions,
             )
-            if (
-                msg.get("method") == "initialize"
-                and isinstance(resp, dict)
-                and isinstance(resp.get("result"), dict)
-                and resp["result"].get("protocolVersion")
-            ):
-                negotiated_protocol = str(resp["result"]["protocolVersion"])
+            method_name = msg.get("method")
+            if method_name == "initialize" and isinstance(resp, dict) and isinstance(resp.get("result"), dict):
+                if resp["result"].get("protocolVersion"):
+                    negotiated_protocol = str(resp["result"]["protocolVersion"])
+                init_params = msg.get("params") or {}
+                client_caps = init_params.get("capabilities") or {}
+                supports_sampling = bool(isinstance(client_caps, dict) and "sampling" in client_caps)
+                client_info = init_params.get("clientInfo") or {}
+                if client is not None:
+                    registered_client_id = f"mcp-{uuid.uuid4().hex[:10]}"
+                    try:
+                        client.call(
+                            "register_client",
+                            {
+                                "clientId": registered_client_id,
+                                "name": str(client_info.get("name") or "mcp-model"),
+                                "version": str(client_info.get("version") or ""),
+                                "protocolVersion": negotiated_protocol,
+                                "supportsSampling": supports_sampling,
+                                "supportsAudio": negotiated_protocol >= "2025-03-26",
+                            },
+                            timeout=5.0,
+                        )
+                    except Exception:
+                        registered_client_id = None
+                if supports_sampling:
+                    _ensure_watcher()
+            elif method_name == "resources/subscribe" and VOICE_INBOX_URI in subscriptions:
+                _ensure_watcher()
+
             if resp is not None:
-                writer.write(json.dumps(resp) + "\n")
-                writer.flush()
+                _write_json(resp)
     finally:
+        stop_watcher.set()
+        if watcher_thread is not None and watcher_thread.is_alive():
+            watcher_thread.join(timeout=1.5)
+        if client is not None and registered_client_id is not None:
+            try:
+                client.call("unregister_client", {"clientId": registered_client_id}, timeout=2.0)
+            except Exception:
+                pass
         if client is not None:
             client.close()

@@ -74,10 +74,12 @@ Skydyve works across Linux distributions and desktop managers (GNOME, KDE Plasma
    - Validated, shell-free access to `processes`, `sessions`, `power`, `network`, `notifications`, `logs`, and `mounts` with output bounded to 50 KB. Never runs root commands.
 8. **Optional Internal OCR:**
    - Local OCR (`o*` refs via `tesseract`) is used only when AT-SPI2 returns sparse controls for a **visible/active or workspace** target. Occluded windows are never captured and report `ocrSkipped: "occluded"`.
-9. **Default-on Voice Mode + Top-Right Sci-Fi HUD:**
-   - The single-instance daemon starts automatically at login (`~/.config/autostart/skydyve-daemon.desktop`) and enables continuous background Voice Mode by default (`voiceAutoStart: true`, wake word `"skydyve"`). Mute/unmute persists in settings; push-to-talk captures one utterance without continuous listening.
-   - On GNOME, the Skydyve extension renders a constantly visible compact sci-fi stats widget anchored to the **top-right of the primary monitor work area**: voice state/audio meter, wake word, mode, engine (`CONSUMING MODEL` by default), agent/session/run context, target window/app, task/last action, inbox count, and background-input status (`ATSPI/CDP/XSEND · BG-SAFE`). A visual typewriter greeting explains capabilities and controls on first load (not spoken TTS), and then collapses to compact stats. Controls: `MUTE`/`UNMUTE`, `TALK` (push-to-talk), `REPLAY`, `HIDE`.
-   - The HUD lives outside Alt-Tab/taskbar, never takes keyboard focus or raises windows, hides on the lock screen, and talks only to `org.skydyve.Overlay` over the user session bus with whitelisted actions (`mute`, `unmute`, `pushToTalk`, `replayGreeting`, `dismissGreeting`) — no file/network/command/eval paths and no arbitrary actions. Settings: `voiceOverlayEnabled`, `voiceGreetingEnabled`, `voiceAutoStart`, `voiceWakeWord`. GNOME Shell only loads the updated extension/HUD after one user logout/login; Skydyve never logs out for you.
+9. **Default-on Model-Powered Voice Mode, Talk-Back & Sculpted Top-Right HUD:**
+   - The single-instance daemon starts automatically at login (`~/.config/autostart/skydyve-daemon.desktop`, identified with the monochrome B&W 6-triangle hexagon logo and rotating `~/.local/share/skydyve/daemon.log` lines `[Skydyve pid=...]`) and enables continuous background Voice Mode by default (`voiceAutoStart: true`, `voiceTalkBack: true`, wake word `"skydyve"`). Mute/unmute persists in settings; push-to-talk captures one utterance without continuous listening.
+   - On GNOME, the Skydyve extension renders a sculpted top-right sci-fi HUD matching a wide top wing + jagged right telemetry stem: B&W 6-triangle hexagon logo, voice state/audio meter, wake word, live `LINK:` model badge (`modelConnected`), `MUTE`/`TALK`/`REPLAY` controls, telemetry stem (`VOICE`, `MODEL`, `TTS`, `TARGET`, `TASK`, `LAST`, `QUEUE`, `INPUT`), and an **open-bay `// COMMS` live dialogue feed** sitting in the empty space inside the total frame. User dictation (`YOU ▸`, amber) and Skydyve talk-back replies (`SKYDYVE ◂`, emerald-cyan, glowing while speaking) render distinctly.
+   - Skydyve **talks back aloud** powered by the connected model (`voice speak`, `voice resolve --reply ... --speak`, or MCP `sampling/createMessage`), supporting model-supplied audio (`audioPath`/`audioBase64`), custom `SKYDYVE_TTS_CMD`, `edge-tts`, and automatic offline fallbacks (`piper`/`espeak-ng`/`espeak`/`spd-say`/`festival`/`flite`) with an echo guard that pauses mic capture while speaking.
+   - The HUD lives outside Alt-Tab/taskbar, never takes keyboard focus or raises windows, hides on the lock screen, and talks only to `org.skydyve.Overlay` with whitelisted actions (`mute`, `unmute`, `pushToTalk`, `replayGreeting`, `dismissGreeting`). GNOME Shell only loads the updated extension/HUD after one user logout/login; Skydyve never logs out for you.
+   - Both `install.sh` / `skydyve install` and `skydyve uninstall` use a styled sci-fi TUI (TTY/color-aware, respects `NO_COLOR` and `--plain`). `skydyve uninstall` prompts a framed confirmation dialogue defaulting to **No** (pass `-y`/`--yes` to skip).
 
 ## User Input Priority & Safety
 
@@ -190,7 +192,11 @@ Settings live in `~/.config/skydyve/settings.json` (defaults applied automatical
   "voiceSilenceSeconds": 1.2,
   "voiceMaxDurationSeconds": 15.0,
   "voiceAutoDispatch": false,
-  "voiceSttCommand": null
+  "voiceSttCommand": null,
+  "voiceTalkBack": true,
+  "voiceTtsCommand": null,
+  "voiceTtsVoice": "en-US-AndrewNeural",
+  "voiceTtsRate": "+0%"
 }
 ```
 
@@ -246,7 +252,12 @@ skydyve voice configure --mode agent --include-audio auto --persist
 skydyve voice configure --no-auto-start --persist
 skydyve voice listen
 skydyve voice start --wake-word skydyve --auto-dispatch
-skydyve voice resolve --transcript "check skydyve status" --intent "verify daemon" --tool status --execute
+skydyve voice resolve --transcript "check skydyve status" --intent "verify daemon" --reply "Skydyve is online and ready." --speak --tool status --execute
+skydyve voice dictate "open disk usage analyzer"
+skydyve voice speak "Disk usage analyzer is ready in the background." --wait
+skydyve voice stop-speaking
+skydyve voice wait --timeout 30
+skydyve voice get-audio --id v-12345678
 skydyve voice command "what did you do"
 skydyve voice stop
 
@@ -298,7 +309,7 @@ Every tool subcommand also accepts `--json '<object>'` and `--json-out`.
 | `system` | Read-only OS state: `processes`, `sessions`, `power`, `network`, `notifications`, `logs`, `mounts`, `all` (bounded, no shell) |
 | `memory` | Per-agent/session/run memory (`summary`/`list`/`set_task`/`clear`), target binding (`target`/`set_target`/`clear_target`), contexts, origin/refocus (`set_origin`/`clear_origin`/`refocus`/`complete_task`) |
 | `browser` | Background Chromium CDP: `status`/`start`/`navigate`/`snapshot`/`dom`/`ax`/`events`/`click`/`fill`/`press`/`scroll`/`text`/`eval`/`tabs`/`stop` |
-| `voice` | Default-on agent-powered voice input, persistent mute/unmute, push-to-talk, acoustic telemetry, `calibrate`, `configure`, `resolve`, safe routing |
+| `voice` | Default-on model-powered voice input, live dictation (`dictate`), talk-back (`speak`/`stop_speaking`), `wait`, `get_audio`, persistent mute/unmute, push-to-talk, telemetry, `calibrate`, `configure`, `resolve` |
 | `windows` | List windows (`w1`, `w2`, ...) with stack/occlusion, bind `target`, or `focus`/`close`/`minimize`/`maximize` (focus gated) |
 | `launch` | Launch an app `below` user windows by default, `hidden` (Xvfb) or `foreground` (explicit); auto-binds target; returns `placement` + `zOrder` |
 | `actions` | List/invoke background-safe D-Bus `org.gtk.Actions` and `org.mpris.MediaPlayer2` controls |
@@ -328,10 +339,11 @@ Every tool subcommand also accepts `--json '<object>'` and `--json-out`.
 ## Uninstall
 
 ```bash
-skydyve uninstall
+skydyve uninstall       # prompts sci-fi TUI confirmation dialogue (defaults to No)
+skydyve uninstall -y    # non-interactive / skip confirmation
 ```
 
-Disables and removes the Skydyve Bridge/HUD GNOME extension and daemon login autostart, removes Skydyve MCP entries, global `SKILL.md` files, `~/.local/bin/skydyve`, `~/.config/environment.d/90-skydyve-a11y.conf`, reverts `gsettings toolkit-accessibility` and `org.a11y.Status.IsEnabled`, stops the daemon, and deletes Skydyve config/data/runtime files (including `restore-token`).
+Disables and removes the Skydyve Bridge/HUD GNOME extension and daemon login autostart, removes the B&W logo icons/desktop entry, removes Skydyve MCP entries, global `SKILL.md` files, `~/.local/bin/skydyve`, `~/.config/environment.d/90-skydyve-a11y.conf`, reverts `gsettings toolkit-accessibility` and `org.a11y.Status.IsEnabled`, stops the daemon, and deletes Skydyve config/data/runtime files (including `restore-token` and `daemon.log`).
 
 ## Troubleshooting
 

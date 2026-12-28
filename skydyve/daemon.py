@@ -11,7 +11,7 @@ from typing import Any
 
 from skydyve.a11y.tree import enable_dbus_a11y_status
 from skydyve.backends import create_backend
-from skydyve.config import PID_PATH, SOCKET_PATH, ensure_dirs, load_settings, set_process_name
+from skydyve.config import PID_PATH, SOCKET_PATH, configure_logging, ensure_dirs, load_settings, set_process_name
 from skydyve.overlay import OverlayService
 from skydyve.protocol import is_daemon_running
 from skydyve.tools import SkydyveEngine
@@ -40,6 +40,7 @@ class SkydyveDaemon:
         self._stop_event = threading.Event()
         self._server: _UnixJSONRPCServer | None = None
         self._overlay: OverlayService | None = None
+        self._log = configure_logging()
 
     def _handle_rpc(self, method: str, params: dict[str, Any]) -> Any:
         if method == "ping":
@@ -51,6 +52,15 @@ class SkydyveDaemon:
             if not isinstance(meta, dict):
                 meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else None
             return self.engine.dispatch(name, args, meta=meta)
+        if method == "register_client":
+            res = self.engine.register_client(params)
+            self._log.info("MCP client connected: %s (id=%s)", res.get("name"), res.get("clientId"))
+            return res
+        if method == "unregister_client":
+            cid = str(params.get("clientId") or "")
+            res = self.engine.unregister_client(cid)
+            self._log.info("MCP client disconnected: id=%s removed=%s", cid, res.get("removed"))
+            return res
         if method == "pair":
             res = self.backend.connect(interactive=True)
             if (
@@ -66,8 +76,11 @@ class SkydyveDaemon:
         if method == "overlay_state":
             return self.engine.overlay_state()
         if method == "overlay_action":
-            return self.engine.overlay_action(str(params.get("action", "")))
+            act = str(params.get("action", ""))
+            self._log.info("HUD action: %s", act)
+            return self.engine.overlay_action(act)
         if method == "shutdown":
+            self._log.info("Shutdown requested over RPC")
             threading.Timer(0.1, self.stop).start()
             return {"stopping": True}
         raise ValueError(f"Unknown RPC method: {method!r}")
@@ -93,12 +106,28 @@ class SkydyveDaemon:
 
     def _start_voice(self) -> bool:
         """Start default-on Voice Mode once the main loop is running."""
+        voice = getattr(self.engine, "voice", None)
+        set_ucb = getattr(voice, "set_utterance_callback", None)
+        if callable(set_ucb):
+            try:
+                set_ucb(
+                    lambda entry: self._log.info(
+                        "Voice utterance captured: id=%s dur=%sms engine=%s transcript=%s",
+                        entry.get("id"),
+                        entry.get("durationMs"),
+                        entry.get("engine"),
+                        (entry.get("transcript") or "<audio-only>")[:80],
+                    )
+                )
+            except Exception:
+                pass
         starter = getattr(self.engine, "start_voice_if_enabled", None)
         if callable(starter):
             try:
-                starter()
-            except Exception:
-                pass
+                res = starter()
+                self._log.info("Voice startup: state=%s mode=%s listening=%s", res.get("state"), res.get("mode"), res.get("listening"))
+            except Exception as exc:
+                self._log.warning("Voice startup failed: %s", exc)
         return False  # run once in GLib.idle_add
 
     def _start_overlay(self) -> None:
@@ -109,8 +138,10 @@ class SkydyveDaemon:
             if callable(setter):
                 setter(overlay.publish)
             self._overlay = overlay
-            overlay.start()
-        except Exception:
+            ok = overlay.start()
+            self._log.info("Overlay D-Bus service started: ok=%s", ok)
+        except Exception as exc:
+            self._log.warning("Overlay D-Bus service failed: %s", exc)
             self._overlay = None
 
     def serve_forever(self) -> None:
@@ -120,6 +151,8 @@ class SkydyveDaemon:
             return
         set_process_name(with_glib=True)
         ensure_dirs()
+        self._log = configure_logging()
+        self._log.info("Skydyve daemon starting (pid=%d socket=%s)", os.getpid(), SOCKET_PATH)
         settings = load_settings()
         if settings.get("autoEnableA11y", True):
             enable_dbus_a11y_status(enable=True)
@@ -156,6 +189,7 @@ class SkydyveDaemon:
                         result = daemon_ref._handle_rpc(method, params)
                         resp = {"id": req_id, "result": result}
                     except Exception as exc:
+                        daemon_ref._log.exception("RPC error in %s: %s", req_id, exc)
                         resp = {
                             "id": req_id,
                             "error": {"code": -32000, "message": str(exc)},
@@ -191,6 +225,7 @@ class SkydyveDaemon:
                 self._start_voice()
                 self._stop_event.wait()
         finally:
+            self._log.info("Skydyve daemon stopping")
             if self._overlay is not None:
                 try:
                     self._overlay.stop()

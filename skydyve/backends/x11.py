@@ -296,7 +296,7 @@ class X11Backend(DesktopBackend):
     ) -> bool:
         try:
             subprocess.Popen(
-                ["notify-send", "-u", "critical", "Skydyve — Action Required", message],
+                ["notify-send", "-i", "skydyve", "-u", "critical", "Skydyve — Action Required", message],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )

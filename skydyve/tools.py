@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import configparser
+import json
 import os
 import shlex
 import shutil
@@ -846,6 +847,11 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "unmute",
                         "push_to_talk",
                         "poll",
+                        "wait",
+                        "get_audio",
+                        "dictate",
+                        "speak",
+                        "stop_speaking",
                         "command",
                         "calibrate",
                         "configure",
@@ -853,19 +859,31 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     ],
                     "default": "status",
                 },
-                "text": {"type": "string", "description": "Spoken phrase for action='command'."},
+                "text": {"type": "string", "description": "Spoken phrase for 'command', dictation text for 'dictate', or talk-back text for 'speak'."},
                 "mode": {"type": "string", "enum": ["agent", "hybrid", "local"]},
                 "duration": {"type": "number", "default": 2.0},
                 "apply": {"type": "boolean", "default": True},
                 "persist": {"type": "boolean", "default": False},
                 "sttCommand": {"type": ["string", "null"]},
                 "sttUrl": {"type": ["string", "null"]},
+                "talkBack": {"type": "boolean", "description": "Enable/disable automatic spoken talk-back on voice resolve."},
+                "ttsCommand": {"type": ["string", "null"], "description": "Custom TTS command template ({text} or stdin)."},
+                "ttsVoice": {"type": ["string", "null"], "description": "Neural TTS voice name (e.g. en-US-AndrewNeural)."},
+                "ttsRate": {"type": ["string", "null"], "description": "TTS speaking rate (e.g. +0%, +10%)."},
+                "audioPath": {"type": "string", "description": "Optional model-generated audio file path for action='speak'."},
+                "audioBase64": {"type": "string", "description": "Optional base64-encoded model audio for action='speak'."},
+                "voice": {"type": "string", "description": "Override TTS voice for action='speak'."},
+                "rate": {"type": "string", "description": "Override TTS rate for action='speak'."},
+                "wait": {"type": "boolean", "default": False, "description": "Wait for playback to finish in action='speak'."},
+                "speak": {"type": "boolean", "description": "Speak reply aloud during action='resolve'."},
+                "final": {"type": "boolean", "default": True, "description": "Whether action='dictate' text is final or live interim."},
                 "includeAudio": {"type": "string", "enum": ["auto", "always", "never"]},
                 "reminderEnabled": {"type": "boolean"},
                 "autoStart": {"type": "boolean", "description": "Persist default-on Voice Mode startup for action='configure'."},
-                "id": {"type": "string", "description": "Utterance id for action='resolve'."},
+                "id": {"type": "string", "description": "Utterance id for action='resolve', 'get_audio', or 'dictate'."},
                 "transcript": {"type": "string", "description": "Agent transcript for action='resolve'."},
                 "intent": {"type": "string", "description": "Agent-inferred intent for action='resolve'."},
+                "reply": {"type": "string", "description": "Model reply displayed in the HUD dialogue bay and spoken aloud for action='resolve'."},
                 "tool": {"type": "string", "description": "Optional Skydyve tool to execute in action='resolve'."},
                 "args": {"type": "object", "description": "Optional tool arguments for action='resolve'."},
                 "timeout": {"type": "number", "default": 8.0},
@@ -959,6 +977,8 @@ class SkydyveEngine:
         self._overlay_notifier: Any = None
         self._greeting_seq: str = uuid.uuid4().hex
         self._greeting_dismissed: bool = False
+        self._clients_lock = threading.RLock()
+        self._connected_clients: dict[str, dict[str, Any]] = {}
         self.voice = (
             voice
             if voice is not None
@@ -966,12 +986,19 @@ class SkydyveEngine:
                 dispatcher=self.dispatch,
                 memory=self.memory,
                 state_callback=self._notify_overlay,
+                client_info_provider=self._client_info_summary,
             )
         )
         set_cb = getattr(self.voice, "set_state_callback", None)
         if callable(set_cb):
             try:
                 set_cb(self._notify_overlay)
+            except Exception:
+                pass
+        set_cip = getattr(self.voice, "set_client_info_provider", None)
+        if callable(set_cip):
+            try:
+                set_cip(self._client_info_summary)
             except Exception:
                 pass
         if user_guard is None:
@@ -1041,6 +1068,50 @@ class SkydyveEngine:
             except Exception:
                 pass
 
+    def register_client(self, info: dict[str, Any] | None) -> dict[str, Any]:
+        """Track a live connected MCP model client so Voice Mode & HUD show real linkage."""
+        data = info if isinstance(info, dict) else {}
+        client_id = str(data.get("clientId") or f"mcp-{uuid.uuid4().hex[:8]}").strip()
+        name = str(data.get("name") or "mcp-client").strip()
+        entry = {
+            "clientId": client_id,
+            "name": name,
+            "version": str(data.get("version") or ""),
+            "protocolVersion": str(data.get("protocolVersion") or "2024-11-05"),
+            "supportsSampling": bool(data.get("supportsSampling", False)),
+            "supportsAudio": bool(data.get("supportsAudio", str(data.get("protocolVersion") or "") >= "2025-03-26")),
+            "connectedAt": time.time(),
+            "lastSeenAt": time.time(),
+        }
+        with self._clients_lock:
+            self._connected_clients[client_id] = entry
+        self._notify_overlay()
+        return {**entry, **self._client_info_summary()}
+
+    def unregister_client(self, client_id: str) -> dict[str, Any]:
+        """Remove a disconnected MCP model client."""
+        cid = str(client_id or "").strip()
+        removed = False
+        with self._clients_lock:
+            removed = self._connected_clients.pop(cid, None) is not None
+        self._notify_overlay()
+        return {"ok": True, "removed": removed, "clientId": cid, **self._client_info_summary()}
+
+    def _client_info_summary(self) -> dict[str, Any]:
+        lock = getattr(self, "_clients_lock", None)
+        mapping = getattr(self, "_connected_clients", None)
+        if lock is None or not isinstance(mapping, dict):
+            return {"modelConnected": False, "connectedModels": [], "primaryModel": None}
+        with lock:
+            clients = list(mapping.values())
+        clients.sort(key=lambda c: float(c.get("lastSeenAt") or 0.0), reverse=True)
+        names = [str(c.get("name") or "mcp-client") for c in clients]
+        return {
+            "modelConnected": bool(clients),
+            "connectedModels": names,
+            "primaryModel": names[0] if names else None,
+        }
+
     # ------------------------------------------------------------------ overlay HUD
     def set_overlay_notifier(self, callback: Any) -> None:
         """Register a callback invoked when HUD-visible state changes."""
@@ -1099,6 +1170,23 @@ class SkydyveEngine:
         last_heard = v.get("lastHeard") if isinstance(v.get("lastHeard"), dict) else {}
         overlay_enabled = bool(self.settings.get("voiceOverlayEnabled", True))
         greeting_enabled = bool(self.settings.get("voiceGreetingEnabled", True))
+        cinfo = self._client_info_summary()
+        tts_info = v.get("tts") if isinstance(v.get("tts"), dict) else {}
+        raw_dialogue = v.get("dialogue") if isinstance(v.get("dialogue"), list) else []
+        trimmed_dialogue = [
+            {
+                "id": str(d.get("id") or ""),
+                "role": "skydyve" if d.get("role") == "skydyve" else "user",
+                "text": str(d.get("text") or ""),
+                "model": str(d.get("model") or ""),
+                "live": bool(d.get("live", False)),
+                "speaking": bool(d.get("speaking", False)),
+            }
+            for d in raw_dialogue[-6:]
+            if isinstance(d, dict) and str(d.get("text") or "").strip()
+        ]
+        user_dictation = str(v.get("lastUserText") or last_heard.get("transcript") or "")
+        skydyve_reply = str(v.get("lastReply") or last_heard.get("reply") or "")
         return {
             "online": True,
             "overlayEnabled": overlay_enabled,
@@ -1109,10 +1197,15 @@ class SkydyveEngine:
             "greetingLines": list(GREETING_LINES),
             "voiceState": str(v.get("state") or "offline"),
             "voiceListening": bool(v.get("listening")),
+            "voiceSpeaking": bool(v.get("speaking", False)),
+            "talkBackEnabled": bool(v.get("talkBack", self.settings.get("voiceTalkBack", True))),
+            "ttsEngine": str(v.get("lastTtsEngine") or tts_info.get("active") or ""),
             "voiceAvailable": bool(v.get("available")),
             "voiceAutoStart": bool(v.get("autoStart", self.settings.get("voiceAutoStart", True))),
             "voiceMode": str(v.get("mode") or "agent"),
             "voicePoweredBy": str(v.get("poweredBy") or "model"),
+            "modelConnected": bool(cinfo.get("modelConnected", False)),
+            "connectedModel": str(cinfo.get("primaryModel") or ""),
             "voiceInbox": int(v.get("inboxCount") or 0),
             "voiceLevel": float(v.get("level") or 0.0),
             "voiceError": str(v.get("lastError") or ""),
@@ -1127,6 +1220,10 @@ class SkydyveEngine:
             "targetApp": str(target.get("app") or ""),
             "lastTranscript": str(last_heard.get("transcript") or ""),
             "lastIntent": str(last_heard.get("intent") or ""),
+            "lastReply": skydyve_reply,
+            "userDictation": user_dictation,
+            "skydyveReply": skydyve_reply,
+            "dialogueJson": json.dumps(trimmed_dialogue, separators=(",", ":")),
             "historyCount": int(mem.get("historyCount") or 0),
             "backgroundInput": "ATSPI/CDP/XSEND",
             "backgroundSafe": True,
@@ -1220,7 +1317,7 @@ class SkydyveEngine:
             return False
         if name == "windows" and str(params.get("action") or "list").lower() in ("list", "target"):
             return False
-        if name == "voice" and str(params.get("action") or "status").lower() in ("status", "poll"):
+        if name == "voice" and str(params.get("action") or "status").lower() in ("status", "poll", "wait", "get_audio"):
             return False
         if name == "browser" and str(params.get("action") or "status").lower() in (
             "status",
@@ -4533,6 +4630,20 @@ class SkydyveEngine:
                         entry["hiddenWorkspace"] = bool(getattr(ew, "hidden_workspace", False))
                         if tab is not None:
                             entry["cdpTab"] = {"id": tab.get("id"), "title": tab.get("title"), "url": tab.get("url")}
+            try:
+                polled = self.voice.poll(limit=1, clear=False, include_audio="never")
+                count = int(polled.get("count") or 0) + int(polled.get("remaining") or 0)
+                if count > 0 and polled.get("items"):
+                    latest = polled["items"][-1]
+                    snap["pendingVoice"] = {
+                        "count": max(count, len(polled["items"])),
+                        "latestId": latest.get("id"),
+                        "latestAudioPath": latest.get("audioPath"),
+                        "latestDurationMs": latest.get("durationMs"),
+                        "awaitingModel": latest.get("transcript") is None,
+                    }
+            except Exception:
+                pass
         return snap
 
     def _tool_system(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -4960,6 +5071,35 @@ class SkydyveEngine:
                 clear=bool(args.get("clear", True)),
                 include_audio=args.get("includeAudio"),
             )
+        if action == "wait":
+            return self.voice.wait(
+                timeout=float(args.get("timeout", 30.0)),
+                clear=bool(args.get("clear", True)),
+                include_audio=args.get("includeAudio"),
+            )
+        if action == "get_audio":
+            return self.voice.get_audio(
+                utterance_id=args.get("id"),
+                include_audio=args.get("includeAudio", "always"),
+            )
+        if action == "dictate":
+            return self.voice.dictate(
+                str(args.get("text") or ""),
+                utterance_id=args.get("id"),
+                final=bool(args.get("final", True)),
+            )
+        if action == "speak":
+            return self.voice.speak(
+                str(args.get("text") or ""),
+                audio_path=args.get("audioPath"),
+                audio_base64=args.get("audioBase64"),
+                voice=args.get("voice") or args.get("ttsVoice"),
+                rate=args.get("rate") or args.get("ttsRate"),
+                wait=bool(args.get("wait", False)),
+                utterance_id=args.get("id"),
+            )
+        if action == "stop_speaking":
+            return self.voice.stop_speaking()
         if action == "command":
             return self.voice.command(
                 str(args.get("text") or ""),
@@ -4990,12 +5130,22 @@ class SkydyveEngine:
                 cfg_kwargs["stt_command"] = args["sttCommand"]
             if "sttUrl" in args:
                 cfg_kwargs["stt_url"] = args["sttUrl"]
+            if "talkBack" in args:
+                cfg_kwargs["talk_back"] = args["talkBack"]
+            if "ttsCommand" in args:
+                cfg_kwargs["tts_command"] = args["ttsCommand"]
+            if "ttsVoice" in args:
+                cfg_kwargs["tts_voice"] = args["ttsVoice"]
+            if "ttsRate" in args:
+                cfg_kwargs["tts_rate"] = args["ttsRate"]
             return self.voice.configure(**cfg_kwargs)
         if action == "resolve":
             return self.voice.resolve(
                 utterance_id=args.get("id"),
                 transcript=args.get("transcript"),
                 intent=args.get("intent"),
+                reply=args.get("reply"),
+                speak=args.get("speak"),
                 tool=args.get("tool"),
                 args=args.get("args"),
                 execute=bool(args.get("execute", False)),

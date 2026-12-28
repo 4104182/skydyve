@@ -482,29 +482,32 @@ class TestVoice(unittest.TestCase):
 
     def test_voice_manager_listen_audio_only_poll_and_command(self) -> None:
         dispatched: list[tuple[str, dict]] = []
-        vm = VoiceManager(
-            dispatcher=lambda t, a: (dispatched.append((t, a)), {"ok": True})[1],
-            recorder_fn=lambda **_: {
-                "ok": True,
-                "speechDetected": True,
-                "audioPath": "/tmp/v.wav",
-                "durationMs": 900,
-            },
-            transcribe_fn=lambda p, **_: {"engine": "audio-only", "transcript": None, "audioPath": p},
-            which=lambda b: "/usr/bin/pw-record" if b == "pw-record" else None,
-        )
-        res = vm.listen(timeout=1.0)
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["engine"], "audio-only")
-        self.assertEqual(res["audioPath"], "/tmp/v.wav")
+        with tempfile.TemporaryDirectory() as tmp:
+            wav_path = str(Path(tmp) / "v.wav")
+            Path(wav_path).write_bytes(b"RIFFtest")
+            vm = VoiceManager(
+                dispatcher=lambda t, a: (dispatched.append((t, a)), {"ok": True})[1],
+                recorder_fn=lambda **_: {
+                    "ok": True,
+                    "speechDetected": True,
+                    "audioPath": wav_path,
+                    "durationMs": 900,
+                },
+                transcribe_fn=lambda p, **_: {"engine": "audio-only", "transcript": None, "audioPath": p},
+                which=lambda b: "/usr/bin/pw-record" if b == "pw-record" else None,
+            )
+            res = vm.listen(timeout=1.0)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["engine"], "audio-only")
+            self.assertEqual(res["audioPath"], wav_path)
 
-        polled = vm.poll(clear=True)
-        self.assertEqual(polled["count"], 1)
-        self.assertEqual(vm.poll(clear=False)["count"], 0)
+            polled = vm.poll(clear=True)
+            self.assertEqual(polled["count"], 1)
+            self.assertEqual(vm.poll(clear=False)["count"], 0)
 
-        cmd_res = vm.command("next track", execute=True)
-        self.assertTrue(cmd_res["executed"])
-        self.assertEqual(dispatched[-1], ("actions", {"action": "mpris", "mprisAction": "next"}))
+            cmd_res = vm.command("next track", execute=True)
+            self.assertTrue(cmd_res["executed"])
+            self.assertEqual(dispatched[-1], ("actions", {"action": "mpris", "mprisAction": "next"}))
 
     def test_cli_parsers_for_memory_history_browser_voice(self) -> None:
         parser = _build_parser()

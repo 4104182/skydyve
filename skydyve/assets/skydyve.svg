@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="t0" x1="128" y1="24" x2="218" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#d4d4d4"/>
+    </linearGradient>
+    <linearGradient id="t1" x1="218" y1="76" x2="128" y2="180" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#b8b8b8"/>
+      <stop offset="100%" stop-color="#888888"/>
+    </linearGradient>
+    <linearGradient id="t2" x1="218" y1="180" x2="128" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#484848"/>
+      <stop offset="100%" stop-color="#1c1c1c"/>
+    </linearGradient>
+    <linearGradient id="t3" x1="128" y1="232" x2="38" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#242424"/>
+      <stop offset="100%" stop-color="#0a0a0a"/>
+    </linearGradient>
+    <linearGradient id="t4" x1="38" y1="180" x2="128" y2="76" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7a7a7a"/>
+      <stop offset="100%" stop-color="#4a4a4a"/>
+    </linearGradient>
+    <linearGradient id="t5" x1="38" y1="76" x2="128" y2="128" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e8e8e8"/>
+      <stop offset="100%" stop-color="#bcbcbc"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Point-top hexagon formed by 6 distinct equilateral triangles (pure B&W monochrome) -->
+  <g stroke="#000000" stroke-width="5" stroke-linejoin="round">
+    <polygon id="facet-0" points="128,24 218,76 128,128" fill="url(#t0)"/>
+    <polygon id="facet-1" points="218,76 218,180 128,128" fill="url(#t1)"/>
+    <polygon id="facet-2" points="218,180 128,232 128,128" fill="url(#t2)"/>
+    <polygon id="facet-3" points="128,232 38,180 128,128" fill="url(#t3)"/>
+    <polygon id="facet-4" points="38,180 38,76 128,128" fill="url(#t4)"/>
+    <polygon id="facet-5" points="38,76 128,24 128,128" fill="url(#t5)"/>
+  </g>
+
+  <!-- Crisp outer white border & monochrome center nexus -->
+  <polygon points="128,24 218,76 218,180 128,232 38,180 38,76"
+           fill="none" stroke="#ffffff" stroke-opacity="0.90" stroke-width="3.5" stroke-linejoin="round"/>
+  <circle cx="128" cy="128" r="10" fill="#000000"/>
+  <circle cx="128" cy="128" r="5.5" fill="#ffffff"/>
+</svg>

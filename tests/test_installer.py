@@ -542,6 +542,65 @@ class TestInstaller(unittest.TestCase):
             self.assertTrue((piped_home / ".local" / "bin" / "skydyve").is_file())
             self.assertTrue((piped_home / ".agents" / "skills" / "skydyve" / "SKILL.md").is_file())
 
+    def test_bw_hex_logo_and_desktop_install_uninstall(self) -> None:
+        import re
+        from skydyve.installer import install_logo_and_desktop, logo_source_path, uninstall_logo_and_desktop
+
+        svg_text = logo_source_path().read_text(encoding="utf-8")
+        # 6 triangular facets inside the SVG group
+        facets = re.findall(r'<polygon id="facet-\d+"', svg_text)
+        self.assertEqual(len(facets), 6)
+        # Pure B&W monochrome check: every hex color must have R == G == B
+        for hx in re.findall(r"#([0-9a-fA-F]{6})", svg_text):
+            self.assertEqual(hx[0:2].lower(), hx[2:4].lower(), f"non-monochrome color #{hx}")
+            self.assertEqual(hx[2:4].lower(), hx[4:6].lower(), f"non-monochrome color #{hx}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            res = install_logo_and_desktop(
+                home_dir=home,
+                launcher_path=home / ".local" / "bin" / "skydyve",
+                which=lambda _n: None,
+            )
+            self.assertTrue(res["installed"])
+            self.assertTrue(Path(res["svgPath"]).is_file())
+            self.assertTrue(Path(res["desktopPath"]).is_file())
+            self.assertIn("Icon=skydyve", Path(res["desktopPath"]).read_text(encoding="utf-8"))
+            rm = uninstall_logo_and_desktop(home_dir=home)
+            self.assertTrue(len(rm["removed"]) >= 2)
+            self.assertFalse(Path(res["desktopPath"]).exists())
+
+    def test_rotating_daemon_log_identifies_skydyve_pid(self) -> None:
+        from skydyve.config import configure_logging
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = Path(tmp) / "daemon.log"
+            logger = configure_logging(log_file)
+            logger.info("daemon online probe")
+            for h in list(logger.handlers):
+                h.flush()
+            text = log_file.read_text(encoding="utf-8")
+            self.assertIn("[Skydyve pid=", text)
+            self.assertIn("daemon online probe", text)
+
+    def test_tui_install_and_uninstall_confirmation(self) -> None:
+        import io
+        from skydyve.tui import InstallTUI, UninstallTUI
+
+        out = io.StringIO()
+        inst = InstallTUI(stream=out)
+        inst.update("deps", "done", "ready")
+        inst.render_summary({"launcher": "/tmp/skydyve", "configuredAgents": ["gemini"]})
+        self.assertIn("SKYDYVE", out.getvalue())
+
+        # Empty / 'n' cancels; 'y' confirms.
+        u_out = io.StringIO()
+        ui_no = UninstallTUI(stream=u_out)
+        self.assertFalse(ui_no.confirm(in_stream=io.StringIO("\n")))
+        ui_yes = UninstallTUI(stream=u_out)
+        self.assertTrue(ui_yes.confirm(in_stream=io.StringIO("y\n")))
+        self.assertIn("UNINSTALL", u_out.getvalue())
+
     def test_install_launcher_executable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = Path(tmp) / "bin"

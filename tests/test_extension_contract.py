@@ -36,7 +36,7 @@ class TestExtensionContract(unittest.TestCase):
             self.assertIn(v, versions)
         self.assertEqual(self.metadata["session-modes"], ["user"])
         self.assertTrue(self.metadata["description"])
-        self.assertEqual(self.metadata["version"], 1)
+        self.assertGreaterEqual(int(self.metadata["version"]), 2)
 
     def test_dbus_interface_surface_present(self) -> None:
         for method in (
@@ -54,6 +54,9 @@ class TestExtensionContract(unittest.TestCase):
             self.assertIn(f'<signal name="{signal}"', self.js)
         self.assertIn('interface name="org.skydyve.Shell"', self.js)
         self.assertIn("Gio.DBusExportedObject.wrapJSObject", self.js)
+        self.assertIn("Gio.bus_own_name", self.js)
+        self.assertIn("Gio.bus_unown_name", self.js)
+        self.assertIn("'org.skydyve.Shell'", self.js)
         self.assertIn("export default class SkydyveBridgeExtension extends Extension", self.js)
         # TTL clamping and id validation guard rails
         self.assertIn("MAX_TTL_MS = 5000", self.js)
@@ -67,14 +70,33 @@ class TestExtensionContract(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.skipTest("node not installed")
-        proc = subprocess.run(
-            [node, "--input-type=module", "--check"],
-            input=self.js,
-            capture_output=True,
-            text=True,
-            timeout=10,
+        for fname in ("extension.js", "hud_core.js", "overlay.js"):
+            src = (self.ext_dir / fname).read_text(encoding="utf-8")
+            proc = subprocess.run(
+                [node, "--input-type=module", "--check"],
+                input=src,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 0, f"{fname}: {proc.stderr}")
+
+    def test_gjs_module_check_if_available(self) -> None:
+        gjs = shutil.which("gjs")
+        if not gjs:
+            self.skipTest("gjs not installed")
+        hud_core_uri = (self.ext_dir / "hud_core.js").resolve().as_uri()
+        script = (
+            f"import * as H from '{hud_core_uri}';\n"
+            "if (H.HUD_WIDTH !== 456 || H.STEM_WIDTH !== 192 || H.BAY_WIDTH !== 232) throw new Error('dims');\n"
+            "print('gjs-hud-core-ok');\n"
         )
+        with tempfile.NamedTemporaryFile("w", suffix=".mjs", delete=True) as f:
+            f.write(script)
+            f.flush()
+            proc = subprocess.run([gjs, "-m", f.name], capture_output=True, text=True, timeout=10)
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("gjs-hud-core-ok", proc.stdout)
 
     def test_installer_copies_and_enables_extension(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -150,6 +150,33 @@ EOF
     esac
   }
 
+  # Sci-fi TUI styling (TTY/color aware; respects NO_COLOR and non-TTY output)
+  local USE_COLOR=0
+  if [[ -z "${NO_COLOR:-}" && -t 2 ]]; then
+    USE_COLOR=1
+  fi
+  local C_RESET="" C_CYAN="" C_GREEN="" C_AMBER="" C_RED="" C_DIM="" C_BOLD=""
+  if [[ "$USE_COLOR" -eq 1 ]]; then
+    C_RESET=$'\033[0m'
+    C_CYAN=$'\033[38;5;51m'
+    C_GREEN=$'\033[38;5;49m'
+    C_AMBER=$'\033[38;5;221m'
+    C_RED=$'\033[38;5;203m'
+    C_DIM=$'\033[38;5;244m'
+    C_BOLD=$'\033[1m'
+  fi
+
+  tui_step() { printf '%s▸%s %s\n' "$C_CYAN" "$C_RESET" "$1" >&2; }
+  tui_ok()   { printf '%s✔%s %s\n' "$C_GREEN" "$C_RESET" "$1" >&2; }
+  tui_err()  { printf '%s✖%s %s\n' "$C_RED" "$C_RESET" "$1" >&2; }
+
+  tui_banner() {
+    printf '%s┌────────────────────────────────────────────────────────────────┐%s\n' "$C_CYAN" "$C_RESET" >&2
+    printf '%s│%s  %s⬡ SKYDYVE // ONE-LINE INSTALLER%s                               %s│%s\n' "$C_CYAN" "$C_RESET" "$C_BOLD$C_CYAN" "$C_RESET" "$C_CYAN" "$C_RESET" >&2
+    printf '%s│%s  %sUniversal Linux Desktop Agent · Voice HUD · MCP Server%s       %s│%s\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET" >&2
+    printf '%s└────────────────────────────────────────────────────────────────┘%s\n' "$C_CYAN" "$C_RESET" >&2
+  }
+
   confirm_install() {
     if [[ "$YES" -eq 1 || "$NON_INTERACTIVE" -eq 1 ]]; then
       return 0
@@ -157,23 +184,23 @@ EOF
     if [[ ! -r /dev/tty ]]; then
       return 0
     fi
-    cat >&2 <<'EOF'
-Skydyve setup will:
-  1. Check and install only missing Linux desktop dependencies (+ optional OCR & Xvfb/Openbox workspace)
-  2. Install ~/.local/bin/skydyve, global SKILL.md files, and /dev/uinput uaccess rule
-  3. Register `skydyve mcp` in detected local AI agents
-  4. Enable silent session accessibility (never launches an audio screen reader)
-  5. Install the Skydyve Bridge GNOME Shell extension (log out/in once to activate)
-EOF
+    tui_banner
+    printf '%s┌─ INSTALLATION PLAN ────────────────────────────────────────────┐%s\n' "$C_DIM" "$C_RESET" >&2
+    printf '%s│%s  %s1.%s Check & install only missing Linux deps (+ OCR & Xvfb)    %s│%s\n' "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" >&2
+    printf '%s│%s  %s2.%s Install ~/.local/bin/skydyve, B&W logo, SKILL.md & uinput %s│%s\n' "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" >&2
+    printf '%s│%s  %s3.%s Register `skydyve mcp` in detected local AI agents        %s│%s\n' "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" >&2
+    printf '%s│%s  %s4.%s Enable silent session accessibility (no audio reader)     %s│%s\n' "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" >&2
+    printf '%s│%s  %s5.%s Install Skydyve Bridge + sculpted Voice HUD extension     %s│%s\n' "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" >&2
+    printf '%s└────────────────────────────────────────────────────────────────┘%s\n' "$C_DIM" "$C_RESET" >&2
     local reply=""
-    printf 'Proceed with Skydyve installation? [Y/n] ' >/dev/tty
+    printf '%s▸ Proceed with Skydyve installation?%s %s[Y/n]%s ' "$C_BOLD$C_AMBER" "$C_RESET" "$C_DIM" "$C_RESET" >/dev/tty
     IFS= read -r reply </dev/tty || true
     case "${reply:-Y}" in
       [Yy]|[Yy][Ee][Ss]|"")
         return 0
         ;;
       *)
-        echo "skydyve installer: cancelled." >&2
+        tui_err "Skydyve installation cancelled."
         exit 0
         ;;
     esac
@@ -237,17 +264,17 @@ EOF
     mkdir -p "$(dirname "$INSTALL_DIR")"
     if command -v git >/dev/null 2>&1 || bootstrap_pkg git; then
       if [[ -d "$INSTALL_DIR/.git" ]]; then
-        echo "skydyve installer: updating existing checkout in $INSTALL_DIR..."
+        tui_step "Updating existing checkout in $INSTALL_DIR..."
         git -C "$INSTALL_DIR" fetch --depth 1 origin "$REF"
         git -C "$INSTALL_DIR" checkout -f FETCH_HEAD
       else
-        echo "skydyve installer: cloning $REPO_URL ($REF) into $INSTALL_DIR..."
+        tui_step "Cloning $REPO_URL ($REF) into $INSTALL_DIR..."
         git clone --depth 1 --branch "$REF" "$REPO_URL" "$INSTALL_DIR"
       fi
     elif command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
       fetch_tarball
     else
-      echo "skydyve installer: git (or curl + tar) is required to download Skydyve." >&2
+      tui_err "git (or curl + tar) is required to download Skydyve."
       exit 1
     fi
     APP_DIR="$INSTALL_DIR"
@@ -255,14 +282,18 @@ EOF
 
   bootstrap_pkg python3
 
-  echo "skydyve installer: running Skydyve setup from $APP_DIR..."
+  tui_step "Running Skydyve setup from $APP_DIR..."
   PYTHONPATH="$APP_DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m skydyve install "${PASS_ARGS[@]}"
 
   ensure_local_bin_on_path
+  tui_ok "Setup complete."
 
-  echo ""
-  echo "Skydyve installed at: $HOME/.local/bin/skydyve"
-  echo "Verify anytime with: skydyve status"
+    echo ""
+    printf '%s┌─ SKYDYVE // INSTALLED ─────────────────────────────────────────┐%s\n' "$C_GREEN" "$C_RESET" >&2
+    printf '%s│%s  %s✔%s Binary  : %s\n' "$C_GREEN" "$C_RESET" "$C_GREEN" "$C_RESET" "$HOME/.local/bin/skydyve" >&2
+    printf '%s│%s  %s✔%s Verify  : skydyve status  |  skydyve hud state\n' "$C_GREEN" "$C_RESET" "$C_GREEN" "$C_RESET" >&2
+    printf '%s│%s  %s✔%s Log     : %s\n' "$C_GREEN" "$C_RESET" "$C_GREEN" "$C_RESET" "${XDG_DATA_HOME:-$HOME/.local/share}/skydyve/daemon.log" >&2
+    printf '%s└────────────────────────────────────────────────────────────────┘%s\n' "$C_GREEN" "$C_RESET" >&2
 }
 
 main "$@"

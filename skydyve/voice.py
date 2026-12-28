@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
@@ -10,6 +11,7 @@ import shlex
 import shutil
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -30,8 +32,11 @@ CHUNK_MS = 100
 CHUNK_BYTES = int(SAMPLE_RATE * SAMPLE_WIDTH * CHANNELS * (CHUNK_MS / 1000.0))  # 3200 bytes
 MAX_SAVED_CLIPS = 20
 MAX_INBOX_ITEMS = 50
+MAX_DIALOGUE_ITEMS = 12
 VALID_VOICE_MODES = ("agent", "hybrid", "local")
 VALID_INCLUDE_AUDIO = ("auto", "always", "never")
+DEFAULT_TTS_VOICE = "en-US-AndrewNeural"
+DEFAULT_TTS_RATE = "+0%"
 _UNSET = object()
 
 
@@ -87,6 +92,355 @@ def detect_audio_recorder(which: Callable[[str], str | None] = shutil.which) -> 
         if which(candidate):
             return candidate
     return None
+
+
+def detect_audio_player(which: Callable[[str], str | None] = shutil.which) -> str | None:
+    """Detect the best available audio playback CLI."""
+    for candidate in ("pw-play", "paplay", "ffplay", "aplay"):
+        if which(candidate):
+            return candidate
+    return None
+
+
+def _which_binary(name: str, which: Callable[[str], str | None] = shutil.which) -> str | None:
+    """Resolve a CLI binary, also checking ~/.local/bin when using default shutil.which."""
+    found = which(name)
+    if found:
+        return found
+    if which is shutil.which:
+        local_bin = Path.home() / ".local" / "bin" / name
+        if local_bin.is_file() and os.access(local_bin, os.X_OK):
+            return str(local_bin)
+    return None
+
+
+def detect_tts_backends(
+    which: Callable[[str], str | None] = shutil.which,
+    *,
+    tts_command: str | None = None,
+) -> dict[str, Any]:
+    """Detect available TTS talk-back engines (custom -> edge-tts -> offline local fallbacks)."""
+    env_cmd = tts_command or os.environ.get("SKYDYVE_TTS_CMD")
+    available: list[str] = []
+    if env_cmd:
+        available.append("custom")
+    for binary in ("edge-tts", "piper", "espeak-ng", "espeak", "spd-say", "festival", "flite"):
+        if _which_binary(binary, which):
+            available.append(binary)
+    player = detect_audio_player(which=which)
+    return {
+        "active": available[0] if available else None,
+        "available": available,
+        "player": player,
+        "hasTts": bool(available),
+    }
+
+
+def _play_audio_file(
+    path: Path,
+    *,
+    which: Callable[[str], str | None] = shutil.which,
+    stop_event: threading.Event | None = None,
+    process_cb: Callable[[subprocess.Popen[Any] | None], None] | None = None,
+) -> tuple[bool, str | None]:
+    """Play an audio file via ffplay/pw-play/paplay/aplay respecting stop_event."""
+    ext = path.suffix.lower()
+    candidates: tuple[str, ...]
+    if ext in (".mp3", ".ogg", ".opus", ".webm", ".m4a", ".aac"):
+        candidates = ("ffplay", "pw-play", "paplay", "mpv")
+    else:
+        candidates = ("pw-play", "paplay", "ffplay", "aplay")
+    chosen = next((c for c in candidates if which(c)), None)
+    if not chosen:
+        return False, "No audio player found (tried pw-play, paplay, ffplay, aplay)."
+    if chosen == "ffplay":
+        argv = [chosen, "-nodisp", "-autoexit", "-loglevel", "quiet", str(path)]
+    elif chosen == "mpv":
+        argv = [chosen, "--no-video", "--really-quiet", str(path)]
+    elif chosen == "aplay":
+        argv = [chosen, "-q", str(path)]
+    else:
+        argv = [chosen, str(path)]
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if process_cb is not None:
+            process_cb(proc)
+        while proc.poll() is None:
+            if stop_event is not None and stop_event.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                return False, "Speech stopped."
+            time.sleep(0.05)
+        if proc.returncode != 0:
+            return False, f"{chosen} exited with status {proc.returncode}."
+        return True, None
+    except Exception as exc:
+        return False, str(exc)
+    finally:
+        if process_cb is not None:
+            process_cb(None)
+
+
+def _run_tts_process(
+    argv: list[str],
+    *,
+    input_bytes: bytes | None = None,
+    timeout: float = 30.0,
+    stop_event: threading.Event | None = None,
+    process_cb: Callable[[subprocess.Popen[Any] | None], None] | None = None,
+) -> tuple[bool, str | None]:
+    """Run a TTS command while watching stop_event and timing out cleanly."""
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        if process_cb is not None:
+            process_cb(proc)
+        if input_bytes is not None and proc.stdin is not None:
+            try:
+                proc.stdin.write(input_bytes)
+                proc.stdin.close()
+            except OSError:
+                pass
+        deadline = time.monotonic() + max(1.0, timeout)
+        while proc.poll() is None:
+            if stop_event is not None and stop_event.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                return False, "Speech stopped."
+            if time.monotonic() >= deadline:
+                proc.kill()
+                proc.wait(timeout=1.0)
+                return False, f"TTS command timed out: {argv[0]}"
+            time.sleep(0.05)
+        if proc.returncode != 0:
+            stderr_txt = ""
+            try:
+                if proc.stderr is not None:
+                    stderr_txt = proc.stderr.read().decode("utf-8", errors="replace").strip()
+            except Exception:
+                pass
+            return False, stderr_txt or f"{argv[0]} exited with status {proc.returncode}."
+        return True, None
+    except Exception as exc:
+        return False, str(exc)
+    finally:
+        if process_cb is not None:
+            process_cb(None)
+
+
+def synthesize_and_play(
+    text: str,
+    *,
+    audio_path: str | None = None,
+    audio_base64: str | None = None,
+    tts_command: str | None = None,
+    tts_voice: str = DEFAULT_TTS_VOICE,
+    tts_rate: str = DEFAULT_TTS_RATE,
+    which: Callable[[str], str | None] = shutil.which,
+    stop_event: threading.Event | None = None,
+    process_cb: Callable[[subprocess.Popen[Any] | None], None] | None = None,
+) -> dict[str, Any]:
+    """Speak model-supplied reply text/audio aloud using the best available engine."""
+    cleaned = " ".join(str(text or "").split()).strip()
+    temp_files: list[Path] = []
+    errors: list[str] = []
+
+    try:
+        # 1. Model-supplied audio (path or base64) takes top priority.
+        if audio_base64:
+            ensure_dirs()
+            try:
+                raw = base64.b64decode(str(audio_base64), validate=False)
+                suffix = ".mp3" if raw[:3] == b"ID3" or raw[:2] == b"\xff\xfb" else ".wav"
+                tmp_path = VOICE_DIR / f"reply-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}{suffix}"
+                tmp_path.write_bytes(raw)
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError:
+                    pass
+                temp_files.append(tmp_path)
+                ok, err = _play_audio_file(tmp_path, which=which, stop_event=stop_event, process_cb=process_cb)
+                if ok:
+                    return {"ok": True, "engine": "model-audio", "text": cleaned, "played": True}
+                errors.append(f"model-audio: {err}")
+            except Exception as exc:
+                errors.append(f"model-audio: {exc}")
+
+        if audio_path:
+            ap = Path(str(audio_path))
+            if ap.is_file():
+                ok, err = _play_audio_file(ap, which=which, stop_event=stop_event, process_cb=process_cb)
+                if ok:
+                    return {"ok": True, "engine": "model-audio", "text": cleaned, "played": True}
+                errors.append(f"model-audio: {err}")
+            else:
+                errors.append(f"model-audio: file not found: {ap}")
+
+        if not cleaned:
+            return {
+                "ok": False,
+                "engine": None,
+                "text": "",
+                "played": False,
+                "error": "; ".join(errors) if errors else "Provide non-empty text or audio to speak.",
+            }
+
+        # 2. Custom command (SKYDYVE_TTS_CMD / voiceTtsCommand).
+        env_cmd = tts_command or os.environ.get("SKYDYVE_TTS_CMD")
+        if env_cmd:
+            try:
+                tokens = shlex.split(env_cmd)
+                if any("{text}" in t for t in tokens):
+                    argv = [t.replace("{text}", cleaned) for t in tokens]
+                    stdin_data = None
+                else:
+                    argv = tokens
+                    stdin_data = (cleaned + "\n").encode("utf-8")
+                ok, err = _run_tts_process(argv, input_bytes=stdin_data, stop_event=stop_event, process_cb=process_cb)
+                if ok:
+                    return {"ok": True, "engine": "custom", "text": cleaned, "played": True}
+                if stop_event is not None and stop_event.is_set():
+                    return {"ok": False, "engine": "custom", "text": cleaned, "played": False, "stopped": True, "error": err}
+                errors.append(f"custom: {err}")
+            except Exception as exc:
+                errors.append(f"custom: {exc}")
+
+        # 3. Neural edge-tts (automatically falls through to offline TTS if unavailable/offline).
+        edge_bin = _which_binary("edge-tts", which)
+        if edge_bin:
+            ensure_dirs()
+            fd, raw_tmp = tempfile.mkstemp(prefix="skydyve-tts-", suffix=".mp3", dir=str(VOICE_DIR))
+            os.close(fd)
+            tmp_mp3 = Path(raw_tmp)
+            temp_files.append(tmp_mp3)
+            argv = [
+                edge_bin,
+                "--voice",
+                str(tts_voice or DEFAULT_TTS_VOICE),
+                "--rate",
+                str(tts_rate or DEFAULT_TTS_RATE),
+                "--text",
+                cleaned,
+                "--write-media",
+                str(tmp_mp3),
+            ]
+            ok, err = _run_tts_process(argv, timeout=10.0, stop_event=stop_event, process_cb=process_cb)
+            if ok and tmp_mp3.is_file() and tmp_mp3.stat().st_size > 0:
+                play_ok, play_err = _play_audio_file(tmp_mp3, which=which, stop_event=stop_event, process_cb=process_cb)
+                if play_ok:
+                    return {"ok": True, "engine": "edge-tts", "text": cleaned, "played": True, "voice": str(tts_voice or DEFAULT_TTS_VOICE)}
+                if stop_event is not None and stop_event.is_set():
+                    return {"ok": False, "engine": "edge-tts", "text": cleaned, "played": False, "stopped": True, "error": play_err}
+                errors.append(f"edge-tts playback: {play_err}")
+            else:
+                if stop_event is not None and stop_event.is_set():
+                    return {"ok": False, "engine": "edge-tts", "text": cleaned, "played": False, "stopped": True, "error": err}
+                errors.append(f"edge-tts: {err or 'empty output'}")
+
+        # 4. Offline local fallbacks: piper -> espeak-ng -> espeak -> spd-say -> festival -> flite.
+        if which("piper"):
+            model = os.environ.get("SKYDYVE_PIPER_MODEL", "")
+            if model and Path(model).is_file():
+                ensure_dirs()
+                fd, raw_wav = tempfile.mkstemp(prefix="skydyve-piper-", suffix=".wav", dir=str(VOICE_DIR))
+                os.close(fd)
+                tmp_wav = Path(raw_wav)
+                temp_files.append(tmp_wav)
+                ok, err = _run_tts_process(
+                    ["piper", "--model", model, "--output_file", str(tmp_wav)],
+                    input_bytes=(cleaned + "\n").encode("utf-8"),
+                    stop_event=stop_event,
+                    process_cb=process_cb,
+                )
+                if ok and tmp_wav.is_file() and tmp_wav.stat().st_size > 0:
+                    play_ok, play_err = _play_audio_file(tmp_wav, which=which, stop_event=stop_event, process_cb=process_cb)
+                    if play_ok:
+                        return {"ok": True, "engine": "piper", "text": cleaned, "played": True}
+                    errors.append(f"piper playback: {play_err}")
+                else:
+                    errors.append(f"piper: {err}")
+
+        for binary in ("espeak-ng", "espeak"):
+            if which(binary):
+                ok, err = _run_tts_process(
+                    [binary, "-s", "165", "--", cleaned],
+                    stop_event=stop_event,
+                    process_cb=process_cb,
+                )
+                if ok:
+                    return {"ok": True, "engine": binary, "text": cleaned, "played": True}
+                if stop_event is not None and stop_event.is_set():
+                    return {"ok": False, "engine": binary, "text": cleaned, "played": False, "stopped": True, "error": err}
+                errors.append(f"{binary}: {err}")
+
+        if which("spd-say"):
+            ok, err = _run_tts_process(
+                ["spd-say", "-w", "--", cleaned],
+                stop_event=stop_event,
+                process_cb=process_cb,
+            )
+            if ok:
+                return {"ok": True, "engine": "spd-say", "text": cleaned, "played": True}
+            if stop_event is not None and stop_event.is_set():
+                return {"ok": False, "engine": "spd-say", "text": cleaned, "played": False, "stopped": True, "error": err}
+            errors.append(f"spd-say: {err}")
+
+        if which("festival"):
+            ok, err = _run_tts_process(
+                ["festival", "--tts"],
+                input_bytes=(cleaned + "\n").encode("utf-8"),
+                stop_event=stop_event,
+                process_cb=process_cb,
+            )
+            if ok:
+                return {"ok": True, "engine": "festival", "text": cleaned, "played": True}
+            if stop_event is not None and stop_event.is_set():
+                return {"ok": False, "engine": "festival", "text": cleaned, "played": False, "stopped": True, "error": err}
+            errors.append(f"festival: {err}")
+
+        if which("flite"):
+            ok, err = _run_tts_process(
+                ["flite", "-t", cleaned],
+                stop_event=stop_event,
+                process_cb=process_cb,
+            )
+            if ok:
+                return {"ok": True, "engine": "flite", "text": cleaned, "played": True}
+            errors.append(f"flite: {err}")
+
+        return {
+            "ok": False,
+            "engine": None,
+            "text": cleaned,
+            "played": False,
+            "error": "; ".join(errors) if errors else "No TTS engine available (tried edge-tts, piper, espeak-ng, espeak, spd-say, festival, flite).",
+        }
+    finally:
+        for tmp in temp_files:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
 
 
 def _recorder_argv(recorder: str) -> list[str]:
@@ -145,14 +499,27 @@ def compute_rms_s16le(pcm_bytes: bytes) -> float:
     return math.sqrt(total / count)
 
 
-def _prune_clips(voice_dir: Path, keep: int = MAX_SAVED_CLIPS) -> None:
+def _prune_clips(
+    voice_dir: Path,
+    keep: int = MAX_SAVED_CLIPS,
+    protected: set[str] | None = None,
+) -> None:
     try:
+        protected_resolved: set[str] = set()
+        if protected:
+            for raw in protected:
+                try:
+                    protected_resolved.add(str(Path(raw).resolve()))
+                except OSError:
+                    protected_resolved.add(str(raw))
         clips = sorted(
             (p for p in voice_dir.glob("*.wav") if p.is_file()),
             key=lambda p: p.stat().st_mtime,
         )
         for old in clips[:-keep]:
             try:
+                if str(old.resolve()) in protected_resolved:
+                    continue
                 old.unlink()
             except OSError:
                 pass
@@ -167,10 +534,13 @@ def record_utterance(
     max_duration: float = 15.0,
     silence_seconds: float = 1.2,
     energy_threshold: float = 450.0,
+    onset_chunks: int = 2,
+    min_speech_chunks: int = 3,
     recorder: str | None = None,
     pcm_stream: Any = None,
     stop_event: threading.Event | None = None,
     level_callback: Callable[[float, bool], None] | None = None,
+    protected_paths: set[str] | None = None,
 ) -> dict[str, Any]:
     """Capture a single spoken utterance using pure-stdlib RMS Voice Activity Detection.
 
@@ -206,10 +576,13 @@ def record_utterance(
         )
         stream = proc.stdout
 
-    pre_roll: deque[bytes] = deque(maxlen=3)  # ~300 ms lead-in before onset
+    pre_roll: deque[bytes] = deque(maxlen=4)  # ~400 ms lead-in before onset
     frames: list[bytes] = []
     speech_started = False
     silence_chunks = 0
+    above_streak = 0
+    needed_onset = max(1, int(onset_chunks))
+    needed_speech = max(1, int(min_speech_chunks))
     max_silence_chunks = max(2, int(round(silence_seconds * 1000.0 / CHUNK_MS)))
     max_wait_chunks = max(1, int(round(timeout * 1000.0 / CHUNK_MS)))
     max_speech_chunks = max(2, int(round(max_duration * 1000.0 / CHUNK_MS)))
@@ -233,17 +606,22 @@ def record_utterance(
             if not speech_started:
                 pre_roll.append(chunk)
                 if rms >= energy_threshold:
-                    speech_started = True
-                    frames.extend(pre_roll)
-                    pre_roll.clear()
-                    speech_chunks = 1
-                    silence_chunks = 0
-                    speech_rms_samples.append(rms)
+                    above_streak += 1
+                    if above_streak >= needed_onset:
+                        speech_started = True
+                        frames.extend(pre_roll)
+                        pre_roll.clear()
+                        speech_chunks = above_streak
+                        silence_chunks = 0
+                        speech_rms_samples.append(rms)
+                    else:
+                        waited_chunks += 1
                 else:
+                    above_streak = 0
                     noise_rms_samples.append(rms)
                     waited_chunks += 1
-                    if waited_chunks >= max_wait_chunks:
-                        break
+                if not speech_started and waited_chunks >= max_wait_chunks:
+                    break
             else:
                 frames.append(chunk)
                 speech_chunks += 1
@@ -286,11 +664,18 @@ def record_utterance(
     noise_floor = round(sum(noise_rms_samples) / len(noise_rms_samples), 1) if noise_rms_samples else 0.0
     avg_speech = round(sum(speech_rms_samples) / len(speech_rms_samples), 1) if speech_rms_samples else 0.0
     clipped = bool(peak_rms >= 31000.0)
-    suggested_threshold = (
-        _compute_suggested_threshold(noise_floor, default=float(energy_threshold))
-        if noise_floor > 0
-        else float(energy_threshold)
+    ambient_too_high = bool(
+        speech_started
+        and not noise_rms_samples
+        and avg_speech < energy_threshold * 1.5
+        and peak_rms < energy_threshold * 2.2
     )
+    if ambient_too_high:
+        suggested_threshold = round(min(2500.0, max(energy_threshold * 1.5, avg_speech * 1.6)), 1)
+    elif noise_floor > 0:
+        suggested_threshold = _compute_suggested_threshold(noise_floor, default=float(energy_threshold))
+    else:
+        suggested_threshold = float(energy_threshold)
     telemetry = {
         "peakRms": round(peak_rms, 1),
         "noiseFloorRms": noise_floor,
@@ -299,8 +684,8 @@ def record_utterance(
         "suggestedThreshold": suggested_threshold,
     }
 
-    if not speech_started or not frames:
-        return {
+    if not speech_started or not frames or speech_chunks < needed_speech or ambient_too_high:
+        out = {
             "ok": True,
             "speechDetected": False,
             "audioPath": None,
@@ -308,6 +693,9 @@ def record_utterance(
             "recorder": rec_name,
             **telemetry,
         }
+        if ambient_too_high:
+            out["ambientTooHigh"] = True
+        return out
 
     pcm_data = b"".join(frames)
     duration_ms = int(round((len(pcm_data) / (SAMPLE_RATE * SAMPLE_WIDTH * CHANNELS)) * 1000.0))
@@ -320,7 +708,7 @@ def record_utterance(
         os.chmod(target, 0o600)
     except OSError:
         pass
-    _prune_clips(target.parent)
+    _prune_clips(target.parent, protected=protected_paths)
 
     return {
         "ok": True,
@@ -726,9 +1114,11 @@ class VoiceManager:
         recorder_fn: Callable[..., dict[str, Any]] | None = None,
         transcribe_fn: Callable[..., dict[str, Any]] | None = None,
         calibrate_fn: Callable[..., dict[str, Any]] | None = None,
+        speak_fn: Callable[..., dict[str, Any]] | None = None,
         settings_path: Path | None = None,
         which: Callable[[str], str | None] = shutil.which,
         state_callback: Callable[[], None] | None = None,
+        client_info_provider: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self._settings_path = settings_path
         settings = load_settings(settings_path)
@@ -737,16 +1127,27 @@ class VoiceManager:
         self._recorder_fn = recorder_fn or record_utterance
         self._transcribe_fn = transcribe_fn or transcribe_wav
         self._calibrate_fn = calibrate_fn or calibrate_microphone
+        self._speak_fn = speak_fn or synthesize_and_play
         self._which = which
         self._lock = threading.RLock()
+        self._inbox_cond = threading.Condition(self._lock)
         self._inbox: deque[dict[str, Any]] = deque(maxlen=MAX_INBOX_ITEMS)
+        self._dialogue: deque[dict[str, Any]] = deque(maxlen=MAX_DIALOGUE_ITEMS)
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._listening = False
         self._ptt_stop_event = threading.Event()
         self._ptt_thread: threading.Thread | None = None
         self._ptt_running = False
+        self._speak_stop_event = threading.Event()
+        self._speak_thread: threading.Thread | None = None
+        self._speak_proc: subprocess.Popen[Any] | None = None
+        self._speaking = False
+        self._speak_cooldown_until = 0.0
+        self._last_tts_engine: str | None = None
         self._state_callback = state_callback
+        self._utterance_callback: Callable[[dict[str, Any]], None] | None = None
+        self._client_info_provider = client_info_provider
         self._state = "ready"
         self._level = 0.0
         self._last_notify = 0.0
@@ -765,12 +1166,42 @@ class VoiceManager:
         self._max_duration: float = float(settings.get("voiceMaxDurationSeconds", 15.0))
         self._stt_command: str | None = settings.get("voiceSttCommand")
         self._stt_url: str | None = None
+        self._talk_back: bool = bool(settings.get("voiceTalkBack", True))
+        self._tts_command: str | None = settings.get("voiceTtsCommand")
+        self._tts_voice: str = str(settings.get("voiceTtsVoice") or DEFAULT_TTS_VOICE)
+        self._tts_rate: str = str(settings.get("voiceTtsRate") or DEFAULT_TTS_RATE)
         self._reminder_enabled: bool = bool(settings.get("voiceReminderEnabled", True))
         self._last_error: str | None = None
         self._last_heard: dict[str, Any] | None = None
+        self._last_user_text: str = ""
+        self._last_reply_text: str = ""
 
     def set_state_callback(self, callback: Callable[[], None] | None) -> None:
         self._state_callback = callback
+
+    def set_utterance_callback(self, callback: Callable[[dict[str, Any]], None] | None) -> None:
+        self._utterance_callback = callback
+
+    def set_client_info_provider(self, provider: Callable[[], dict[str, Any]] | None) -> None:
+        self._client_info_provider = provider
+
+    def _prune_stale_inbox_locked(self) -> None:
+        kept: deque[dict[str, Any]] = deque(maxlen=MAX_INBOX_ITEMS)
+        for item in self._inbox:
+            apath = item.get("audioPath")
+            if item.get("transcript") is None and apath and item.get("engine") == "audio-only":
+                if not Path(str(apath)).exists():
+                    continue
+            kept.append(item)
+        self._inbox = kept
+
+    def _protected_audio_paths(self) -> set[str]:
+        with self._lock:
+            return {
+                str(item["audioPath"])
+                for item in self._inbox
+                if item.get("audioPath")
+            }
 
     def _emit_state(self, *, force: bool = True) -> None:
         cb = self._state_callback
@@ -786,9 +1217,74 @@ class VoiceManager:
         except Exception:
             pass
 
+    def _upsert_dialogue(
+        self,
+        role: str,
+        text: str,
+        *,
+        entry_id: str | None = None,
+        model: str | None = None,
+        live: bool = False,
+        speaking: bool = False,
+    ) -> dict[str, Any]:
+        norm_role = "skydyve" if str(role).lower() == "skydyve" else "user"
+        cleaned = " ".join(str(text or "").split()).strip()
+        if len(cleaned) > 280:
+            cleaned = cleaned[:277].rstrip() + "..."
+        eid = str(entry_id or f"d-{uuid.uuid4().hex[:8]}")
+        now = _utc_now()
+        with self._lock:
+            existing: dict[str, Any] | None = None
+            for item in reversed(self._dialogue):
+                if item.get("id") == eid and item.get("role") == norm_role:
+                    existing = item
+                    break
+            if existing is None and norm_role == "user" and not live:
+                # Replace the most recent live placeholder for the user if id matches loosely
+                if self._dialogue and self._dialogue[-1].get("role") == "user" and self._dialogue[-1].get("live"):
+                    existing = self._dialogue[-1]
+            if existing is not None:
+                existing["text"] = cleaned
+                existing["ts"] = now
+                existing["live"] = bool(live)
+                existing["speaking"] = bool(speaking)
+                if model:
+                    existing["model"] = str(model)
+                record = dict(existing)
+            else:
+                record = {
+                    "id": eid,
+                    "role": norm_role,
+                    "text": cleaned,
+                    "ts": now,
+                    "model": str(model or ""),
+                    "live": bool(live),
+                    "speaking": bool(speaking),
+                }
+                self._dialogue.append(record)
+            if cleaned and not live:
+                if norm_role == "user":
+                    self._last_user_text = cleaned
+                else:
+                    self._last_reply_text = cleaned
+            return record
+
+    def _primary_model_name(self) -> str:
+        provider = self._client_info_provider
+        if callable(provider):
+            try:
+                raw = provider()
+                if isinstance(raw, dict) and raw.get("primaryModel"):
+                    return str(raw["primaryModel"])
+            except Exception:
+                pass
+        return ""
+
     def _restore_idle_state(self) -> None:
         with self._lock:
-            if self._ptt_running:
+            if self._speaking:
+                self._state = "speaking"
+            elif self._ptt_running:
                 self._state = "capturing"
             elif self._listening and not self._stop_event.is_set():
                 self._state = "listening"
@@ -826,16 +1322,38 @@ class VoiceManager:
                 "localAvailable": list(stt.get("available") or []),
                 "deferredToModel": True,
             }
+        model_info: dict[str, Any] = {
+            "modelConnected": False,
+            "connectedModels": [],
+            "primaryModel": None,
+        }
+        provider = self._client_info_provider
+        if callable(provider):
+            try:
+                raw_info = provider()
+                if isinstance(raw_info, dict):
+                    model_info.update(raw_info)
+            except Exception:
+                pass
         with self._lock:
+            tts_info = detect_tts_backends(which=self._which, tts_command=self._tts_command)
             return {
                 "ok": True,
                 "backgroundSafe": True,
                 "available": rec is not None,
                 "recorder": rec,
                 "stt": stt,
+                "tts": tts_info,
+                "talkBack": self._talk_back,
+                "speaking": self._speaking,
+                "ttsVoice": self._tts_voice,
+                "ttsRate": self._tts_rate,
+                "ttsCommand": self._tts_command,
+                "lastTtsEngine": self._last_tts_engine,
                 "mode": self._mode,
                 "poweredBy": powered_by,
                 "agentPowered": self._mode in ("agent", "hybrid") or not stt["hasLocalTextStt"],
+                **model_info,
                 "includeAudio": self._include_audio,
                 "energyThreshold": self._energy_threshold,
                 "silenceSeconds": self._silence_seconds,
@@ -855,6 +1373,9 @@ class VoiceManager:
                 "autoDispatch": self._auto_dispatch,
                 "inboxCount": len(self._inbox),
                 "reminderEnabled": self._reminder_enabled,
+                "lastUserText": self._last_user_text,
+                "lastReply": self._last_reply_text,
+                "dialogue": [dict(d) for d in self._dialogue],
                 "lastHeard": dict(self._last_heard) if isinstance(self._last_heard, dict) else None,
                 "lastError": self._last_error,
             }
@@ -935,6 +1456,22 @@ class VoiceManager:
         with self._lock:
             self._last_heard = entry
             self._inbox.append(entry)
+            self._inbox_cond.notify_all()
+        if transcript:
+            self._upsert_dialogue("user", str(transcript), entry_id=entry["id"], live=False)
+        else:
+            self._upsert_dialogue(
+                "user",
+                "Dictating... (awaiting model transcript)",
+                entry_id=entry["id"],
+                live=True,
+            )
+        ucb = self._utterance_callback
+        if callable(ucb):
+            try:
+                ucb(dict(entry))
+            except Exception:
+                pass
         return entry
 
     def listen(
@@ -965,12 +1502,17 @@ class VoiceManager:
             energy_threshold=use_threshold,
             stop_event=stop_ev,
             level_callback=self._on_level,
+            protected_paths=self._protected_audio_paths(),
         )
         try:
             rec = self._recorder_fn(**rec_kwargs)
         except TypeError:
-            rec_kwargs.pop("level_callback", None)
-            rec = self._recorder_fn(**rec_kwargs)
+            rec_kwargs.pop("protected_paths", None)
+            try:
+                rec = self._recorder_fn(**rec_kwargs)
+            except TypeError:
+                rec_kwargs.pop("level_callback", None)
+                rec = self._recorder_fn(**rec_kwargs)
         if not rec.get("ok"):
             with self._lock:
                 self._last_error = rec.get("error", "Recording failed")
@@ -988,14 +1530,21 @@ class VoiceManager:
         if not rec.get("speechDetected"):
             self._restore_idle_state()
             self._emit_state()
-            return {
+            out_empty: dict[str, Any] = {
                 "ok": True,
                 "backgroundSafe": True,
                 "speechDetected": False,
                 "includeAudio": use_include,
                 "acoustic": acoustic,
-                "message": "No speech detected before timeout.",
+                "message": (
+                    "Ambient noise exceeded threshold continuously; auto-raising VAD floor."
+                    if rec.get("ambientTooHigh")
+                    else "No speech detected before timeout."
+                ),
             }
+            if rec.get("ambientTooHigh"):
+                out_empty["ambientTooHigh"] = True
+            return out_empty
 
         with self._lock:
             self._state = "processing"
@@ -1096,6 +1645,10 @@ class VoiceManager:
         include_audio: Any = None,
         reminder_enabled: bool | None = None,
         auto_start: bool | None = None,
+        talk_back: bool | None = None,
+        tts_command: Any = _UNSET,
+        tts_voice: Any = _UNSET,
+        tts_rate: Any = _UNSET,
         persist: bool = False,
     ) -> dict[str, Any]:
         """Dynamically tune Voice Mode settings at runtime and optionally persist to settings.json."""
@@ -1149,6 +1702,21 @@ class VoiceManager:
             if auto_start is not None:
                 self._auto_start = bool(auto_start)
                 updates["voiceAutoStart"] = self._auto_start
+            if talk_back is not None:
+                self._talk_back = bool(talk_back)
+                updates["voiceTalkBack"] = self._talk_back
+            if tts_command is not _UNSET:
+                cleaned_tts = str(tts_command).strip() if tts_command is not None else ""
+                self._tts_command = cleaned_tts or None
+                updates["voiceTtsCommand"] = self._tts_command
+            if tts_voice is not _UNSET:
+                cleaned_v = str(tts_voice).strip() if tts_voice is not None else ""
+                self._tts_voice = cleaned_v or DEFAULT_TTS_VOICE
+                updates["voiceTtsVoice"] = self._tts_voice
+            if tts_rate is not _UNSET:
+                cleaned_r = str(tts_rate).strip() if tts_rate is not None else ""
+                self._tts_rate = cleaned_r or DEFAULT_TTS_RATE
+                updates["voiceTtsRate"] = self._tts_rate
 
         persisted = False
         if persist and updates:
@@ -1164,18 +1732,177 @@ class VoiceManager:
 
         return {**self.status(), "persisted": persisted}
 
+    def dictate(
+        self,
+        text: str,
+        *,
+        utterance_id: str | None = None,
+        final: bool = True,
+    ) -> dict[str, Any]:
+        """Publish live or final user dictation text to the HUD dialogue bay."""
+        cleaned = " ".join(str(text or "").split()).strip()
+        if not cleaned:
+            return {"ok": False, "backgroundSafe": True, "error": "Provide non-empty `text` for voice dictate."}
+        record = self._upsert_dialogue(
+            "user",
+            cleaned,
+            entry_id=utterance_id,
+            live=not bool(final),
+            speaking=False,
+        )
+        self._emit_state()
+        return {"ok": True, "backgroundSafe": True, "entry": record}
+
+    def _set_speak_proc(self, proc: subprocess.Popen[Any] | None) -> None:
+        with self._lock:
+            self._speak_proc = proc
+
+    def _mark_dialogue_not_speaking(self, entry_id: str | None = None) -> None:
+        with self._lock:
+            for item in self._dialogue:
+                if item.get("role") == "skydyve" and (entry_id is None or item.get("id") == entry_id):
+                    item["speaking"] = False
+
+    def speak(
+        self,
+        text: str = "",
+        *,
+        audio_path: str | None = None,
+        audio_base64: str | None = None,
+        voice: str | None = None,
+        rate: str | None = None,
+        wait: bool = False,
+        model: str | None = None,
+        utterance_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Speak a model-powered reply aloud and display it in the HUD dialogue bay."""
+        cleaned = " ".join(str(text or "").split()).strip()
+        if not cleaned and not audio_path and not audio_base64:
+            return {"ok": False, "backgroundSafe": True, "error": "Provide `text`, `audioPath`, or `audioBase64` to speak."}
+
+        # Interrupt any active talk-back cleanly before starting the new turn.
+        self.stop_speaking(restore_state=False)
+
+        display_text = cleaned or "[Audio reply]"
+        use_model = str(model or self._primary_model_name() or "")
+        entry = self._upsert_dialogue(
+            "skydyve",
+            display_text,
+            entry_id=utterance_id,
+            model=use_model,
+            live=False,
+            speaking=True,
+        )
+        use_voice = str(voice or self._tts_voice or DEFAULT_TTS_VOICE)
+        use_rate = str(rate or self._tts_rate or DEFAULT_TTS_RATE)
+        stop_ev = threading.Event()
+        with self._lock:
+            self._speak_stop_event = stop_ev
+            self._speaking = True
+            self._state = "speaking"
+            self._level = 0.0
+        self._emit_state()
+
+        def _do_speak() -> dict[str, Any]:
+            result: dict[str, Any]
+            try:
+                kwargs: dict[str, Any] = {
+                    "audio_path": audio_path,
+                    "audio_base64": audio_base64,
+                    "tts_command": self._tts_command,
+                    "tts_voice": use_voice,
+                    "tts_rate": use_rate,
+                    "which": self._which,
+                    "stop_event": stop_ev,
+                    "process_cb": self._set_speak_proc,
+                }
+                try:
+                    result = self._speak_fn(cleaned, **kwargs)
+                except TypeError:
+                    result = self._speak_fn(cleaned)
+                if isinstance(result, dict) and result.get("engine"):
+                    with self._lock:
+                        self._last_tts_engine = str(result["engine"])
+                elif isinstance(result, dict) and not result.get("ok") and result.get("error"):
+                    with self._lock:
+                        self._last_error = str(result["error"])
+            except Exception as exc:
+                result = {"ok": False, "engine": None, "text": cleaned, "played": False, "error": str(exc)}
+                with self._lock:
+                    self._last_error = str(exc)
+            finally:
+                self._mark_dialogue_not_speaking(entry["id"])
+                with self._lock:
+                    if self._speak_stop_event is stop_ev:
+                        self._speaking = False
+                        self._speak_proc = None
+                        self._speak_thread = None
+                        self._speak_cooldown_until = time.monotonic() + 0.45
+                self._restore_idle_state()
+                self._emit_state()
+            return result
+
+        if wait:
+            res = _do_speak()
+            return {"backgroundSafe": True, "speaking": False, "entry": entry, **res}
+
+        t = threading.Thread(target=_do_speak, name="skydyve-voice-speak", daemon=True)
+        with self._lock:
+            self._speak_thread = t
+        t.start()
+        return {
+            "ok": True,
+            "backgroundSafe": True,
+            "speaking": True,
+            "queued": True,
+            "text": display_text,
+            "model": use_model,
+            "entry": entry,
+        }
+
+    def stop_speaking(self, *, restore_state: bool = True) -> dict[str, Any]:
+        """Stop any currently playing talk-back speech immediately."""
+        with self._lock:
+            ev = self._speak_stop_event
+            ev.set()
+            proc = self._speak_proc
+            thread = self._speak_thread
+            was_speaking = self._speaking
+            self._speak_proc = None
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.0)
+            except (subprocess.TimeoutExpired, OSError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=1.5)
+        self._mark_dialogue_not_speaking()
+        with self._lock:
+            self._speaking = False
+            self._speak_thread = None
+        if restore_state:
+            self._restore_idle_state()
+            self._emit_state()
+        return {"ok": True, "backgroundSafe": True, "stopped": was_speaking, "speaking": False}
+
     def resolve(
         self,
         *,
         utterance_id: str | None = None,
         transcript: str | None = None,
         intent: str | None = None,
+        reply: str | None = None,
+        speak: bool | None = None,
         tool: str | None = None,
         args: dict[str, Any] | None = None,
         execute: bool = False,
         keep_audio: bool = True,
     ) -> dict[str, Any]:
-        """Record the agent's transcription/intent for a captured utterance and optionally execute."""
+        """Record the agent's transcription/intent/reply for a captured utterance and optionally execute/speak."""
         with self._lock:
             entry: dict[str, Any] | None = None
             if utterance_id:
@@ -1198,6 +1925,8 @@ class VoiceManager:
                 entry["transcript"] = str(transcript).strip()
             if intent is not None:
                 entry["intent"] = str(intent).strip()
+            if reply is not None:
+                entry["reply"] = str(reply).strip()
             entry["resolvedBy"] = "agent"
             entry["resolvedAt"] = _utc_now()
 
@@ -1213,6 +1942,23 @@ class VoiceManager:
 
             self._last_heard = entry
 
+        if transcript is not None and str(transcript).strip():
+            self._upsert_dialogue("user", str(transcript).strip(), entry_id=entry["id"], live=False)
+
+        reply_clean = str(reply).strip() if reply is not None else ""
+        spoke_info: dict[str, Any] | None = None
+        if reply_clean:
+            use_model = self._primary_model_name()
+            should_speak = (
+                bool(speak)
+                if speak is not None
+                else bool(self._talk_back and self._auto_start and self._state != "muted")
+            )
+            if should_speak:
+                spoke_info = self.speak(reply_clean, wait=False, model=use_model, utterance_id=entry["id"])
+            else:
+                self._upsert_dialogue("skydyve", reply_clean, entry_id=entry["id"], model=use_model, live=False, speaking=False)
+
         if self._memory is not None:
             try:
                 self._memory.record(
@@ -1221,6 +1967,7 @@ class VoiceManager:
                         "id": entry.get("id"),
                         "transcript": entry.get("transcript"),
                         "intent": intent,
+                        "reply": reply,
                         "tool": tool,
                     },
                     {"ok": True, "resolvedBy": "agent"},
@@ -1248,12 +1995,30 @@ class VoiceManager:
                         entry["executed"] = False
                         entry["error"] = str(exc)
 
-        return {"ok": True, "backgroundSafe": True, **entry}
+        self._emit_state()
+        out = {"ok": True, "backgroundSafe": True, **entry}
+        if spoke_info is not None:
+            out["spoken"] = True
+            out["speaking"] = bool(spoke_info.get("speaking", False))
+        return out
 
     def _listen_loop(self) -> None:
         while not self._stop_event.is_set():
+            # Echo guard: never listen to Skydyve's own talk-back speech.
+            if self._speaking or time.monotonic() < self._speak_cooldown_until:
+                self._stop_event.wait(0.12)
+                continue
             try:
                 res = self.listen(timeout=4.0, keep_audio=True)
+                if self._speaking or time.monotonic() < self._speak_cooldown_until:
+                    continue
+                if res.get("ambientTooHigh"):
+                    suggested = float((res.get("acoustic") or {}).get("suggestedThreshold") or (self._energy_threshold * 1.5))
+                    with self._lock:
+                        self._energy_threshold = round(min(2500.0, max(self._energy_threshold * 1.35, suggested)), 1)
+                    self._emit_state()
+                    time.sleep(0.2)
+                    continue
                 if not res.get("ok"):
                     err = str(res.get("error") or "Recording failed")
                     with self._lock:
@@ -1318,7 +2083,8 @@ class VoiceManager:
         return {**self.status(), "started": True}
 
     def stop(self) -> dict[str, Any]:
-        """Stop continuous listening and any in-flight push-to-talk capture."""
+        """Stop continuous listening, talk-back speech, and any in-flight push-to-talk capture."""
+        self.stop_speaking(restore_state=False)
         self._stop_event.set()
         self._ptt_stop_event.set()
         with self._lock:
@@ -1329,6 +2095,7 @@ class VoiceManager:
             self._thread = None
             self._ptt_running = False
             self._ptt_thread = None
+            self._inbox_cond.notify_all()
         for t in (thread, ptt_thread):
             if t is not None and t.is_alive() and t is not threading.current_thread():
                 t.join(timeout=2.0)
@@ -1412,11 +2179,83 @@ class VoiceManager:
             self._restore_idle_state()
             self._emit_state()
 
+    def wait(
+        self,
+        *,
+        timeout: float = 30.0,
+        clear: bool = True,
+        include_audio: str | None = None,
+    ) -> dict[str, Any]:
+        """Block until a pending voice utterance arrives (or timeout), handing it to the model."""
+        use_include = _normalize_include_audio(include_audio) if include_audio is not None else self._include_audio
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        with self._inbox_cond:
+            while True:
+                self._prune_stale_inbox_locked()
+                if self._inbox:
+                    item = dict(self._inbox.popleft() if clear else self._inbox[-1])
+                    remaining = len(self._inbox)
+                    return {
+                        "ok": True,
+                        "backgroundSafe": True,
+                        "received": True,
+                        "timedOut": False,
+                        "includeAudio": use_include,
+                        "remaining": remaining,
+                        **item,
+                    }
+                left = deadline - time.monotonic()
+                if left <= 0 or (self._stop_event.is_set() and not self._listening and not self._ptt_running):
+                    return {
+                        "ok": True,
+                        "backgroundSafe": True,
+                        "received": False,
+                        "timedOut": left <= 0,
+                        "includeAudio": use_include,
+                        "remaining": len(self._inbox),
+                    }
+                self._inbox_cond.wait(timeout=min(left, 1.0))
+
+    def get_audio(
+        self,
+        *,
+        utterance_id: str | None = None,
+        include_audio: str | None = "always",
+    ) -> dict[str, Any]:
+        """Retrieve a specific (or latest) utterance along with its WAV audio path for model transcription."""
+        use_include = _normalize_include_audio(include_audio) if include_audio is not None else "always"
+        with self._lock:
+            entry: dict[str, Any] | None = None
+            if utterance_id:
+                for item in reversed(self._inbox):
+                    if item.get("id") == utterance_id:
+                        entry = dict(item)
+                        break
+                if entry is None and isinstance(self._last_heard, dict) and self._last_heard.get("id") == utterance_id:
+                    entry = dict(self._last_heard)
+            elif self._inbox:
+                entry = dict(self._inbox[-1])
+            elif isinstance(self._last_heard, dict):
+                entry = dict(self._last_heard)
+        if entry is None:
+            return {"ok": False, "backgroundSafe": True, "error": "No matching voice utterance found."}
+        apath = entry.get("audioPath")
+        exists = bool(apath and Path(str(apath)).is_file())
+        return {
+            "ok": exists,
+            "backgroundSafe": True,
+            "includeAudio": use_include,
+            "audioExists": exists,
+            **entry,
+            **({"error": f"Audio file no longer exists on disk: {apath}"} if not exists else {}),
+        }
+
     def poll(self, *, limit: int = 20, clear: bool = True, include_audio: str | None = None) -> dict[str, Any]:
         """Read queued voice utterances/commands for the AI agent."""
         use_include = _normalize_include_audio(include_audio) if include_audio is not None else self._include_audio
         n = max(1, min(MAX_INBOX_ITEMS, int(limit)))
         with self._lock:
+            self._prune_stale_inbox_locked()
             items = list(self._inbox)[-n:]
             if clear:
                 if n >= len(self._inbox):

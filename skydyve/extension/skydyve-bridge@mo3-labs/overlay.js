@@ -1,4 +1,4 @@
-// Skydyve HUD — top-right sci-fi stats widget + typewriter greeting.
+// Skydyve HUD — sculpted top-right sci-fi telemetry widget, open-bay live dialogue feed & briefing.
 // Security: only talks to the user-session daemon on org.skydyve.Overlay;
 // actions are hard-coded whitelist values. No file I/O, network, eval, or
 // focus/raise calls. Never reactive at the root and never takes keyboard focus.
@@ -10,51 +10,31 @@ import Pango from 'gi://Pango';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
+import {
+  BAY_WIDTH,
+  DEFAULT_HUD_STATE,
+  HUD_WIDTH,
+  STEM_LEFT,
+  STEM_WIDTH,
+  dictFromVariant,
+  drawSkydyveLogo,
+  normalizeHudState,
+  traceHudShape,
+  variantScalar,
+} from './hud_core.js';
+
+export {dictFromVariant, variantScalar};
+
 const OVERLAY_BUS = 'org.skydyve.Overlay';
 const OVERLAY_PATH = '/org/skydyve/Overlay';
 const OVERLAY_IFACE = 'org.skydyve.Overlay';
 const ALLOWED_ACTIONS = new Set(['mute', 'unmute', 'pushToTalk', 'replayGreeting', 'dismissGreeting']);
-const HUD_WIDTH = 348;
 const MARGIN = 12;
 const METER_WIDTH = 132;
 const POLL_MS = 1500;
 const TYPE_MS = 16;
 const GREETING_HOLD_MS = 14000;
-
-function variantScalar(variant) {
-  const t = variant.get_type_string();
-  if (t === 'b') return variant.get_boolean();
-  if (t === 's') return variant.get_string()[0];
-  if (t === 'i') return variant.get_int32();
-  if (t === 'u') return variant.get_uint32();
-  if (t === 'x') return Number(variant.get_int64());
-  if (t === 't') return Number(variant.get_uint64());
-  if (t === 'd') return variant.get_double();
-  if (t === 'as') return variant.deepUnpack();
-  if (t === 'a{sv}') return dictFromVariant(variant);
-  try {
-    return variant.deepUnpack();
-  } catch (_e) {
-    return null;
-  }
-}
-
-function dictFromVariant(variant) {
-  const out = {};
-  if (!variant) return out;
-  try {
-    const n = variant.n_children();
-    for (let i = 0; i < n; i++) {
-      const entry = variant.get_child_value(i);
-      const key = entry.get_child_value(0).get_string()[0];
-      const val = entry.get_child_value(1);
-      out[key] = variantScalar(val);
-    }
-  } catch (_e) {
-    // malformed reply: keep empty state, never throw into shell
-  }
-  return out;
-}
+const LOGO_SIZE = 20;
 
 function setLabelText(label, text) {
   const next = String(text === null || text === undefined ? '' : text);
@@ -93,46 +73,40 @@ function clearSource(id) {
   return 0;
 }
 
+function accentForState(online, muted, modelConnected, voiceState, voiceSpeaking) {
+  if (!online) return [1.0, 0.38, 0.38, 0.85];
+  if (voiceSpeaking || voiceState === 'speaking') return [0.21, 1.0, 0.72, 0.98];
+  if (muted) return [1.0, 0.74, 0.27, 0.88];
+  if (voiceState === 'capturing') return [1.0, 0.82, 0.42, 0.95];
+  if (modelConnected) return [0.25, 0.95, 1.0, 0.92];
+  return [0.25, 0.91, 1.0, 0.80];
+}
+
 export class SkydyveHud {
   constructor() {
     this._destroyed = false;
     this._root = null;
+    this._bg = null;
+    this._logoArea = null;
+    this._topWing = null;
+    this._dialogueBay = null;
+    this._dialogueFeed = null;
+    this._commsPill = null;
+    this._dialogueSig = '';
+    this._stem = null;
     this._signalId = 0;
     this._pollId = 0;
     this._typeTimer = 0;
     this._autoDismissTimer = 0;
-    this._state = {
-      online: false,
-      overlayEnabled: true,
-      greetingEnabled: true,
-      greetingVisible: false,
-      greetingSeq: '',
-      greetingTitle: 'SKYDYVE // ONLINE',
-      greetingLines: [],
-      voiceState: 'offline',
-      voiceListening: false,
-      voiceAutoStart: true,
-      voiceMode: 'agent',
-      voicePoweredBy: 'model',
-      voiceInbox: 0,
-      voiceLevel: 0,
-      wakeWord: '',
-      agent: '',
-      session: '',
-      run: '',
-      context: '',
-      task: '',
-      lastAction: '',
-      target: '',
-      targetApp: '',
-      backgroundInput: 'ATSPI/CDP/XSEND',
-      backgroundSafe: true,
-      zOrderPolicy: 'background',
-    };
+    this._state = { ...DEFAULT_HUD_STATE };
     this._activeGreetingSeq = '';
     this._greetingFull = '';
     this._greetingShown = 0;
     this._mutedShown = null;
+    this._onlineShown = null;
+    this._modelShown = null;
+    this._speakingShown = null;
+    this._voiceStateShown = '';
     this._layoutSignals = [];
     this._modeSignal = 0;
     this._refreshInFlight = false;
@@ -193,21 +167,182 @@ export class SkydyveHud {
         try { this._root.destroy(); } catch (_e2) { /* ignore */ }
       }
       this._root = null;
+      this._bg = null;
+      this._logoArea = null;
+      this._topWing = null;
+      this._dialogueBay = null;
+      this._dialogueFeed = null;
+      this._commsPill = null;
+      this._stem = null;
+    }
+  }
+
+  _queueRepaint() {
+    if (this._destroyed) return;
+    if (this._bg) {
+      try { this._bg.queue_repaint(); } catch (_e) { /* ignore */ }
+    }
+    if (this._logoArea) {
+      try { this._logoArea.queue_repaint(); } catch (_e) { /* ignore */ }
+    }
+  }
+
+  _paintBackdrop(area) {
+    try {
+      const [width, height] = area.get_surface_size();
+      if (!width || !height || width <= 0 || height <= 0) return;
+      const cr = area.get_context();
+      let capH = 110;
+      if (this._topWing) {
+        try {
+          const [, natH] = this._topWing.get_preferred_height(HUD_WIDTH);
+          const actual = this._topWing.get_height();
+          capH = Math.max(96, Math.round(Math.max(actual || 0, natH || 0)));
+        } catch (_e) {
+          capH = 110;
+        }
+      }
+      const muted = this._state.voiceAutoStart === false || this._state.voiceState === 'muted';
+      const [ar, ag, ab, aa] = accentForState(
+        this._state.online,
+        muted,
+        this._state.modelConnected,
+        this._state.voiceState,
+        this._state.voiceSpeaking
+      );
+
+      // Clear transparent canvas
+      cr.setOperator(0); // CAIRO_OPERATOR_CLEAR
+      cr.paint();
+      cr.setOperator(2); // CAIRO_OPERATOR_OVER
+
+      // Subtle translucent dark backing tint inside the open bottom-left dialogue bay
+      // so the YOU/SKYDYVE text stays crisp without hiding the sculpted silhouette cutout.
+      cr.newPath();
+      cr.moveTo(6, capH + 14);
+      cr.lineTo(width - 10, capH + 14);
+      cr.lineTo(width - 10, height - 6);
+      cr.lineTo(6, height - 6);
+      cr.closePath();
+      cr.setSourceRGBA(0.012, 0.032, 0.052, 0.10);
+      cr.fill();
+
+      // Delicate bottom-left hairline framing ticks defining the total W x H dialogue frame
+      cr.newPath();
+      cr.moveTo(6, height - 22);
+      cr.lineTo(6, height - 5);
+      cr.lineTo(28, height - 5);
+      cr.moveTo(6, capH + 18);
+      cr.lineTo(6, capH + 34);
+      cr.setSourceRGBA(ar, ag, ab, 0.42);
+      cr.setLineWidth(1.1);
+      cr.stroke();
+
+      // Soft outer glow halo around the sculpted silhouette
+      traceHudShape(cr, width, height, capH);
+      cr.setSourceRGBA(ar, ag, ab, 0.18);
+      cr.setLineWidth(5.5);
+      cr.stroke();
+
+      // Deep translucent obsidian fill + crisp glowing perimeter
+      traceHudShape(cr, width, height, capH);
+      cr.setSourceRGBA(0.016, 0.044, 0.068, 0.92);
+      cr.fillPreserve();
+      cr.setSourceRGBA(ar, ag, ab, aa);
+      cr.setLineWidth(1.45);
+      cr.stroke();
+
+      // Subtle technical divider inside top-right stem shoulder
+      cr.newPath();
+      cr.moveTo(STEM_LEFT + 22, capH + 6);
+      cr.lineTo(width - 14, capH + 6);
+      cr.setSourceRGBA(ar, ag, ab, 0.28);
+      cr.setLineWidth(1.0);
+      cr.stroke();
+
+      // Crisp corner brackets at top-right & bottom-right
+      cr.newPath();
+      cr.moveTo(width - 26, 5);
+      cr.lineTo(width - 5, 5);
+      cr.lineTo(width - 5, 26);
+      cr.moveTo(width - 26, height - 5);
+      cr.lineTo(width - 5, height - 5);
+      cr.lineTo(width - 5, height - 26);
+      cr.setSourceRGBA(0.21, 1.0, 0.69, 0.78);
+      cr.setLineWidth(1.5);
+      cr.stroke();
+
+      cr.$dispose();
+    } catch (_e) {
+      // Never throw inside a GNOME Shell repaint handler.
+    }
+  }
+
+  _paintLogo(area) {
+    try {
+      const [width, height] = area.get_surface_size();
+      const size = Math.min(width || LOGO_SIZE, height || LOGO_SIZE);
+      if (size <= 0) return;
+      const cr = area.get_context();
+      cr.setOperator(0); // CLEAR
+      cr.paint();
+      cr.setOperator(2); // OVER
+      drawSkydyveLogo(cr, size);
+      cr.$dispose();
+    } catch (_e) {
+      // Never throw inside repaint.
     }
   }
 
   _buildWidget() {
-    const root = new St.BoxLayout({
-      vertical: true,
+    const root = new St.Widget({
+      layout_manager: new Clutter.BinLayout(),
       style_class: 'skydyve-hud',
       reactive: false,
       track_hover: false,
     });
     try { root.can_focus = false; } catch (_e) { /* ignore */ }
 
-    // Header: status dot, title, state badge.
+    // Layer 0: Custom sculpted Cairo silhouette + subtle frame ticks for the open bay.
+    this._bg = new St.DrawingArea({
+      style_class: 'skydyve-hud-canvas',
+      x_expand: true,
+      y_expand: true,
+      reactive: false,
+    });
+    this._bg.connect('repaint', (area) => this._paintBackdrop(area));
+    root.add_child(this._bg);
+
+    // Layer 1: Transparent content grid (top wing + horizontal [dialogue bay | right stem]).
+    const content = new St.BoxLayout({
+      vertical: true,
+      style_class: 'skydyve-hud-content',
+      x_expand: true,
+      y_expand: true,
+      reactive: false,
+    });
+
+    // ---- Top Wing ----
+    const topWing = new St.BoxLayout({
+      vertical: true,
+      style_class: 'skydyve-hud-wing',
+      x_expand: true,
+      reactive: false,
+    });
+
     const header = new St.BoxLayout({ style_class: 'skydyve-hud-header', reactive: false });
-    this._statusDot = new St.Widget({ style_class: 'skydyve-hud-dot', y_align: Clutter.ActorAlign.CENTER });
+    this._logoArea = new St.DrawingArea({
+      style_class: 'skydyve-hud-logo',
+      width: LOGO_SIZE,
+      height: LOGO_SIZE,
+      y_align: Clutter.ActorAlign.CENTER,
+      reactive: false,
+    });
+    this._logoArea.connect('repaint', (area) => this._paintLogo(area));
+    this._statusDot = new St.Widget({
+      style_class: 'skydyve-hud-dot',
+      y_align: Clutter.ActorAlign.CENTER,
+    });
     this._title = new St.Label({
       text: 'SKYDYVE // HUD',
       style_class: 'skydyve-hud-title',
@@ -219,37 +354,43 @@ export class SkydyveHud {
       style_class: 'skydyve-hud-state',
       y_align: Clutter.ActorAlign.CENTER,
     });
+    header.add_child(this._logoArea);
     header.add_child(this._statusDot);
     header.add_child(this._title);
     header.add_child(this._stateLabel);
-    root.add_child(header);
+    topWing.add_child(header);
 
-    // Voice + audio meter line.
-    const voiceRow = this._makeRow('VOICE');
-    this._voiceValue = voiceRow.value;
-    root.add_child(voiceRow.box);
-
-    const meterRow = new St.BoxLayout({ style_class: 'skydyve-hud-row', reactive: false });
-    const meterLabel = new St.Label({ text: 'MIC', style_class: 'skydyve-hud-key' });
-    const meterTrack = new St.BoxLayout({ style_class: 'skydyve-meter', reactive: false });
+    // Mic bar + wake word + live model link badge inside wing.
+    const meterRow = new St.BoxLayout({ style_class: 'skydyve-hud-meter-row', reactive: false });
+    const meterLabel = new St.Label({
+      text: 'MIC',
+      style_class: 'skydyve-hud-key-tight',
+      y_align: Clutter.ActorAlign.CENTER,
+    });
+    const meterTrack = new St.BoxLayout({
+      style_class: 'skydyve-meter',
+      y_align: Clutter.ActorAlign.CENTER,
+      reactive: false,
+    });
     this._meterFill = new St.Widget({ style_class: 'skydyve-meter-fill' });
     setActorWidth(this._meterFill, 2);
     meterTrack.add_child(this._meterFill);
-    const wakeLabel = new St.Label({ text: 'WAKE --', style_class: 'skydyve-hud-mini' });
+    this._wakeValue = new St.Label({
+      text: 'WAKE --',
+      style_class: 'skydyve-hud-mini',
+      x_expand: true,
+      y_align: Clutter.ActorAlign.CENTER,
+    });
+    this._modelBadge = new St.Label({
+      text: 'LINK: --',
+      style_class: 'skydyve-hud-model-badge',
+      y_align: Clutter.ActorAlign.CENTER,
+    });
     meterRow.add_child(meterLabel);
     meterRow.add_child(meterTrack);
-    meterRow.add_child(wakeLabel);
-    this._wakeValue = wakeLabel;
-    root.add_child(meterRow);
-
-    // Compact stats rows.
-    this._engineValue = this._addRow(root, 'ENGINE');
-    this._contextValue = this._addRow(root, 'CTX');
-    this._targetValue = this._addRow(root, 'TARGET');
-    this._taskValue = this._addRow(root, 'TASK');
-    this._lastValue = this._addRow(root, 'LAST');
-    this._queueValue = this._addRow(root, 'QUEUE');
-    this._inputValue = this._addRow(root, 'INPUT');
+    meterRow.add_child(this._wakeValue);
+    meterRow.add_child(this._modelBadge);
+    topWing.add_child(meterRow);
 
     // Controls: mute/unmute, push-to-talk, replay greeting.
     const controls = new St.BoxLayout({ style_class: 'skydyve-hud-controls', reactive: false });
@@ -261,9 +402,9 @@ export class SkydyveHud {
     controls.add_child(this._toggleBtn);
     controls.add_child(this._talkBtn);
     controls.add_child(this._replayBtn);
-    root.add_child(controls);
+    topWing.add_child(controls);
 
-    // Greeting panel (same widget; typewriter reveal, then auto-collapses).
+    // Collapsible briefing drawer inside top wing.
     this._greeting = new St.BoxLayout({
       vertical: true,
       style_class: 'skydyve-hud-greeting',
@@ -288,7 +429,7 @@ export class SkydyveHud {
       const ct = this._greetingLabel.clutter_text;
       if (ct) {
         ct.line_wrap = true;
-        ct.line_wrap_mode = Pango.WrapMode.WORDCHAR;
+        ct.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
         ct.ellipsize = Pango.EllipsizeMode.NONE;
       }
     } catch (_e) {
@@ -296,18 +437,180 @@ export class SkydyveHud {
     }
     this._greeting.add_child(greetingHead);
     this._greeting.add_child(this._greetingLabel);
-    root.add_child(this._greeting);
+    topWing.add_child(this._greeting);
 
+    this._topWing = topWing;
+    content.add_child(topWing);
+
+    // ---- Lower Body: [Open-Bay Live Dialogue | Right Telemetry Stem] ----
+    const body = new St.BoxLayout({
+      vertical: false,
+      style_class: 'skydyve-hud-body',
+      x_expand: true,
+      y_expand: true,
+      reactive: false,
+    });
+
+    // Left: Open-bay dialogue feed (empty space within W x H under the wing waves & left of the stem fin).
+    const bay = new St.BoxLayout({
+      vertical: true,
+      style_class: 'skydyve-hud-dialogue-bay',
+      width: BAY_WIDTH,
+      x_expand: true,
+      y_align: Clutter.ActorAlign.FILL,
+      reactive: false,
+    });
+    const bayHead = new St.BoxLayout({ style_class: 'skydyve-comms-head', reactive: false });
+    const bayTitle = new St.Label({
+      text: '// COMMS',
+      style_class: 'skydyve-comms-title',
+      x_expand: true,
+    });
+    this._commsPill = new St.Label({
+      text: '○ STANDBY',
+      style_class: 'skydyve-comms-pill',
+    });
+    bayHead.add_child(bayTitle);
+    bayHead.add_child(this._commsPill);
+    bay.add_child(bayHead);
+
+    this._dialogueFeed = new St.BoxLayout({
+      vertical: true,
+      style_class: 'skydyve-dlg-feed',
+      x_expand: true,
+      reactive: false,
+    });
+    bay.add_child(this._dialogueFeed);
+    this._dialogueBay = bay;
+    body.add_child(bay);
+
+    // Right: Telemetry stem strictly inside the sculpted vertical wing.
+    const stem = new St.BoxLayout({
+      vertical: true,
+      style_class: 'skydyve-hud-stem',
+      width: STEM_WIDTH,
+      x_align: Clutter.ActorAlign.END,
+      y_align: Clutter.ActorAlign.START,
+      reactive: false,
+    });
+    this._voiceValue = this._addRow(stem, 'VOICE');
+    this._engineValue = this._addRow(stem, 'MODEL');
+    this._ttsValue = this._addRow(stem, 'TTS');
+    this._targetValue = this._addRow(stem, 'TARGET');
+    this._taskValue = this._addRow(stem, 'TASK');
+    this._lastValue = this._addRow(stem, 'LAST');
+    this._queueValue = this._addRow(stem, 'QUEUE');
+    this._inputValue = this._addRow(stem, 'INPUT');
+    this._stem = stem;
+    body.add_child(stem);
+
+    content.add_child(body);
+    root.add_child(content);
     this._root = root;
+
     try {
-      root.connect('notify::width', () => this._reposition());
+      root.connect('notify::width', () => { this._reposition(); this._queueRepaint(); });
+      root.connect('notify::height', () => this._queueRepaint());
+      topWing.connect('notify::height', () => this._queueRepaint());
     } catch (_e) {
       // ignore
     }
+
     const add = Main.layoutManager.addTopChrome
       ? Main.layoutManager.addTopChrome.bind(Main.layoutManager)
       : Main.layoutManager.addChrome.bind(Main.layoutManager);
     add(root, { affectsStruts: false, trackFullscreen: false });
+  }
+
+  _makeDialogueCard(entry) {
+    const isSkydyve = entry.role === 'skydyve';
+    const card = new St.BoxLayout({
+      vertical: true,
+      style_class: isSkydyve
+        ? `skydyve-dlg-item skydyve-dlg-skydyve${entry.speaking ? ' skydyve-dlg-active-speak' : ''}`
+        : `skydyve-dlg-item skydyve-dlg-user${entry.live ? ' skydyve-dlg-active-user' : ''}`,
+      x_expand: true,
+      reactive: false,
+    });
+    let tagText;
+    if (isSkydyve) {
+      const m = entry.model ? entry.model.toUpperCase() : '';
+      if (entry.speaking) tagText = m ? `SKYDYVE ◂ SPEAKING · ${m}` : 'SKYDYVE ◂ SPEAKING';
+      else tagText = m ? `SKYDYVE ◂ ${m}` : 'SKYDYVE ◂';
+    } else {
+      tagText = entry.live ? 'YOU ▸ DICTATING...' : 'YOU ▸';
+    }
+    const roleLabel = new St.Label({
+      text: tagText,
+      style_class: isSkydyve ? 'skydyve-dlg-role-skydyve' : 'skydyve-dlg-role-user',
+      reactive: false,
+    });
+    const textLabel = new St.Label({
+      text: entry.text,
+      style_class: isSkydyve ? 'skydyve-dlg-text-skydyve' : 'skydyve-dlg-text-user',
+      x_expand: true,
+      reactive: false,
+    });
+    try {
+      const ct = textLabel.clutter_text;
+      if (ct) {
+        ct.line_wrap = true;
+        ct.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
+        ct.ellipsize = Pango.EllipsizeMode.NONE;
+      }
+    } catch (_e) {
+      // ignore
+    }
+    card.add_child(roleLabel);
+    card.add_child(textLabel);
+    return card;
+  }
+
+  _renderDialogue(merged) {
+    if (!this._dialogueFeed) return;
+    const entries = Array.isArray(merged.dialogue) ? merged.dialogue : [];
+    const sig = JSON.stringify({
+      online: merged.online,
+      entries: entries.map((e) => [e.role, e.text, e.live, e.speaking, e.model]),
+    });
+    if (sig === this._dialogueSig) return;
+    this._dialogueSig = sig;
+    try {
+      if (typeof this._dialogueFeed.destroy_all_children === 'function') {
+        this._dialogueFeed.destroy_all_children();
+      } else {
+        const children = this._dialogueFeed.get_children ? this._dialogueFeed.get_children() : [];
+        for (const c of children) c.destroy();
+      }
+    } catch (_e) {
+      // ignore
+    }
+    if (!merged.online || entries.length === 0) {
+      this._dialogueFeed.add_child(
+        this._makeDialogueCard({
+          role: 'user',
+          text: merged.online ? 'Say "Skydyve..." or press TALK to dictate.' : 'Daemon offline — waiting for Skydyve.',
+          live: false,
+          speaking: false,
+          model: '',
+        })
+      );
+      this._dialogueFeed.add_child(
+        this._makeDialogueCard({
+          role: 'skydyve',
+          text: merged.online ? 'Model-powered replies appear & speak here.' : 'Talk-back standing by.',
+          live: false,
+          speaking: false,
+          model: merged.connectedModel || '',
+        })
+      );
+    } else {
+      for (const entry of entries.slice(-4)) {
+        this._dialogueFeed.add_child(this._makeDialogueCard(entry));
+      }
+    }
+    this._reposition();
+    this._queueRepaint();
   }
 
   _makeRow(key) {
@@ -332,9 +635,9 @@ export class SkydyveHud {
     return { box, value };
   }
 
-  _addRow(root, key) {
+  _addRow(parent, key) {
     const row = this._makeRow(key);
-    root.add_child(row.box);
+    parent.add_child(row.box);
     return row.value;
   }
 
@@ -360,7 +663,10 @@ export class SkydyveHud {
 
   _connectLayout() {
     try {
-      const sig = Main.layoutManager.connect('monitors-changed', () => this._reposition());
+      const sig = Main.layoutManager.connect('monitors-changed', () => {
+        this._reposition();
+        this._queueRepaint();
+      });
       this._layoutSignals.push([Main.layoutManager, sig]);
     } catch (_e) {
       // ignore
@@ -443,7 +749,6 @@ export class SkydyveHud {
       }
       this._applyState(state);
     });
-    // Release the in-flight flag even if no callback arrives.
     GLib.timeout_add(GLib.PRIORITY_DEFAULT, 2500, () => {
       this._refreshInFlight = false;
       return GLib.SOURCE_REMOVE;
@@ -453,7 +758,14 @@ export class SkydyveHud {
   _markOffline() {
     if (this._destroyed) return;
     this._refreshInFlight = false;
-    this._applyState({ ...this._state, online: false, voiceState: 'offline', voiceLevel: 0 });
+    this._applyState({
+      online: false,
+      voiceState: 'offline',
+      voiceSpeaking: false,
+      voiceLevel: 0,
+      modelConnected: false,
+      connectedModel: '',
+    });
   }
 
   _sendAction(action) {
@@ -482,6 +794,7 @@ export class SkydyveHud {
     if (show) {
       this._root.show();
       this._reposition();
+      this._queueRepaint();
     } else {
       this._root.hide();
     }
@@ -519,72 +832,108 @@ export class SkydyveHud {
 
   _applyState(partial) {
     if (this._destroyed || !this._root) return;
-    const merged = { ...this._state, ...(partial || {}) };
+    const merged = normalizeHudState(this._state, partial);
     this._state = merged;
 
-    const online = merged.online !== false;
-    const vstateRaw = String(merged.voiceState || (online ? 'ready' : 'offline')).toLowerCase();
-    const vstate = vstateRaw.toUpperCase();
-    const muted = merged.voiceAutoStart === false || vstateRaw === 'muted';
-    const level = Math.max(0, Math.min(1, Number(merged.voiceLevel) || 0));
+    const online = merged.online;
+    const vstateRaw = merged.voiceState;
+    const speaking = merged.voiceSpeaking || vstateRaw === 'speaking';
+    const vstate = speaking ? 'SPEAKING' : vstateRaw.toUpperCase();
+    const muted = !merged.voiceAutoStart || vstateRaw === 'muted';
+    const level = merged.voiceLevel;
+    const modelConnected = merged.modelConnected;
 
-    // Header state badge + dot.
     setLabelText(this._stateLabel, online ? vstate : 'OFFLINE');
-    try {
-      if (this._mutedShown !== muted || this._onlineShown !== online) {
-        this._mutedShown = muted;
-        this._onlineShown = online;
-        let rootClass = 'skydyve-hud';
-        if (!online) rootClass += ' skydyve-hud-offline';
-        else if (muted) rootClass += ' skydyve-hud-muted';
+    if (
+      this._mutedShown !== muted ||
+      this._onlineShown !== online ||
+      this._modelShown !== modelConnected ||
+      this._speakingShown !== speaking ||
+      this._voiceStateShown !== vstateRaw
+    ) {
+      this._mutedShown = muted;
+      this._onlineShown = online;
+      this._modelShown = modelConnected;
+      this._speakingShown = speaking;
+      this._voiceStateShown = vstateRaw;
+      let rootClass = 'skydyve-hud';
+      if (!online) rootClass += ' skydyve-hud-offline';
+      else if (speaking) rootClass += ' skydyve-hud-speaking';
+      else if (muted) rootClass += ' skydyve-hud-muted';
+      else if (vstateRaw === 'capturing') rootClass += ' skydyve-hud-capturing';
+      try {
         this._root.style_class = rootClass;
-        this._stateLabel.style_class = 'skydyve-hud-state';
+      } catch (_e) {
+        // ignore style errors
       }
-    } catch (_e) {
-      // ignore style errors
+      this._queueRepaint();
     }
 
-    const mode = String(merged.voiceMode || 'agent').toUpperCase();
-    const poweredBy = String(merged.voicePoweredBy || 'model').toLowerCase();
-    const engineLabel = poweredBy === 'model'
-      ? 'CONSUMING MODEL'
-      : (poweredBy === 'model+local' ? 'MODEL + OPTIONAL LOCAL' : 'LOCAL STT');
-    const voiceSummary = online
-      ? `${vstate} · ${mode}${merged.voiceError ? ' · ERR' : ''}`
-      : 'OFFLINE';
-    setLabelText(this._voiceValue, voiceSummary);
-    setLabelText(this._engineValue, online ? engineLabel : '--');
-    setLabelText(this._wakeValue, `WAKE ${merged.wakeWord ? merged.wakeWord.toUpperCase() : '--'}`);
+    const wakeText = merged.wakeWord ? merged.wakeWord.toUpperCase() : '--';
+    setLabelText(this._wakeValue, `WAKE ${wakeText}`);
+    const modelLabel = !online
+      ? 'LINK: --'
+      : (modelConnected ? `LINK: ${(merged.connectedModel || 'MODEL').toUpperCase()}` : 'LINK: STANDBY');
+    setLabelText(this._modelBadge, modelLabel);
 
-    // Audio level meter fill.
-    const px = online && !muted ? Math.max(2, Math.round(level * METER_WIDTH)) : 2;
+    const px = online && !muted ? Math.max(2, Math.round((speaking ? Math.max(level, 0.72) : level) * METER_WIDTH)) : 2;
     setActorWidth(this._meterFill, px);
 
-    const ctxParts = [merged.agent, merged.session, merged.run].filter((x) => x);
-    const ctxText = ctxParts.length ? ctxParts.join(' / ') : (merged.context || 'default');
-    setLabelText(this._contextValue, online ? ctxText : '--');
+    // Live comms pill in open dialogue bay
+    if (this._commsPill) {
+      let pillText = '○ STANDBY';
+      let pillClass = 'skydyve-comms-pill';
+      if (!online) {
+        pillText = '○ OFFLINE';
+      } else if (speaking) {
+        pillText = '● SPEAKING';
+        pillClass += ' skydyve-comms-pill-speak';
+      } else if (vstateRaw === 'capturing' || vstateRaw === 'processing') {
+        pillText = '● DICTATING';
+        pillClass += ' skydyve-comms-pill-user';
+      } else if (modelConnected) {
+        pillText = '● LINKED';
+        pillClass += ' skydyve-comms-pill-link';
+      }
+      setLabelText(this._commsPill, pillText);
+      try {
+        this._commsPill.style_class = pillClass;
+      } catch (_e) {
+        // ignore
+      }
+    }
+
+    // Stem telemetry rows
+    const mode = merged.voiceMode.toUpperCase();
+    setLabelText(this._voiceValue, online ? `${vstate} · ${mode}${merged.voiceError ? ' · ERR' : ''}` : 'OFFLINE');
+    const engineLabel = modelConnected
+      ? (merged.connectedModel || 'CONNECTED')
+      : (merged.voicePoweredBy === 'model' ? 'STANDBY' : merged.voicePoweredBy.toUpperCase());
+    setLabelText(this._engineValue, online ? engineLabel : '--');
+    const ttsLabel = !online
+      ? '--'
+      : (merged.talkBackEnabled ? (merged.ttsEngine || 'READY').toUpperCase() : 'OFF');
+    setLabelText(this._ttsValue, ttsLabel);
     const targetParts = [merged.targetApp, merged.target].filter((x) => x);
-    setLabelText(this._targetValue, online ? (targetParts.join(' — ') || 'none') : '--');
+    setLabelText(this._targetValue, online ? (targetParts.join(' · ') || 'none') : '--');
     setLabelText(this._taskValue, online ? (merged.task || 'idle') : '--');
     setLabelText(this._lastValue, online ? (merged.lastAction || 'none') : '--');
-    const inbox = Number(merged.voiceInbox) || 0;
-    setLabelText(this._queueValue, online ? `${inbox} pending` : '--');
-    const inputText = online
-      ? `${merged.backgroundInput || 'ATSPI/CDP/XSEND'} · ${merged.backgroundSafe === false ? 'CHECK' : 'BG-SAFE'}`
-      : 'OFFLINE';
-    setLabelText(this._inputValue, inputText);
+    setLabelText(this._queueValue, online ? `${merged.voiceInbox} pending` : '--');
+    setLabelText(
+      this._inputValue,
+      online ? (merged.backgroundSafe ? 'BG-SAFE' : 'CHECK') : 'OFFLINE'
+    );
 
     setButtonLabel(this._toggleBtn, muted ? 'UNMUTE' : 'MUTE');
 
-    // Greeting typewriter / compact collapse.
-    const showGreeting = online && merged.greetingVisible === true && merged.greetingEnabled !== false;
+    // Render live YOU vs SKYDYVE dialogue bay inside open frame space
+    this._renderDialogue(merged);
+
+    // Briefing drawer inside top wing
+    const showGreeting = online && merged.greetingVisible && merged.greetingEnabled;
     if (showGreeting) {
       if (merged.greetingSeq !== this._activeGreetingSeq) {
-        this._startGreeting(
-          String(merged.greetingSeq || ''),
-          String(merged.greetingTitle || 'SKYDYVE // ONLINE'),
-          Array.isArray(merged.greetingLines) ? merged.greetingLines : []
-        );
+        this._startGreeting(merged.greetingSeq, merged.greetingTitle, merged.greetingLines);
       }
       this._greeting.show();
     } else {
@@ -601,17 +950,19 @@ export class SkydyveHud {
     this._activeGreetingSeq = seq;
     this._typeTimer = clearSource(this._typeTimer);
     this._autoDismissTimer = clearSource(this._autoDismissTimer);
-    const cleanLines = lines.map((l) => String(l || '')).filter((l) => l.length > 0);
+    const cleanLines = (Array.isArray(lines) ? lines : []).map((l) => String(l || '')).filter((l) => l.length > 0);
     this._greetingFull = `${title}\n${cleanLines.map((l) => `▸ ${l}`).join('\n')}`;
     this._greetingShown = 0;
     this._greetingLabel.text = '';
     this._greeting.show();
+    this._queueRepaint();
     const tick = () => {
       this._typeTimer = 0;
       if (this._destroyed) return GLib.SOURCE_REMOVE;
-      this._greetingShown = Math.min(this._greetingFull.length, this._greetingShown + 2);
+      this._greetingShown = Math.min(this._greetingFull.length, this._greetingShown + 3);
       this._greetingLabel.text = this._greetingFull.slice(0, this._greetingShown);
       this._reposition();
+      this._queueRepaint();
       if (this._greetingShown < this._greetingFull.length) {
         this._typeTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, TYPE_MS, tick);
         return GLib.SOURCE_REMOVE;
@@ -620,6 +971,7 @@ export class SkydyveHud {
         this._autoDismissTimer = 0;
         if (this._destroyed) return GLib.SOURCE_REMOVE;
         this._greeting.hide();
+        this._queueRepaint();
         this._sendAction('dismissGreeting');
         return GLib.SOURCE_REMOVE;
       });

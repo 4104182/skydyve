@@ -499,11 +499,62 @@ class TestHudExtensionContract(unittest.TestCase):
         self.assertIn("_startGreeting", self.overlay_js)
         self.assertIn("_greetingFull.slice(0, this._greetingShown)", self.overlay_js)
         self.assertIn("voicePoweredBy", self.overlay_js)
-        self.assertIn("CONSUMING MODEL", self.overlay_js)
+        self.assertIn("drawSkydyveLogo", self.overlay_js)
+        self.assertIn("traceHudShape", self.overlay_js)
+        self.assertIn("skydyve-dlg-user", self.overlay_js)
+        self.assertIn("skydyve-dlg-skydyve", self.overlay_js)
         self.assertIn("skydyve-hud", self.css)
         self.assertIn("skydyve-hud-greeting", self.css)
         self.assertIn("skydyve-meter-fill", self.css)
+        self.assertIn("skydyve-dlg-user", self.css)
+        self.assertIn("skydyve-dlg-skydyve", self.css)
         self.assertIn("border", self.css)
+
+    def test_gjs_variant_unpack_and_dialogue_normalization(self) -> None:
+        gjs = shutil.which("gjs")
+        if not gjs:
+            self.skipTest("gjs not installed")
+        hud_core_uri = (self.ext_dir / "hud_core.js").resolve().as_uri()
+        script = f"""
+import GLib from 'gi://GLib';
+import {{dictFromVariant, normalizeHudState}} from '{hud_core_uri}';
+
+const inner = {{
+  online: GLib.Variant.new_boolean(true),
+  voiceState: GLib.Variant.new_string('speaking'),
+  voiceSpeaking: GLib.Variant.new_boolean(true),
+  wakeWord: GLib.Variant.new_string('skydyve'),
+  modelConnected: GLib.Variant.new_boolean(true),
+  connectedModel: GLib.Variant.new_string('claude-opus'),
+  ttsEngine: GLib.Variant.new_string('edge-tts'),
+  dialogueJson: GLib.Variant.new_string(JSON.stringify([
+    {{id: 'u1', role: 'user', text: 'Open files', live: false, speaking: false}},
+    {{id: 's1', role: 'skydyve', text: 'Opened Files below.', model: 'claude-opus', live: false, speaking: true}},
+  ])),
+  greetingLines: GLib.Variant.new_strv(['Line A', 'Line B']),
+}};
+const boxed = new GLib.Variant('(a{{sv}})', [inner]);
+const dict = dictFromVariant(boxed.get_child_value(0));
+if (dict.wakeWord !== 'skydyve') throw new Error('wakeWord unwrap failed: ' + dict.wakeWord);
+if (dict.voiceSpeaking !== true) throw new Error('voiceSpeaking unwrap failed');
+const st = normalizeHudState({{}}, dict);
+if (st.wakeWord.toUpperCase() !== 'SKYDYVE') throw new Error('wakeWord not string');
+if (!st.voiceSpeaking) throw new Error('voiceSpeaking not bool');
+if (st.dialogue.length !== 2) throw new Error('expected 2 dialogue entries');
+if (st.dialogue[0].role !== 'user' || st.dialogue[1].role !== 'skydyve') throw new Error('roles wrong');
+if (st.dialogue[1].speaking !== true) throw new Error('speaking flag wrong');
+// Malformed safety check
+const safe = normalizeHudState(st, {{wakeWord: {{bad: true}}, dialogueJson: '{{not-json', voiceLevel: 'nan'}});
+if (typeof safe.wakeWord !== 'string') throw new Error('malformed wakeWord crashed');
+if (!Number.isFinite(safe.voiceLevel)) throw new Error('malformed voiceLevel not finite');
+print('gjs-variant-ok');
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".mjs", delete=True) as f:
+            f.write(script)
+            f.flush()
+            proc = subprocess.run([gjs, "-m", f.name], capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("gjs-variant-ok", proc.stdout)
 
     def test_overlay_js_parses_as_module(self) -> None:
         node = shutil.which("node")
@@ -517,6 +568,153 @@ class TestHudExtensionContract(unittest.TestCase):
             timeout=10,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
+class TestTalkBackDialogueAndVadGuards(unittest.TestCase):
+    def test_vad_rejects_single_spike_and_ambient_hum(self) -> None:
+        import io
+        import struct
+        from skydyve.voice import CHUNK_BYTES, record_utterance
+
+        def make_chunk(amp: int) -> bytes:
+            return struct.pack(f"<{CHUNK_BYTES // 2}h", *([amp] * (CHUNK_BYTES // 2)))
+
+        # Single loud click surrounded by silence must NOT trigger onset_chunks=2.
+        spike = make_chunk(0) * 3 + make_chunk(900) + make_chunk(0) * 6
+        with tempfile.TemporaryDirectory() as tmp:
+            res_spike = record_utterance(
+                Path(tmp) / "spike.wav",
+                timeout=1.0,
+                energy_threshold=450.0,
+                onset_chunks=2,
+                min_speech_chunks=3,
+                pcm_stream=io.BytesIO(spike),
+            )
+            self.assertTrue(res_spike["ok"])
+            self.assertFalse(res_spike["speechDetected"])
+
+            # Constant low ambient hum above threshold (no silence baseline) -> ambientTooHigh.
+            hum = make_chunk(520) * 18
+            res_hum = record_utterance(
+                Path(tmp) / "hum.wav",
+                timeout=1.0,
+                max_duration=1.8,
+                energy_threshold=450.0,
+                onset_chunks=2,
+                min_speech_chunks=3,
+                pcm_stream=io.BytesIO(hum),
+            )
+            self.assertTrue(res_hum["ok"])
+            self.assertFalse(res_hum["speechDetected"])
+            self.assertTrue(res_hum.get("ambientTooHigh"))
+
+    def test_voice_wait_get_audio_dictate_speak_and_resolve_dialogue(self) -> None:
+        spoken_calls: list[dict] = []
+
+        def fake_speak(text: str, **kwargs):
+            spoken_calls.append({"text": text, **kwargs})
+            return {"ok": True, "engine": "mock-tts", "text": text, "played": True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wav = Path(tmp) / "u1.wav"
+            wav.write_bytes(b"RIFFtest")
+            vm = VoiceManager(
+                recorder_fn=lambda **_k: {"ok": True, "speechDetected": False},
+                speak_fn=fake_speak,
+                settings_path=Path(tmp) / "settings.json",
+                which=lambda name: "/usr/bin/pw-record" if name in ("pw-record", "pw-play") else None,
+                client_info_provider=lambda: {
+                    "modelConnected": True,
+                    "connectedModels": ["test-model"],
+                    "primaryModel": "test-model",
+                },
+            )
+            # Dictate updates user turn cleanly
+            d_res = vm.dictate("Open terminal", utterance_id="u-1", final=True)
+            self.assertTrue(d_res["ok"])
+            self.assertEqual(vm.status()["lastUserText"], "Open terminal")
+
+            # Resolve with reply auto-triggers model-powered talk-back
+            r_res = vm.resolve(
+                utterance_id="u-1",
+                transcript="Open terminal",
+                intent="launch terminal",
+                reply="Opening terminal in the background.",
+                speak=True,
+            )
+            self.assertTrue(r_res["ok"])
+            self.assertTrue(r_res["spoken"])
+            deadline = time.monotonic() + 2.0
+            while not spoken_calls and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(len(spoken_calls), 1)
+            self.assertEqual(spoken_calls[0]["text"], "Opening terminal in the background.")
+
+            st = vm.status()
+            roles = [d["role"] for d in st["dialogue"]]
+            self.assertIn("user", roles)
+            self.assertIn("skydyve", roles)
+            self.assertEqual(st["lastReply"], "Opening terminal in the background.")
+            self.assertTrue(st["modelConnected"])
+            self.assertEqual(st["primaryModel"], "test-model")
+
+            # Direct speak(wait=True) returns engine and clears speaking flag
+            sp = vm.speak("Ready for your next command.", wait=True)
+            self.assertTrue(sp["ok"])
+            self.assertEqual(sp["engine"], "mock-tts")
+            self.assertFalse(vm.status()["speaking"])
+
+            # Enqueue + wait + get_audio
+            vm._enqueue_and_maybe_execute(
+                transcript=None,
+                audio_path=str(wav),
+                engine="audio-only",
+                duration_ms=500,
+            )
+            w = vm.wait(timeout=1.0, clear=False)
+            self.assertTrue(w["received"])
+            ga = vm.get_audio(utterance_id=w["id"])
+            self.assertTrue(ga["ok"])
+            self.assertTrue(ga["audioExists"])
+
+    def test_mcp_voice_inbox_resource_and_sampling_parser(self) -> None:
+        from skydyve.mcp_server import VOICE_INBOX_URI, _parse_sampling_payload, handle_message
+
+        tr, rp = _parse_sampling_payload('```json\n{"transcript":"Check status","reply":"All systems online."}\n```')
+        self.assertEqual(tr, "Check status")
+        self.assertEqual(rp, "All systems online.")
+
+        subs: set[str] = set()
+        sub_resp = handle_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "resources/subscribe", "params": {"uri": VOICE_INBOX_URI}},
+            subscriptions=subs,
+        )
+        self.assertEqual(sub_resp["result"], {})
+        self.assertIn(VOICE_INBOX_URI, subs)
+
+        read_resp = handle_message(
+            {"jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": {"uri": VOICE_INBOX_URI}},
+            dispatcher=lambda tool, args: {"ok": True, "items": [], "count": 0},
+        )
+        self.assertIn("items", read_resp["result"]["contents"][0]["text"])
+
+    def test_overlay_state_exposes_dialogue_and_client_info(self) -> None:
+        eng = _make_engine()
+        eng._connected_clients = {
+            "c1": {"clientId": "c1", "name": "claude-test", "lastSeenAt": time.time()}
+        }
+        import threading as _t
+
+        eng._clients_lock = _t.RLock()
+        st = eng.overlay_state()
+        self.assertTrue(st["modelConnected"])
+        self.assertEqual(st["connectedModel"], "claude-test")
+        self.assertIn("dialogueJson", st)
+        self.assertIn("voiceSpeaking", st)
+        self.assertIn("talkBackEnabled", st)
+        self.assertIn("ttsEngine", st)
+        self.assertIn("userDictation", st)
+        self.assertIn("skydyveReply", st)
 
 
 if __name__ == "__main__":

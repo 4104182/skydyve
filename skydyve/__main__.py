@@ -89,11 +89,14 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("stop", help="Stop the Skydyve background daemon.")
     sub.add_parser("mcp", help="Run the stdio MCP server for AI agents.")
     sub.add_parser("pair", help="Pair the Wayland RemoteDesktop/ScreenCast portal once.")
-    sub.add_parser("uninstall", help="Uninstall Skydyve from agents and clean up files.")
+    p_uninst = sub.add_parser("uninstall", help="Uninstall Skydyve from agents and clean up files.")
+    p_uninst.add_argument("-y", "--yes", action="store_true", help="Skip uninstall confirmation dialogue.")
+    p_uninst.add_argument("--plain", action="store_true", help="Disable the sci-fi TUI confirmation/progress view.")
 
-    p_inst = sub.add_parser("install", help="Install missing deps, launcher, global skills, a11y, MCP, and pair.")
+    p_inst = sub.add_parser("install", help="Install missing deps, launcher, logo, global skills, a11y, MCP, and pair.")
     p_inst.add_argument("-y", "--yes", action="store_true", help="Run without interactive confirmation prompts (agent-friendly).")
     p_inst.add_argument("--non-interactive", action="store_true", help="Never prompt for sudo password or GUI pairing.")
+    p_inst.add_argument("--plain", action="store_true", help="Disable the sci-fi TUI and print JSON output.")
     p_inst.add_argument("--no-deps", action="store_true", help="Check dependencies only; do not auto-install missing system packages.")
     p_inst.add_argument("--no-ocr-deps", action="store_true", help="Do not auto-install optional tesseract-ocr when missing.")
     p_inst.add_argument("--no-workspace-deps", action="store_true", help="Do not auto-install optional Xvfb/Openbox background workspace packages.")
@@ -508,6 +511,13 @@ def _build_parser() -> argparse.ArgumentParser:
             "push-to-talk",
             "push_to_talk",
             "poll",
+            "wait",
+            "get-audio",
+            "get_audio",
+            "dictate",
+            "speak",
+            "stop-speaking",
+            "stop_speaking",
             "command",
             "calibrate",
             "configure",
@@ -521,10 +531,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_voice.add_argument("--persist", action="store_true")
     p_voice.add_argument("--stt-cmd", dest="stt_cmd")
     p_voice.add_argument("--stt-url", dest="stt_url")
+    p_voice.add_argument("--tts-cmd", dest="tts_cmd")
+    p_voice.add_argument("--tts-voice", dest="tts_voice")
+    p_voice.add_argument("--tts-rate", dest="tts_rate")
+    p_voice.add_argument("--audio-path", dest="audio_path")
+    p_voice.add_argument("--wait", action="store_true", help="Wait for TTS playback to finish for `voice speak`.")
+    p_voice.add_argument("--speak", dest="voice_speak", action=argparse.BooleanOptionalAction, default=None, help="Speak reply aloud during `voice resolve`.")
+    p_voice.add_argument("--talk-back", dest="voice_talk_back", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable automatic talk-back (configure).")
+    p_voice.add_argument("--interim", action="store_true", help="Mark `voice dictate` text as live interim rather than final.")
     p_voice.add_argument("--include-audio", dest="include_audio", choices=["auto", "always", "never"])
     p_voice.add_argument("--id", dest="utterance_id")
     p_voice.add_argument("--transcript")
     p_voice.add_argument("--intent")
+    p_voice.add_argument("--reply", help="Short model confirmation displayed on the HUD for `voice resolve`.")
     p_voice.add_argument("--tool")
     p_voice.add_argument("--tool-args", dest="tool_args", help="JSON object of tool args for `voice resolve`.")
     p_voice.add_argument("--timeout", type=float, default=8.0)
@@ -628,28 +647,78 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if res.get("ok") else 1
         if cmd == "install":
             from skydyve.installer import run_install
+            from skydyve.tui import InstallTUI, should_use_tui
 
-            res = run_install(
-                auto_install_deps=not ns.no_deps,
-                include_ocr=not ns.no_ocr_deps,
-                include_workspace=not ns.no_workspace_deps,
-                no_a11y=ns.no_a11y,
-                no_pair=ns.no_pair,
-                no_skills=ns.no_skills,
-                no_uinput=ns.no_uinput,
-                no_extension=ns.no_extension,
-                yes=ns.yes,
-                non_interactive=ns.non_interactive,
-                agents=ns.agent,
-            )
-            print(json.dumps(res, indent=2))
+            use_tui = should_use_tui(json_out=ns.json_out, plain=ns.plain)
+            if use_tui:
+                tui = InstallTUI()
+                tui.start()
+                res = run_install(
+                    auto_install_deps=not ns.no_deps,
+                    include_ocr=not ns.no_ocr_deps,
+                    include_workspace=not ns.no_workspace_deps,
+                    no_a11y=ns.no_a11y,
+                    no_pair=ns.no_pair,
+                    no_skills=ns.no_skills,
+                    no_uinput=ns.no_uinput,
+                    no_extension=ns.no_extension,
+                    yes=ns.yes,
+                    non_interactive=ns.non_interactive,
+                    agents=ns.agent,
+                    progress_callback=tui.update,
+                    pause_ui=tui.pause,
+                    resume_ui=tui.resume,
+                )
+                tui.render_summary(res)
+            else:
+                res = run_install(
+                    auto_install_deps=not ns.no_deps,
+                    include_ocr=not ns.no_ocr_deps,
+                    include_workspace=not ns.no_workspace_deps,
+                    no_a11y=ns.no_a11y,
+                    no_pair=ns.no_pair,
+                    no_skills=ns.no_skills,
+                    no_uinput=ns.no_uinput,
+                    no_extension=ns.no_extension,
+                    yes=ns.yes,
+                    non_interactive=ns.non_interactive,
+                    agents=ns.agent,
+                )
+                print(json.dumps(res, indent=2))
             dep_res = res.get("dependencyInstall") or {}
             return 0 if dep_res.get("requiredOk", dep_res.get("ok", True)) else 1
         if cmd == "uninstall":
             from skydyve.installer import run_uninstall
+            from skydyve.tui import UninstallTUI, should_use_tui
 
-            res = run_uninstall()
-            print(json.dumps(res, indent=2))
+            use_tui = should_use_tui(json_out=ns.json_out, plain=ns.plain)
+            if not ns.yes:
+                if use_tui:
+                    tui = UninstallTUI()
+                    if not tui.confirm():
+                        return 0
+                else:
+                    if not ns.json_out:
+                        sys.stderr.write("Proceed with Skydyve uninstall? [y/N] ")
+                        sys.stderr.flush()
+                    try:
+                        reply = sys.stdin.readline()
+                    except (OSError, EOFError, KeyboardInterrupt):
+                        reply = ""
+                    if (reply or "").strip().lower() not in ("y", "yes"):
+                        if ns.json_out:
+                            print(json.dumps({"cancelled": True}))
+                        else:
+                            print("Skydyve uninstall cancelled.")
+                        return 0
+            if use_tui:
+                tui = UninstallTUI()
+                tui.start()
+                res = run_uninstall(progress_callback=tui.update)
+                tui.render_summary(res)
+            else:
+                res = run_uninstall()
+                print(json.dumps(res, indent=2))
             return 0
         if cmd == "pair":
             res = send_request("pair", {}, timeout=180.0, auto_start=True)
@@ -1125,7 +1194,7 @@ def main(argv: list[str] | None = None) -> int:
             _print_result(res, json_out=True)
             return 0 if not (isinstance(res, dict) and res.get("ok") is False) else 1
         if cmd == "voice":
-            voice_action = "push_to_talk" if ns.action == "push-to-talk" else ns.action
+            voice_action = ns.action.replace("-", "_")
             args = {
                 "action": voice_action,
                 "timeout": ns.timeout,
@@ -1154,6 +1223,22 @@ def main(argv: list[str] | None = None) -> int:
                 args["sttCommand"] = ns.stt_cmd
             if ns.stt_url is not None:
                 args["sttUrl"] = ns.stt_url
+            if ns.tts_cmd is not None:
+                args["ttsCommand"] = ns.tts_cmd
+            if ns.tts_voice is not None:
+                args["ttsVoice"] = ns.tts_voice
+            if ns.tts_rate is not None:
+                args["ttsRate"] = ns.tts_rate
+            if ns.audio_path is not None:
+                args["audioPath"] = ns.audio_path
+            if ns.wait:
+                args["wait"] = True
+            if ns.voice_speak is not None:
+                args["speak"] = bool(ns.voice_speak)
+            if ns.voice_talk_back is not None:
+                args["talkBack"] = bool(ns.voice_talk_back)
+            if ns.interim:
+                args["final"] = False
             if ns.include_audio is not None:
                 args["includeAudio"] = ns.include_audio
             if ns.utterance_id is not None:
@@ -1162,6 +1247,8 @@ def main(argv: list[str] | None = None) -> int:
                 args["transcript"] = ns.transcript
             if ns.intent is not None:
                 args["intent"] = ns.intent
+            if ns.reply is not None:
+                args["reply"] = ns.reply
             if ns.tool is not None:
                 args["tool"] = ns.tool
             if ns.tool_args is not None:

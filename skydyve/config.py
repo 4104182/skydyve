@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import ctypes
 import json
+import logging
 import os
 import tempfile
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
@@ -28,12 +30,34 @@ def set_process_name(name: str = PROCESS_NAME, *, with_glib: bool = False) -> bo
             gi.require_version("GLib", "2.0")
             from gi.repository import GLib
 
-            GLib.set_prgname(name)
-            if not GLib.get_application_name():
-                GLib.set_application_name(name)
+            # Lowercase prgname matches skydyve.desktop & skydyve.svg for shell/icon association.
+            GLib.set_prgname(name.lower())
+            GLib.set_application_name(name)
         except Exception:
             pass
     return ok
+
+
+def configure_logging(log_path: Path | None = None, *, level: int = logging.INFO) -> logging.Logger:
+    """Configure the rotating file logger identifying Skydyve daemon activity."""
+    target = Path(log_path) if log_path is not None else LOG_PATH
+    logger = logging.getLogger("skydyve")
+    logger.setLevel(level)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        resolved = str(target.resolve())
+        for existing in logger.handlers:
+            if isinstance(existing, RotatingFileHandler) and getattr(existing, "baseFilename", None) == resolved:
+                return logger
+        handler = RotatingFileHandler(target, maxBytes=1_048_576, backupCount=2, encoding="utf-8")
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s [Skydyve pid=%(process)d] %(levelname)s %(name)s: %(message)s")
+        )
+        logger.addHandler(handler)
+        logger.propagate = False
+    except OSError:
+        pass
+    return logger
 
 
 def _xdg_dir(env_var: str, fallback: Path) -> Path:
@@ -103,6 +127,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "voiceMaxDurationSeconds": 15.0,
     "voiceAutoDispatch": False,
     "voiceSttCommand": None,
+    "voiceTalkBack": True,
+    "voiceTtsCommand": None,
+    "voiceTtsVoice": "en-US-AndrewNeural",
+    "voiceTtsRate": "+0%",
     "zOrderPolicy": "background",
     "backgroundPlacement": "below",
     "focusLeaseIdleMs": 1500,

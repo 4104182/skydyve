@@ -1153,6 +1153,7 @@ class WaylandPortalBackend(DesktopBackend):
             notif = {
                 "title": GLib.Variant("s", "Skydyve — Action Required"),
                 "body": GLib.Variant("s", message),
+                "icon": GLib.Variant("s", "skydyve"),
                 "priority": GLib.Variant("s", "high"),
                 "default-action": GLib.Variant("s", "continue"),
                 "buttons": GLib.Variant(
@@ -1180,7 +1181,7 @@ class WaylandPortalBackend(DesktopBackend):
         except Exception:
             try:
                 subprocess.Popen(
-                    ["notify-send", "-u", "critical", "Skydyve — Action Required", message],
+                    ["notify-send", "-i", "skydyve", "-u", "critical", "Skydyve — Action Required", message],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )

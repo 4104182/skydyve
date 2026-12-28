@@ -320,6 +320,14 @@ class SkydyveBridge extends GObject.Object {
   _export() {
     this._dbus = Gio.DBusExportedObject.wrapJSObject(IFACE, this);
     this._dbus.export(Gio.DBus.session, '/org/skydyve/Shell');
+    this._busOwnerId = Gio.bus_own_name(
+      Gio.BusType.SESSION,
+      'org.skydyve.Shell',
+      Gio.BusNameOwnerFlags.NONE,
+      null,
+      null,
+      null
+    );
   }
 
   // ---------------------------------------------------------------- D-Bus methods
@@ -487,6 +495,10 @@ export default class SkydyveBridgeExtension extends Extension {
         }
         if (this._bridge._dbus) {
           this._bridge._dbus.unexport();
+        }
+        if (this._bridge._busOwnerId) {
+          Gio.bus_unown_name(this._bridge._busOwnerId);
+          this._bridge._busOwnerId = 0;
         }
       } catch (_e) {
         // ignore

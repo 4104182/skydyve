@@ -199,10 +199,26 @@ class TestAuditFixes(unittest.TestCase):
         self.assertFalse(grab_node_focus(BrokenAtspiNode()))
 
     def test_occluded_visible_window_click_ref_guarded(self) -> None:
+        from skydyve.wm.base import WindowManagerProvider
+
+        class _NoopWm(WindowManagerProvider):
+            name = "noop"
+
+            def available(self) -> bool:
+                return False
+
+            def list_windows(self):
+                return []
+
         backend = FakeBackend()
         backend.session_type = "x11"
         guard = UserPriorityGuard(idle_provider=lambda: 9000, clock=FakeClock())
-        engine = self._engine(backend, user_guard=guard)
+        engine = SkydyveEngine(
+            backend,
+            user_guard=guard,
+            memory=self._mem,
+            wm_provider=_NoopWm(),
+        )
 
         occluded_entry = RefEntry(
             ref="e1",

@@ -4,5 +4,5 @@
   "description": "User-session bridge exposing window stack, background lowering, focus-preserving restore, and keep-below watches to the Skydyve daemon over D-Bus, plus a non-focus top-right sci-fi HUD that renders default-on Voice Mode state and greeting over org.skydyve.Overlay. No file I/O, no network, no persistence.",
   "shell-version": ["45", "46", "47", "48", "49", "50"],
   "session-modes": ["user"],
-  "version": 1
+  "version": 2
 }

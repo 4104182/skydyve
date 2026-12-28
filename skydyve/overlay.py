@@ -35,10 +35,10 @@ OVERLAY_ACTIONS = ("mute", "unmute", "pushToTalk", "replayGreeting", "dismissGre
 
 GREETING_TITLE = "SKYDYVE // ONLINE"
 GREETING_LINES = (
-    "Voice Mode is model-powered: the AI agent using Skydyve hears your speech and acts.",
+    "Voice Mode & talk-back are model-powered by the AI agent using Skydyve.",
     'Say "Skydyve..." or press TALK; MUTE/UNMUTE persists across restarts.',
-    "I can click, type, scroll, drag, open apps, and drive browser tabs.",
-    "I see through AT-SPI2 accessibility, browser CDP, and window geometry - never screenshots.",
+    "Live dictation (YOU) and model replies (SKYDYVE) print in the open bay.",
+    "I see through AT-SPI2 accessibility, browser CDP, and geometry - never screenshots.",
     "Input runs in the background without stealing your focus, pointer, or clipboard.",
     "If an app blocks background input, I say so and wait for idle or handoff.",
 )

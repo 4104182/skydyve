@@ -135,6 +135,8 @@ def compute_tool_timeout(
                 default,
                 float(params.get("timeout", 8.0)) + float(params.get("maxDuration", 15.0)) + 20.0,
             )
+        if action == "wait":
+            return max(default, float(params.get("timeout", 30.0)) + 15.0)
         if action == "calibrate":
             return max(default, float(params.get("duration", 2.0)) + 15.0)
     if name == "run_steps":
