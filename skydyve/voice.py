@@ -42,7 +42,8 @@ MAX_INBOX_ITEMS = 50
 MAX_DIALOGUE_ITEMS = 12
 VALID_VOICE_MODES = ("agent", "hybrid", "local")
 VALID_INCLUDE_AUDIO = ("auto", "always", "never")
-DEFAULT_TTS_VOICE = "en-US-AndrewNeural"
+DEFAULT_TTS_VOICE = "en-US-GuyNeural"
+FALLBACK_NEURAL_VOICES = ("en-US-GuyNeural", "en-US-AriaNeural", "en-US-AndrewNeural")
 DEFAULT_TTS_RATE = "+0%"
 _UNSET = object()
 
@@ -604,7 +605,7 @@ def synthesize_and_play(
             except Exception as exc:
                 errors.append(f"custom: {exc}")
 
-        # 4. Verified runnable neural edge-tts (with automatic uvx fallback if shim is broken).
+        # 4. Verified runnable neural edge-tts (with automatic uvx fallback + multi-voice retry on transient drops).
         edge_argv, edge_broken = _resolve_edge_tts_cmd(which)
         if edge_argv:
             ensure_dirs()
@@ -612,37 +613,49 @@ def synthesize_and_play(
             os.close(fd)
             tmp_mp3 = Path(raw_tmp)
             temp_files.append(tmp_mp3)
-            argv = [
-                *edge_argv,
-                "--voice",
-                str(tts_voice or DEFAULT_TTS_VOICE),
-                "--rate",
-                str(tts_rate or DEFAULT_TTS_RATE),
-                "--text",
-                cleaned,
-                "--write-media",
-                str(tmp_mp3),
-            ]
-            ok, err = _run_tts_process(argv, timeout=30.0, stop_event=stop_event, process_cb=process_cb)
-            if ok and tmp_mp3.is_file() and tmp_mp3.stat().st_size > 0:
-                play_ok, play_err = _play_audio_file(tmp_mp3, which=which, stop_event=stop_event, process_cb=process_cb)
-                if play_ok:
-                    return {
-                        "ok": True,
-                        "engine": "edge-tts",
-                        "outputMode": "edge-tts",
-                        "text": cleaned,
-                        "played": True,
-                        "voice": str(tts_voice or DEFAULT_TTS_VOICE),
-                        "viaUvx": len(edge_argv) > 1,
-                    }
+            primary_voice = str(tts_voice or DEFAULT_TTS_VOICE)
+            candidate_voices = [primary_voice, *(v for v in FALLBACK_NEURAL_VOICES if v != primary_voice)][:3]
+            for attempt_idx, voice_name in enumerate(candidate_voices):
                 if stop_event is not None and stop_event.is_set():
-                    return {"ok": False, "engine": "edge-tts", "outputMode": "edge-tts", "text": cleaned, "played": False, "stopped": True, "error": play_err}
-                errors.append(f"edge-tts playback: {play_err}")
-            else:
+                    return {"ok": False, "engine": "edge-tts", "outputMode": "edge-tts", "text": cleaned, "played": False, "stopped": True, "error": "Speech stopped."}
+                if attempt_idx > 0:
+                    time.sleep(0.35)
+                try:
+                    tmp_mp3.write_bytes(b"")
+                except OSError:
+                    pass
+                argv = [
+                    *edge_argv,
+                    "--voice",
+                    voice_name,
+                    "--rate",
+                    str(tts_rate or DEFAULT_TTS_RATE),
+                    "--text",
+                    cleaned,
+                    "--write-media",
+                    str(tmp_mp3),
+                ]
+                ok, err = _run_tts_process(argv, timeout=25.0, stop_event=stop_event, process_cb=process_cb)
+                if ok and tmp_mp3.is_file() and tmp_mp3.stat().st_size > 0:
+                    play_ok, play_err = _play_audio_file(tmp_mp3, which=which, stop_event=stop_event, process_cb=process_cb)
+                    if play_ok:
+                        return {
+                            "ok": True,
+                            "engine": "edge-tts",
+                            "outputMode": "edge-tts",
+                            "text": cleaned,
+                            "played": True,
+                            "voice": voice_name,
+                            "viaUvx": len(edge_argv) > 1,
+                            "attempts": attempt_idx + 1,
+                        }
+                    if stop_event is not None and stop_event.is_set():
+                        return {"ok": False, "engine": "edge-tts", "outputMode": "edge-tts", "text": cleaned, "played": False, "stopped": True, "error": play_err}
+                    errors.append(f"edge-tts playback ({voice_name}): {play_err}")
+                    break
                 if stop_event is not None and stop_event.is_set():
                     return {"ok": False, "engine": "edge-tts", "outputMode": "edge-tts", "text": cleaned, "played": False, "stopped": True, "error": err}
-                errors.append(f"edge-tts: {err or 'empty output'}")
+                errors.append(f"edge-tts ({voice_name}): {err or 'empty output'}")
         elif edge_broken:
             errors.append(f"edge-tts: skipped broken shim at {edge_broken}")
 

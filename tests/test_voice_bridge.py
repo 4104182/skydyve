@@ -242,6 +242,82 @@ class TestAgentVoiceBridge(unittest.TestCase):
         self.assertTrue(res["viaUvx"])
         self.assertEqual(captured_argv[0][:4], ["/fake/uvx", "--from", "edge-tts", "edge-tts"])
 
+    def test_run_agy_turn_flag_format_and_model_fallback(self) -> None:
+        from skydyve.voice_bridge import _run_agy_turn
+
+        calls: list[list[str]] = []
+
+        def fake_run(argv, **_kw):
+            calls.append(list(argv))
+            if "--model" in argv:
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps({
+                        "conversation_id": "",
+                        "status": "ERROR",
+                        "response": "",
+                        "error": "invalid model selection (--model bad)",
+                    }),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout="warning line\n" + json.dumps({
+                    "conversation_id": "conv-snake-99",
+                    "status": "SUCCESS",
+                    "response": '{"matchedWakeWord": true, "transcript": "hey skydyve status", "intent": "status", "reply": "Online."}',
+                }),
+                stderr="",
+            )
+
+        with patch("skydyve.voice_bridge.subprocess.run", side_effect=fake_run):
+            parsed = _run_agy_turn(
+                "/tmp/sample.wav",
+                wake_word="skydyve",
+                require_wake_word=True,
+                conversation_id=None,
+                which=lambda b: "/usr/bin/agy" if b == "agy" else None,
+            )
+
+        self.assertEqual(len(calls), 2)
+        # First call passes --output-format json before --print=... (never bare --print followed by --output-format)
+        self.assertEqual(calls[0][:3], ["/usr/bin/agy", "--output-format", "json"])
+        self.assertIn("--model", calls[0])
+        self.assertTrue(calls[0][-1].startswith("--print="))
+        # Second call retries cleanly without --model
+        self.assertNotIn("--model", calls[1])
+        self.assertTrue(calls[1][-1].startswith("--print="))
+        self.assertEqual(parsed["conversationId"], "conv-snake-99")
+        self.assertEqual(parsed["transcript"], "hey skydyve status")
+        self.assertEqual(parsed["reply"], "Online.")
+
+    def test_edge_tts_retries_fallback_neural_voice_before_espeak(self) -> None:
+        attempts: list[str] = []
+
+        def fake_tts(argv, **_kw):
+            v = argv[argv.index("--voice") + 1]
+            attempts.append(v)
+            if len(attempts) == 1:
+                return False, "ConnectionClosedBeforeAudio: 1006"
+            out_idx = argv.index("--write-media") + 1
+            Path(argv[out_idx]).write_bytes(b"ID3valid")
+            return True, None
+
+        with patch("skydyve.voice._resolve_edge_tts_cmd", return_value=(["/usr/bin/edge-tts"], None)), patch(
+            "skydyve.voice._run_tts_process", side_effect=fake_tts
+        ), patch("skydyve.voice._play_audio_file", return_value=(True, None)), patch(
+            "skydyve.voice.time.sleep"
+        ), patch.dict(os.environ, {}, clear=True):
+            res = synthesize_and_play("Hello retry.", tts_voice="en-US-GuyNeural", allow_offline_fallback=False)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["outputMode"], "edge-tts")
+        self.assertEqual(res["engine"], "edge-tts")
+        self.assertEqual(res["attempts"], 2)
+        self.assertEqual(attempts, ["en-US-GuyNeural", "en-US-AriaNeural"])
+
 
 def shutil_which_sentinel():
     import shutil

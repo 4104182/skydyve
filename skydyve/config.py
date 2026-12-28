@@ -131,7 +131,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "voiceSttCommand": None,
     "voiceTalkBack": True,
     "voiceTtsCommand": None,
-    "voiceTtsVoice": "en-US-AndrewNeural",
+    "voiceTtsVoice": "en-US-GuyNeural",
     "voiceTtsRate": "+0%",
     "voiceAiProvider": "auto",
     "voiceAiVoice": "",

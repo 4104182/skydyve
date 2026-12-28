@@ -166,10 +166,15 @@ def _parse_bridge_json(raw_text: str) -> dict[str, Any]:
     if not text:
         return {"matchedWakeWord": False, "transcript": "", "intent": "", "reply": "", "audioBase64": ""}
 
-    candidates = [text]
+    candidates: list[str] = [text]
     if text.startswith("```"):
         lines = [ln for ln in text.splitlines() if not ln.strip().startswith("```")]
         candidates.append("\n".join(lines).strip())
+    # Also scan individual lines bottom-up in case CLI emits warning lines before JSON envelope.
+    for ln in reversed(text.splitlines()):
+        stripped = ln.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            candidates.append(stripped)
     match = re.search(r"\{.*\}", text, flags=re.DOTALL)
     if match:
         candidates.append(match.group(0))
@@ -182,14 +187,25 @@ def _parse_bridge_json(raw_text: str) -> dict[str, Any]:
         except json.JSONDecodeError:
             continue
         if isinstance(obj, dict):
+            cid_outer = obj.get("conversation_id") or obj.get("conversationId") or obj.get("session_id")
+            if str(obj.get("status") or "").upper() == "ERROR" and obj.get("error"):
+                out_err: dict[str, Any] = {
+                    "error": str(obj["error"]),
+                    "matchedWakeWord": False,
+                    "transcript": "",
+                    "intent": "",
+                    "reply": "",
+                    "audioBase64": "",
+                }
+                if cid_outer:
+                    out_err["conversationId"] = str(cid_outer)
+                return out_err
             # Unwrap CLI JSON envelopes (e.g. agy --output-format json)
             for inner_key in ("response", "result", "text", "message", "output"):
                 if inner_key in obj and isinstance(obj[inner_key], str) and "transcript" not in obj and "reply" not in obj:
                     inner = _parse_bridge_json(obj[inner_key])
-                    if obj.get("conversationId") and "conversationId" not in inner:
-                        inner["conversationId"] = str(obj["conversationId"])
-                    elif obj.get("session_id") and "conversationId" not in inner:
-                        inner["conversationId"] = str(obj["session_id"])
+                    if cid_outer and "conversationId" not in inner:
+                        inner["conversationId"] = str(cid_outer)
                     return inner
             matched_raw = obj.get("matchedWakeWord")
             matched = True if matched_raw is None else bool(matched_raw)
@@ -204,9 +220,8 @@ def _parse_bridge_json(raw_text: str) -> dict[str, Any]:
                 "reply": reply,
                 "audioBase64": ab,
             }
-            cid = obj.get("conversationId") or obj.get("session_id")
-            if cid:
-                out["conversationId"] = str(cid)
+            if cid_outer:
+                out["conversationId"] = str(cid_outer)
             return out
 
     return {
@@ -318,27 +333,49 @@ def _run_agy_turn(
     require_wake_word: bool,
     conversation_id: str | None,
     which: Callable[[str], str | None],
-    timeout: float = 45.0,
+    timeout: float = 75.0,
 ) -> dict[str, Any]:
-    """Run signed-in Antigravity CLI (`agy --print`) with native WAV audio + MCP tools."""
+    """Run signed-in Antigravity CLI (`agy --output-format json --print=...`) with native WAV audio + MCP tools."""
     agy_bin = _which_cli("agy", which)
     if not agy_bin:
         raise RuntimeError("agy CLI not found")
     prompt = _build_voice_prompt(wav_path, wake_word=wake_word, require_wake_word=require_wake_word)
-    argv = [agy_bin, "--print", "--output-format", "json"]
-    if conversation_id:
-        argv.extend(["--conversation", conversation_id])
-    argv.append(prompt)
-    proc = subprocess.run(
-        argv,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip() or f"agy exited with status {proc.returncode}")
-    return _parse_bridge_json(proc.stdout)
+    default_model = os.environ.get("SKYDYVE_AGY_VOICE_MODEL", "Gemini Helium (Low)").strip() or None
+
+    def _build_argv(model_name: str | None) -> list[str]:
+        cmd = [agy_bin, "--output-format", "json"]
+        if model_name:
+            cmd.extend(["--model", model_name])
+        if conversation_id:
+            cmd.extend(["--conversation", conversation_id])
+        cmd.append(f"--print={prompt}")
+        return cmd
+
+    attempts: list[str | None] = [default_model, None] if default_model else [None]
+    last_err = "agy turn failed"
+    for idx, model_name in enumerate(attempts):
+        proc = subprocess.run(
+            _build_argv(model_name),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+        if "invalid model selection" in combined.lower() and idx + 1 < len(attempts):
+            last_err = combined.strip()
+            continue
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or "").strip() or (proc.stdout or "").strip() or f"agy exited with status {proc.returncode}")
+        parsed = _parse_bridge_json(proc.stdout)
+        if parsed.get("error"):
+            err_msg = str(parsed["error"])
+            if "invalid model selection" in err_msg.lower() and idx + 1 < len(attempts):
+                last_err = err_msg
+                continue
+            raise RuntimeError(err_msg)
+        return parsed
+    raise RuntimeError(last_err)
 
 
 def _run_gemini_cli_turn(
@@ -347,7 +384,7 @@ def _run_gemini_cli_turn(
     wake_word: str | None,
     require_wake_word: bool,
     which: Callable[[str], str | None],
-    timeout: float = 45.0,
+    timeout: float = 75.0,
 ) -> dict[str, Any]:
     """Run Gemini CLI with `@<wav_path>` multimodal audio attachment."""
     gem_bin = _which_cli("gemini", which)
@@ -454,7 +491,7 @@ class AgentVoiceBridge:
         which: Callable[[str], str | None] = shutil.which,
         runner_fn: Callable[..., dict[str, Any]] | None = None,
         transcribe_fn: Callable[[str], dict[str, Any]] | None = None,
-        timeout: float = 45.0,
+        timeout: float = 75.0,
     ) -> None:
         norm = str(mode or "auto").strip().lower()
         self._mode = norm if norm in VALID_AGENT_BRIDGE_MODES else "auto"
