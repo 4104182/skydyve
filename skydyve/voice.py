@@ -283,14 +283,16 @@ def _run_tts_process(
     stop_event: threading.Event | None = None,
     process_cb: Callable[[subprocess.Popen[Any] | None], None] | None = None,
 ) -> tuple[bool, str | None]:
-    """Run a TTS command while watching stop_event and timing out cleanly."""
+    """Run a TTS command while watching stop_event and timing out cleanly (no stderr pipe deadlock)."""
     proc: subprocess.Popen[bytes] | None = None
+    stderr_fh: Any = None
     try:
+        stderr_fh = tempfile.TemporaryFile()
         proc = subprocess.Popen(
             argv,
             stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=stderr_fh,
         )
         if process_cb is not None:
             process_cb(proc)
@@ -318,8 +320,8 @@ def _run_tts_process(
         if proc.returncode != 0:
             stderr_txt = ""
             try:
-                if proc.stderr is not None:
-                    stderr_txt = proc.stderr.read().decode("utf-8", errors="replace").strip()
+                stderr_fh.seek(0)
+                stderr_txt = stderr_fh.read().decode("utf-8", errors="replace").strip()
             except Exception:
                 pass
             return False, stderr_txt or f"{argv[0]} exited with status {proc.returncode}."
@@ -327,6 +329,11 @@ def _run_tts_process(
     except Exception as exc:
         return False, str(exc)
     finally:
+        if stderr_fh is not None:
+            try:
+                stderr_fh.close()
+            except Exception:
+                pass
         if process_cb is not None:
             process_cb(None)
 
@@ -616,7 +623,7 @@ def synthesize_and_play(
                 "--write-media",
                 str(tmp_mp3),
             ]
-            ok, err = _run_tts_process(argv, timeout=20.0, stop_event=stop_event, process_cb=process_cb)
+            ok, err = _run_tts_process(argv, timeout=30.0, stop_event=stop_event, process_cb=process_cb)
             if ok and tmp_mp3.is_file() and tmp_mp3.stat().st_size > 0:
                 play_ok, play_err = _play_audio_file(tmp_mp3, which=which, stop_event=stop_event, process_cb=process_cb)
                 if play_ok:
