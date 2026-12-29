@@ -6,6 +6,16 @@
 
 Background work is now the default: launches stay **below** your windows, actions target a **bound window**, `context` provides a live world model, and results report measured `zOrder`/effects. No image capture is needed or exposed to agents.
 
+## Previews
+
+| Expanded 50% B&W Honeycomb HUD | Collapsed Stacked Activity-Log Hex |
+| --- | --- |
+| ![Skydyve 50% B&W 8-hexagon honeycomb HUD](docs/previews/skydyve-hud.png) | ![Skydyve collapsed stacked hexagon showing live logs](docs/previews/skydyve-hud-collapsed.png) |
+
+| Full-Screen Mouse-Interactive Installer TUI | Live CLI Output (`doctor`, `context`, `voice status`) |
+| --- | --- |
+| ![Skydyve full-screen mouse-interactive installer TUI](docs/previews/skydyve-tui-preview.png) | ![Skydyve live CLI output](docs/previews/skydyve-cli-action.png) |
+
 ## Install
 
 Run the one-line installer. It checks the target machine and installs **only missing** prerequisites (`git`, `python3`, desktop packages, and optional OCR), installs `~/.local/bin/skydyve`, adds global `SKILL.md` files, configures detected MCP agents, enables silent session accessibility, installs the **Skydyve Bridge + HUD** GNOME Shell extension and single-instance daemon login autostart (`~/.config/autostart/skydyve-daemon.desktop`), and pairs the Wayland portal once. GNOME Shell loads the updated extension/HUD after one logout/login (Skydyve never logs you out automatically):
