@@ -550,6 +550,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_voice.add_argument("--voice-api-url", dest="voice_api_url", help="Custom HTTP voice API URL for `voice connect`.")
     p_voice.add_argument("--agent-bridge", dest="agent_bridge", choices=["auto", "custom", "gemini-api", "openai-api", "agy", "gemini", "claude", "codex", "opencode", "off"])
     p_voice.add_argument("--agent-cmd", dest="agent_cmd", help="Custom agent voice bridge command ({audio} placeholder).")
+    p_voice.add_argument("--agent-live", dest="agent_live", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable persistent ACP Live Voice Mode sessions.")
+    p_voice.add_argument("--acp-permission-policy", dest="acp_permission_policy", choices=["deny", "allow"], help="Permission policy for ACP permission requests.")
+    p_voice.add_argument("--stt-model", dest="stt_model", help="Local faster-whisper model size (default base.en).")
+    p_voice.add_argument("--piper-model", dest="piper_model", help="Path to a local Piper .onnx voice model.")
+    p_voice.add_argument("--follow-up-seconds", dest="follow_up_seconds", type=float, help="Seconds after a reply where follow-up speech needs no wake word.")
     p_voice.add_argument("--test", dest="voice_test", action="store_true", help="Speak a short confirmation test after `voice connect`.")
     p_voice.add_argument("--offline-fallback", dest="allow_offline_fallback", action=argparse.BooleanOptionalAction, default=None, help="Allow/forbid local offline TTS fallback when no AI/neural voice is configured.")
     p_voice.add_argument("--audio-path", dest="audio_path")
@@ -1311,6 +1316,16 @@ def main(argv: list[str] | None = None) -> int:
                 args["agentBridge"] = ns.agent_bridge
             if getattr(ns, "agent_cmd", None) is not None:
                 args["agentCommand"] = ns.agent_cmd
+            if getattr(ns, "agent_live", None) is not None:
+                args["agentLive"] = bool(ns.agent_live)
+            if getattr(ns, "acp_permission_policy", None) is not None:
+                args["acpPermissionPolicy"] = ns.acp_permission_policy
+            if getattr(ns, "stt_model", None) is not None:
+                args["sttModel"] = ns.stt_model
+            if getattr(ns, "piper_model", None) is not None:
+                args["piperModel"] = ns.piper_model
+            if getattr(ns, "follow_up_seconds", None) is not None:
+                args["followUpSeconds"] = ns.follow_up_seconds
             if getattr(ns, "voice_api_url", None) is not None:
                 args["voiceApiUrl"] = ns.voice_api_url
             if getattr(ns, "api_key", None) is not None:

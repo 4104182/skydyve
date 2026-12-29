@@ -673,7 +673,7 @@ class TestInstaller(unittest.TestCase):
         self.assertIn("[tool.setuptools.package-data]", pyproj)
         self.assertIn("assets/*", pyproj)
         self.assertIn("extension/skydyve-bridge@mo3-labs/*", pyproj)
-        self.assertIn('voice = ["edge-tts>=7.0", "faster-whisper>=1.0"]', pyproj)
+        self.assertIn('voice = ["edge-tts>=7.0", "faster-whisper>=1.0", "piper-tts>=1.2"]', pyproj)
 
         help_res = subprocess.run(["bash", str(repo_root / "install.sh"), "--help"], capture_output=True, text=True, timeout=10)
         self.assertEqual(help_res.returncode, 0)

@@ -6,7 +6,7 @@ Thanks for wanting to help build **Skydyve** — a free, open-source Linux deskt
 
 Every change should respect these guardrails:
 
-1. **Zero external pip dependencies for core Skydyve.** Core Python modules use only the standard library plus OS bindings (`gi` / AT-SPI2 / GTK / GStreamer / PipeWire). Optional voice packages (`edge-tts`, `faster-whisper`) live cleanly in isolated environments (`uv` tool or `~/.local/share/skydyve/voice-venv`).
+1. **Zero external pip dependencies for core Skydyve.** Core Python modules use only the standard library plus OS bindings (`gi` / AT-SPI2 / GTK / GStreamer / PipeWire). Optional voice packages (`piper-tts`, `edge-tts`, `faster-whisper`) live cleanly in isolated environments (`uv` tool or `~/.local/share/skydyve/voice-venv`), and the Piper voice model lives in `~/.local/share/skydyve/voice-models/`.
 2. **Context-first, no screenshot loops.** Agents understand the desktop via the live world model (`context`), AT-SPI2 semantic trees, browser CDP DOM/AX/events, and geometry — never by relying on screenshot capture.
 3. **Background-first & z-order safe.** Default `zOrderPolicy` is `"background"`. Launches stay below the user's windows, bound targets survive focus switches, and background routes never steal focus, move the real pointer, or touch the clipboard.
 4. **User input priority.** The human always wins. Foreground paths yield when the user is active (`yieldedToUser: true`). Never introduce silent focus stealing.
@@ -51,8 +51,9 @@ python3 -m compileall -q skydyve/
 | `skydyve/tools.py` | MCP/CLI tool schemas, `SkydyveEngine`, focus-free input router, target binding |
 | `skydyve/context.py` | Live OS context engine, sequenced delta events, occlusion & source health |
 | `skydyve/browser_cdp.py` | Headless Chromium CDP client (RFC 6455 WebSocket, DOM/AX/events, sequential typing) |
-| `skydyve/voice.py` | RMS VAD capture, `LocalSttWorker`, tolerant wake-word matching, talk-back TTS & player fallback |
-| `skydyve/voice_bridge.py` | `AgentVoiceBridge`, adaptive speech-or-text routing, connected-client matching, latest-wins queue |
+| `skydyve/voice.py` | RMS VAD capture, `LocalSttWorker`, tolerant wake-word matching, streamed Piper/edge-tts talk-back TTS, follow-up window, barge-in & player fallback |
+| `skydyve/voice_bridge.py` | `AgentVoiceBridge`, persistent ACP Live Voice Mode, adaptive speech-or-text routing, connected-client matching, latest-wins queue |
+| `skydyve/acp_client.py` | Pure-stdlib ACP stdio JSON-RPC client: persistent sessions, streamed updates, audio prompts, permissions, `session/cancel` |
 | `skydyve/_stt_worker.py` | Isolated `faster-whisper` subprocess worker run inside `voice-venv` |
 | `skydyve/mcp_server.py` | Stdio MCP JSON-RPC 2.0 server with persistent daemon IPC & auto-reconnect |
 | `skydyve/daemon.py` | Single-instance background daemon & `org.skydyve.Overlay` D-Bus publisher |

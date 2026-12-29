@@ -61,7 +61,7 @@ _OPTION_DESCRIPTIONS: dict[str, str] = {
     "opt:deps": "Checks apt/dnf/pacman and installs ONLY missing Linux desktop prerequisites.",
     "opt:ocr": "Installs tesseract-ocr as an optional fallback when AT-SPI2 trees are sparse.",
     "opt:workspace": "Installs Xvfb + Openbox for isolated hidden background desktops.",
-    "opt:voice": "Installs missing audio packages, neural edge-tts, and isolated faster-whisper STT.",
+    "opt:voice": "Installs missing audio packages, local Piper TTS + voice model, neural edge-tts, and isolated faster-whisper STT.",
     "opt:a11y": "Enables silent session accessibility bus (never launches an audio screen reader).",
     "opt:uinput": "Writes /etc/udev/rules.d/80-skydyve-uinput.rules for fast kernel input.",
     "opt:extension": "Installs GNOME Shell bridge & flush top-right 50% B&W honeycomb HUD.",
@@ -643,7 +643,7 @@ class InstallApp:
         self._selected_step: str = INSTALL_STEPS[0][0]
         self._logs: list[str] = [
             f"Session: {self.session_type} desktop detected",
-            "Voice module bundled (neural edge-tts + isolated faster-whisper STT)",
+            "Voice module bundled (local Piper TTS + isolated faster-whisper STT + ACP live)",
             "Click or hover any option on the left for details; wheel scrolls logs",
         ]
         self._log_scroll = 0  # 0 = pinned to bottom

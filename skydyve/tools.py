@@ -833,14 +833,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "voice",
         "description": (
-            "Default-on model-powered hands-free Voice Mode (mode='agent'). Skydyve is the "
-            "capture/telemetry layer: in agent mode it bypasses local STT and hands raw audio-only "
-            "audio to the consuming AI model to transcribe and interpret. Starts listening at "
-            "daemon/login startup with wake word 'skydyve', shows a top-right HUD, supports "
-            "mute/unmute and push_to_talk, and persists mute. Capture uses 16 kHz mono audio, RMS "
-            "VAD, and acoustic telemetry; the consuming model hears via inline MCP audio/wav or "
-            "audioPath, interprets intent with memory and desktop context, logs via 'resolve', and "
-            "tunes VAD via 'calibrate'/'configure'. Hybrid/local modes opt into local STT. "
+            "Default-on model-powered hands-free Live Voice Mode (mode='agent'). Persistent ACP "
+            "live sessions (agy acp / opencode acp) stream the connected agent's reply sentences "
+            "into local Piper TTS and the top-right HUD; local faster-whisper STT gates the "
+            "'skydyve' wake word and provides universal agent text, while raw audio is attached "
+            "when the agent advertises audio support. Starts listening at daemon/login startup, "
+            "supports mute/unmute, push_to_talk, wake-word follow-up turns, and barge-in via "
+            "session/cancel, and persists mute. Capture uses 16 kHz mono audio, RMS VAD, and "
+            "acoustic telemetry; the consuming model can also resolve via 'resolve' and tune VAD "
+            "via 'calibrate'/'configure'. Hybrid/local modes opt into local STT. "
             "Always backgroundSafe=true."
         ),
         "inputSchema": {
@@ -887,7 +888,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "voiceApiUrl": {"type": "string", "description": "Custom HTTP voice bridge URL for action='connect'."},
                 "agentBridge": {"type": "string", "enum": ["auto", "custom", "gemini-api", "openai-api", "agy", "gemini", "claude", "codex", "opencode", "off"], "description": "Autonomous agent voice input bridge."},
                 "agentCommand": {"type": ["string", "null"], "description": "Custom voice agent command template ({audio} placeholder)."},
-                "allowOfflineFallback": {"type": "boolean", "description": "Allow local offline fallback (espeak/piper) when no AI/neural voice is configured."},
+                "agentLive": {"type": "boolean", "description": "Enable persistent ACP Live Voice Mode sessions (streaming replies, follow-ups, barge-in)."},
+                "acpPermissionPolicy": {"type": "string", "enum": ["deny", "allow"], "description": "Permission policy for ACP session/request_permission prompts (default deny)."},
+                "sttModel": {"type": ["string", "null"], "description": "Local faster-whisper model size (default base.en)."},
+                "piperModel": {"type": ["string", "null"], "description": "Path to a local Piper .onnx voice model."},
+                "followUpSeconds": {"type": "number", "description": "Seconds after a reply during which follow-up speech needs no wake word."},
+                "allowOfflineFallback": {"type": "boolean", "description": "Allow local offline fallback (Piper/espeak) when no AI/neural voice is configured."},
                 "audioPath": {"type": "string", "description": "Optional model-generated audio file path for action='speak'."},
                 "audioBase64": {"type": "string", "description": "Optional base64-encoded model audio for action='speak'."},
                 "voice": {"type": "string", "description": "Override TTS voice for action='speak'."},
@@ -5329,6 +5335,16 @@ class SkydyveEngine:
                 cfg_kwargs["allow_offline_fallback"] = args["allowOfflineFallback"]
             if "agentBridge" in args:
                 cfg_kwargs["agent_bridge"] = args["agentBridge"]
+            if "agentLive" in args:
+                cfg_kwargs["agent_live"] = args["agentLive"]
+            if "acpPermissionPolicy" in args:
+                cfg_kwargs["acp_permission_policy"] = args["acpPermissionPolicy"]
+            if "sttModel" in args:
+                cfg_kwargs["stt_model"] = args["sttModel"]
+            if "piperModel" in args:
+                cfg_kwargs["piper_model"] = args["piperModel"]
+            if "followUpSeconds" in args:
+                cfg_kwargs["follow_up_seconds"] = args["followUpSeconds"]
             if "agentCommand" in args:
                 cfg_kwargs["agent_command"] = args["agentCommand"]
             return self.voice.configure(**cfg_kwargs)

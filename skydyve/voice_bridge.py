@@ -14,6 +14,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -21,6 +22,15 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
+from skydyve.acp_client import (
+    ACP_SUPPORTED_AGENTS,
+    AcpCancelled,
+    AcpClient,
+    AcpError,
+    detect_acp_agents,
+    resolve_acp_binary,
+    split_sentences,
+)
 from skydyve.config import (
     VOICE_CONVERSATION_PATH,
     VOICE_SECRETS_PATH,
@@ -634,6 +644,10 @@ class AgentVoiceBridge:
         client_info_provider: Callable[[], dict[str, Any]] | None = None,
         has_local_stt_fn: Callable[[], bool] | None = None,
         timeout: float = 75.0,
+        enable_live: bool = True,
+        acp_session_path: Path | None = None,
+        permission_policy: str = "deny",
+        acp_cwd: str | None = None,
     ) -> None:
         norm = str(mode or "auto").strip().lower()
         self._mode = norm if norm in VALID_AGENT_BRIDGE_MODES else "auto"
@@ -657,6 +671,24 @@ class AgentVoiceBridge:
         self._last_latency_ms: int | None = None
         self._last_error: str | None = None
         self._conversation_id: str | None = self._load_conversation_id()
+        self._live_enabled = bool(enable_live)
+        self._acp_session_path = (
+            Path(acp_session_path)
+            if acp_session_path is not None
+            else self._conversation_path.with_name(self._conversation_path.name + ".acp.json")
+        )
+        self._permission_policy = "allow" if str(permission_policy).lower() == "allow" else "deny"
+        self._acp_cwd = acp_cwd or os.environ.get("SKYDYVE_ACP_CWD") or str(Path.home())
+        self._live_lock = threading.RLock()
+        self._acp_clients: dict[str, AcpClient] = {}
+        self._acp_retry_after: dict[str, float] = {}
+        self._acp_sessions: dict[str, str] = self._load_acp_sessions()
+        self._active_client: AcpClient | None = None
+        self._active_uid: str | None = None
+        self._last_transport: str = "none"
+        self._live_agent: str | None = None
+        self._live_error: str | None = None
+        self._last_streamed: bool = False
 
     def set_client_info_provider(self, provider: Callable[[], dict[str, Any]] | None) -> None:
         with self._lock:
@@ -708,7 +740,260 @@ class AgentVoiceBridge:
         except OSError:
             pass
 
-    def configure(self, *, mode: str | None = None, agent_command: Any = ...) -> None:
+    def _load_acp_sessions(self) -> dict[str, str]:
+        try:
+            if self._acp_session_path.is_file():
+                raw = json.loads(self._acp_session_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return {str(k): str(v) for k, v in raw.items() if k and v}
+        except (OSError, json.JSONDecodeError):
+            pass
+        return {}
+
+    def _save_acp_session(self, agent: str, session_id: str) -> None:
+        if not agent or not session_id:
+            return
+        with self._lock:
+            self._acp_sessions[agent] = str(session_id)
+            payload = dict(self._acp_sessions)
+        try:
+            ensure_dirs()
+            _atomic_write_text(self._acp_session_path, json.dumps(payload, indent=2) + "\n", mode=0o600)
+        except OSError:
+            pass
+
+    def _skydyve_mcp_server(self) -> dict[str, Any]:
+        launcher = os.environ.get("SKYDYVE_BIN", "").strip()
+        if not launcher or not Path(launcher).is_file():
+            candidate = Path.home() / ".local" / "bin" / "skydyve"
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                launcher = str(candidate)
+            else:
+                found = shutil.which("skydyve")
+                launcher = found or ""
+        if launcher:
+            cmd = launcher
+            args = ["mcp"]
+        else:
+            cmd = sys.executable
+            args = ["-m", "skydyve", "mcp"]
+        return {"name": "skydyve", "command": cmd, "args": args, "env": []}
+
+    def _live_agent_candidates(self, chosen: str | None) -> list[str]:
+        if not self._live_enabled or self._runner_fn is not None:
+            return []
+        if self._mode == "off":
+            return []
+        found = detect_acp_agents(which=self._which).get("available") or []
+        if chosen and chosen in ACP_SUPPORTED_AGENTS and chosen in found:
+            return [chosen]
+        if self._mode == "auto":
+            return [a for a in found if a in ACP_SUPPORTED_AGENTS]
+        return []
+
+    def _get_live_client(self, agent: str) -> AcpClient:
+        with self._live_lock:
+            client = self._acp_clients.get(agent)
+            if client is not None and client.running and client.session_id:
+                return client
+            retry_at = self._acp_retry_after.get(agent, 0.0)
+            if retry_at > time.monotonic():
+                raise AcpError(f"ACP live session for {agent} backing off after error: {self._live_error}")
+            if client is not None:
+                client.close()
+            client = AcpClient(
+                agent,
+                which=self._which,
+                cwd=self._acp_cwd,
+                client_name="skydyve-voice",
+                mcp_servers=[self._skydyve_mcp_server()],
+                permission_policy=self._permission_policy,
+                prompt_timeout=self._timeout,
+            )
+            try:
+                client.start(session_id=self._acp_sessions.get(agent))
+            except Exception as exc:
+                client.close()
+                self._acp_retry_after[agent] = time.monotonic() + 30.0
+                self._live_error = str(exc)
+                raise
+            self._acp_clients[agent] = client
+            self._live_agent = agent
+            if client.session_id:
+                self._save_acp_session(agent, client.session_id)
+            self._acp_retry_after.pop(agent, None)
+            self._live_error = None
+            return client
+
+    def cancel_live(self, *, reason: str = "barge-in") -> bool:
+        """Cancel the in-flight ACP turn for barge-in without dropping a newer pending turn."""
+        with self._live_lock:
+            client = self._active_client
+        cancelled = False
+        if client is not None and client.running:
+            cancelled = client.cancel()
+        if cancelled:
+            self._live_error = None
+        _ = reason
+        return cancelled
+
+    def cancel_active(self, *, reason: str = "barge-in") -> bool:
+        """Cancel whichever agent turn is active (ACP live session; latest-wins for queued jobs)."""
+        return self.cancel_live(reason=reason)
+
+    def _build_live_prompt(
+        self,
+        transcript: str,
+        *,
+        wake_word: str | None,
+        require_wake_word: bool,
+        from_ptt: bool,
+        has_audio: bool,
+    ) -> str:
+        ww = str(wake_word or "skydyve").strip() or "skydyve"
+        clean = " ".join(str(transcript or "").split()).strip()
+        lines = [
+            "You are Skydyve's live voice agent. Your reply is spoken aloud by local TTS, so answer "
+            "conversationally in at most two short sentences. Use Skydyve MCP tools quietly in the "
+            "background for desktop actions, then confirm briefly. Never read JSON or tool output aloud.",
+        ]
+        if clean:
+            lines.append(f"The user's transcribed speech: {json.dumps(clean)}")
+        elif has_audio:
+            lines.append("Listen to the attached audio/wav and transcribe it silently.")
+        if require_wake_word and not from_ptt:
+            lines.append(
+                f'The wake word is "{ww}". If the user did not address you with that wake word '
+                f'(or a clear greeting/phonetic variant), do not act; reply exactly [[NO_WAKE]].'
+            )
+            if clean and clean.lower().strip(" .,!?") == ww.lower():
+                lines.append("The utterance was only the wake word; reply with a brief ready greeting.")
+        else:
+            lines.append("The user addressed you directly (push-to-talk or active follow-up); treat it as a command.")
+        return "\n".join(lines)
+
+    def _run_live_turn(
+        self,
+        agent: str,
+        *,
+        transcript: str,
+        wav_path: str,
+        wake_word: str | None,
+        require_wake_word: bool,
+        from_ptt: bool,
+        follow_up: bool = False,
+        include_audio: str,
+        uid: str,
+        on_reply_sentence: Callable[[str, str], Any] | None,
+        stop_event: threading.Event,
+    ) -> dict[str, Any]:
+        client = self._get_live_client(agent)
+        has_text = bool(transcript.strip())
+        has_audio = bool(wav_path and Path(wav_path).is_file())
+        attach_audio = bool(
+            has_audio
+            and client.supports_audio
+            and include_audio != "never"
+        )
+        prompt = self._build_live_prompt(
+            transcript,
+            wake_word=wake_word,
+            require_wake_word=require_wake_word,
+            from_ptt=bool(from_ptt or follow_up),
+            has_audio=has_audio,
+        )
+        buffer = ""
+        spoken_sentences: list[str] = []
+        full_parts: list[str] = []
+
+        def _emit_sentence(sentence: str) -> None:
+            s = " ".join(str(sentence or "").split()).strip()
+            if not s:
+                return
+            spoken_sentences.append(s)
+            if callable(on_reply_sentence):
+                try:
+                    on_reply_sentence(uid, s)
+                except Exception:
+                    pass
+
+        def _on_delta(chunk: str) -> None:
+            nonlocal buffer
+            if stop_event.is_set():
+                return
+            full_parts.append(chunk)
+            buffer += chunk
+            complete, buffer = split_sentences(buffer)
+            for sentence in complete:
+                if stop_event.is_set():
+                    return
+                _emit_sentence(sentence)
+
+        with self._live_lock:
+            self._active_client = client
+            self._active_uid = uid
+        try:
+            res = client.prompt(
+                prompt,
+                audio_path=wav_path if attach_audio else None,
+                on_text_delta=_on_delta,
+                timeout=self._timeout,
+                attach_audio=attach_audio,
+            )
+        finally:
+            with self._live_lock:
+                if self._active_client is client:
+                    self._active_client = None
+                if self._active_uid == uid:
+                    self._active_uid = None
+        reply = str(res.get("reply") or "").strip()
+        leftover = buffer.strip()
+        if reply.strip() == "[[NO_WAKE]]" or leftover == "[[NO_WAKE]]":
+            return {"matchedWakeWord": False, "cancelled": False, "transport": "acp"}
+        if res.get("cancelled") or stop_event.is_set():
+            return {
+                "matchedWakeWord": False,
+                "cancelled": True,
+                "reply": reply,
+                "transport": "acp",
+                "latencyMs": res.get("latencyMs"),
+            }
+        if leftover and not leftover.endswith("[[NO_WAKE]]"):
+            _emit_sentence(leftover)
+        reply = reply or " ".join(spoken_sentences).strip()
+        return {
+            "matchedWakeWord": True,
+            "reply": reply,
+            "transport": "acp",
+            "streamed": bool(spoken_sentences),
+            "stopReason": res.get("stopReason"),
+            "latencyMs": res.get("latencyMs"),
+            "chunks": res.get("chunks"),
+            "sessionId": res.get("sessionId"),
+            "deliveryFormat": "audio+text" if attach_audio and has_text else ("audio" if attach_audio else "text"),
+        }
+
+    def shutdown(self) -> None:
+        """Stop worker and close persistent ACP live sessions."""
+        self.stop()
+        with self._live_lock:
+            clients = list(self._acp_clients.values())
+            self._acp_clients.clear()
+            self._active_client = None
+        for client in clients:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    def configure(
+        self,
+        *,
+        mode: str | None = None,
+        agent_command: Any = ...,
+        enable_live: bool | None = None,
+        permission_policy: str | None = None,
+    ) -> None:
         with self._lock:
             if mode is not None:
                 norm = str(mode).strip().lower()
@@ -718,6 +1003,26 @@ class AgentVoiceBridge:
             if agent_command is not ...:
                 cleaned = str(agent_command).strip() if agent_command is not None else ""
                 self._agent_command = cleaned or None
+        close_clients = False
+        if enable_live is not None and bool(enable_live) != self._live_enabled:
+            self._live_enabled = bool(enable_live)
+            if not self._live_enabled:
+                close_clients = True
+        if permission_policy is not None:
+            cleaned_policy = "allow" if str(permission_policy).strip().lower() == "allow" else "deny"
+            if cleaned_policy != self._permission_policy:
+                self._permission_policy = cleaned_policy
+                close_clients = True
+        if close_clients:
+            with self._live_lock:
+                clients = list(self._acp_clients.values())
+                self._acp_clients.clear()
+                self._active_client = None
+            for client in clients:
+                try:
+                    client.close()
+                except Exception:
+                    pass
 
     def active_bridge(self) -> tuple[str | None, list[str]]:
         info = detect_agent_bridges(
@@ -750,9 +1055,22 @@ class AgentVoiceBridge:
         chosen, _ = self.active_bridge()
         return chosen is not None
 
+    def is_busy(self) -> bool:
+        """True while an agent turn (ACP prompt or fallback job) is in flight."""
+        with self._live_lock:
+            if self._active_client is not None and self._active_client.running:
+                return True
+        with self._lock:
+            return bool(self._running)
+
     def status(self) -> dict[str, Any]:
         chosen, avail = self.active_bridge()
         cm = self._connected_match(avail)
+        acp_info = detect_acp_agents(which=self._which)
+        with self._live_lock:
+            live_clients = {name: c.status() for name, c in self._acp_clients.items() if c.running}
+            live_agent = self._live_agent
+            live_error = self._live_error
         with self._lock:
             return {
                 "mode": self._mode,
@@ -766,6 +1084,17 @@ class AgentVoiceBridge:
                 "lastDeliveryFormat": self._last_delivery_format,
                 "lastLatencyMs": self._last_latency_ms,
                 "lastError": self._last_error,
+                "transport": self._last_transport,
+                "live": {
+                    "enabled": self._live_enabled,
+                    "supportedAgents": acp_info.get("available") or [],
+                    "activeAgent": live_agent,
+                    "transport": self._last_transport,
+                    "streaming": self._last_streamed,
+                    "permissionPolicy": self._permission_policy,
+                    "error": live_error,
+                    "clients": live_clients,
+                },
             }
 
     def stop(self) -> None:
@@ -899,18 +1228,14 @@ class AgentVoiceBridge:
         wake_word = job["wake_word"]
         require_wake_word = bool(job["require_wake_word"])
         has_sampling_client = bool(job["has_sampling_client"])
+        from_ptt = bool(job.get("from_ptt"))
+        follow_up = bool(job.get("follow_up"))
+        direct = from_ptt or follow_up
+        include_audio = str(entry.get("includeAudio") or "auto")
         on_dictate = job.get("on_dictate")
         on_resolve = job.get("on_resolve")
         on_discard = job.get("on_discard")
-
-        if has_sampling_client:
-            deadline = time.monotonic() + 1.5
-            while time.monotonic() < deadline and not self._stop_event.is_set():
-                if entry.get("resolvedBy"):
-                    return
-                time.sleep(0.1)
-        if self._stop_event.is_set() or entry.get("resolvedBy"):
-            return
+        on_reply_sentence = job.get("on_reply_sentence")
 
         with self._lock:
             self._running = True
@@ -944,12 +1269,99 @@ class AgentVoiceBridge:
                 if callable(on_dictate):
                     on_dictate(uid, local_transcript)
 
+            # 1. Preferred: persistent ACP Live Voice Mode (streaming sentences, barge-in, follow-ups).
+            live_candidates = self._live_agent_candidates(chosen)
+            last_live_exc: Exception | None = None
+            for live_agent in live_candidates:
+                if self._stop_event.is_set() or entry.get("resolvedBy"):
+                    return
+                try:
+                    with self._lock:
+                        self._last_streamed = False
+                    live_res = self._run_live_turn(
+                        live_agent,
+                        transcript=local_transcript,
+                        wav_path=wav_path,
+                        wake_word=wake_word,
+                        require_wake_word=require_wake_word and not bool(local_transcript) and not direct,
+                        from_ptt=from_ptt,
+                        follow_up=follow_up,
+                        include_audio=include_audio,
+                        uid=uid,
+                        on_reply_sentence=on_reply_sentence,
+                        stop_event=self._stop_event,
+                    )
+                    if live_res.get("cancelled") or self._stop_event.is_set():
+                        if callable(on_discard):
+                            on_discard(uid)
+                        return
+                    if not live_res.get("matchedWakeWord", True):
+                        if callable(on_discard):
+                            on_discard(uid)
+                        return
+                    latency_ms = int(round((time.monotonic() - t0) * 1000.0))
+                    reply = str(live_res.get("reply") or "").strip()
+                    with self._lock:
+                        self._last_agent = live_agent
+                        self._last_delivery_format = str(live_res.get("deliveryFormat") or "text")
+                        self._last_latency_ms = latency_ms
+                        self._last_error = None
+                        self._last_transport = "acp"
+                        self._last_streamed = bool(live_res.get("streamed"))
+                        self._live_agent = live_agent
+                        self._live_error = None
+                    if live_res.get("sessionId"):
+                        self._save_acp_session(live_agent, str(live_res["sessionId"]))
+                    intent = local_transcript[:80] if local_transcript else reply[:80]
+                    if callable(on_resolve):
+                        on_resolve(uid, local_transcript, intent, reply, "")
+                    return
+                except AcpCancelled:
+                    if callable(on_discard):
+                        on_discard(uid)
+                    return
+                except Exception as exc:
+                    last_live_exc = exc
+                    with self._live_lock:
+                        self._live_error = str(exc)
+                        client = self._acp_clients.get(live_agent)
+                        if client is not None:
+                            try:
+                                client.close()
+                            except Exception:
+                                pass
+                            self._acp_clients.pop(live_agent, None)
+                        self._acp_retry_after[live_agent] = time.monotonic() + 10.0
+                    if self._stop_event.is_set():
+                        return
+            if last_live_exc is not None:
+                with self._lock:
+                    self._last_error = f"live fallback: {last_live_exc}"
+
+            # 2. MCP sampling / inbox fallback when the connected MCP client can answer.
+            if has_sampling_client:
+                deadline = time.monotonic() + 1.5
+                while time.monotonic() < deadline and not self._stop_event.is_set():
+                    if entry.get("resolvedBy"):
+                        with self._lock:
+                            self._last_transport = "sampling"
+                            self._last_streamed = False
+                        return
+                    time.sleep(0.1)
+            if self._stop_event.is_set() or entry.get("resolvedBy"):
+                if entry.get("resolvedBy"):
+                    with self._lock:
+                        self._last_transport = self._last_transport if self._last_transport == "acp" else "inbox"
+                        self._last_streamed = False
+                return
+
+            # 3. CLI bridge fallback.
             delivery_format = negotiate_delivery_format(chosen, has_transcript=bool(local_transcript))
             result = self._run_turn(
                 chosen,
                 wav_path,
                 wake_word=wake_word,
-                require_wake_word=require_wake_word and not bool(local_transcript),
+                require_wake_word=require_wake_word and not bool(local_transcript) and not direct,
                 transcript_hint=local_transcript or None,
                 delivery_format=delivery_format,
             )
@@ -959,6 +1371,8 @@ class AgentVoiceBridge:
                 self._last_delivery_format = delivery_format
                 self._last_latency_ms = latency_ms
                 self._last_error = None
+                self._last_transport = "cli"
+                self._last_streamed = False
             if result.get("conversationId"):
                 self._save_conversation_id(str(result["conversationId"]))
             if entry.get("resolvedBy") or self._stop_event.is_set():
@@ -1018,6 +1432,9 @@ class AgentVoiceBridge:
         on_dictate: Callable[[str, str], Any] | None = None,
         on_resolve: Callable[[str, str, str, str, str], Any] | None = None,
         on_discard: Callable[[str], Any] | None = None,
+        on_reply_sentence: Callable[[str, str], Any] | None = None,
+        from_ptt: bool = False,
+        follow_up: bool = False,
     ) -> bool:
         """Queue an utterance into the latest-wins slot (superseding stale unstarted noise)."""
         chosen, _ = self.active_bridge()
@@ -1035,9 +1452,12 @@ class AgentVoiceBridge:
             "wake_word": wake_word,
             "require_wake_word": require_wake_word,
             "has_sampling_client": has_sampling_client,
+            "from_ptt": bool(from_ptt),
+            "follow_up": bool(follow_up),
             "on_dictate": on_dictate,
             "on_resolve": on_resolve,
             "on_discard": on_discard,
+            "on_reply_sentence": on_reply_sentence,
         }
         superseded: dict[str, Any] | None = None
         with self._slot_cond:

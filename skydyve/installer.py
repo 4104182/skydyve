@@ -886,8 +886,17 @@ def check_dependencies() -> dict[str, Any]:
         tts_info = detect_tts_backends()
         stt_info = detect_stt_backends()
         bridge_info = detect_agent_bridges()
+        try:
+            from skydyve.acp_client import detect_acp_agents
+
+            acp_info = detect_acp_agents()
+        except Exception:
+            acp_info = {"available": [], "supported": []}
         voice_neural_ok = "edge-tts" in (tts_info.get("available") or [])
         voice_neural_broken = "edge-tts" in (tts_info.get("broken") or [])
+        voice_local_tts = "piper" in (tts_info.get("available") or [])
+        voice_local_tts_model = tts_info.get("piperModel")
+        voice_local_tts_binary = tts_info.get("piperBinary")
         voice_local_stt = bool(stt_info.get("hasLocalTextStt"))
         voice_local_stt_engine = str(stt_info.get("active") or "audio-only")
         voice_offline_tts = any(
@@ -904,7 +913,11 @@ def check_dependencies() -> dict[str, Any]:
         voice_local_stt = False
         voice_local_stt_engine = "audio-only"
         voice_offline_tts = False
+        voice_local_tts = False
+        voice_local_tts_model = None
+        voice_local_tts_binary = None
         voice_ai_providers = []
+        acp_info = {"available": [], "supported": []}
         bridge_info = {"active": None, "available": [], "hasAgentBridge": False}
 
     pkg_mgr_now = detect_package_manager()
@@ -943,6 +956,10 @@ def check_dependencies() -> dict[str, Any]:
             "recorder": voice_rec,
             "player": voice_player,
             "mp3Player": voice_mp3_player,
+            "localTts": voice_local_tts,
+            "localTtsEngine": "piper" if voice_local_tts else None,
+            "localTtsBinary": voice_local_tts_binary,
+            "localTtsModel": voice_local_tts_model,
             "neuralTts": voice_neural_ok,
             "neuralTtsBroken": voice_neural_broken,
             "localStt": voice_local_stt,
@@ -950,8 +967,9 @@ def check_dependencies() -> dict[str, Any]:
             "offlineTts": voice_offline_tts,
             "aiProviders": voice_ai_providers,
             "agentBridge": bridge_info,
+            "liveAcpAgents": list(acp_info.get("available") or []),
             "missingSystemPackages": voice_missing_pkgs,
-            "ready": bool(voice_rec and voice_mp3_player and (voice_neural_ok or voice_ai_providers or voice_offline_tts)),
+            "ready": bool(voice_rec and voice_mp3_player and (voice_local_tts or voice_neural_ok or voice_ai_providers or voice_offline_tts)),
         },
         "required": {
             "gi": has_gi,
@@ -973,6 +991,7 @@ def check_dependencies() -> dict[str, Any]:
             "voiceRecorder": bool(voice_rec),
             "voicePlayer": bool(voice_mp3_player),
             "voiceFallbackTts": bool(voice_offline_tts),
+            "localTts": voice_local_tts,
             "neuralTts": voice_neural_ok,
             "localStt": voice_local_stt,
         },
@@ -1488,6 +1507,162 @@ def setup_uinput_rule(
         }
 
 
+PIPER_MODEL_FILENAME = "en_US-lessac-medium.onnx"
+PIPER_MODEL_BASE_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/"
+
+
+def _download_to_file(url: str, dest: Path, timeout: float = 120.0) -> bool:
+    try:
+        import urllib.request
+
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(dest.suffix + ".part")
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            with open(tmp, "wb") as fh:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+        if tmp.stat().st_size <= 0:
+            tmp.unlink(missing_ok=True)
+            return False
+        tmp.replace(dest)
+        return True
+    except Exception:
+        return False
+
+
+def ensure_local_tts(
+    *,
+    which: Callable[[str], str | None] = shutil.which,
+    runner: Callable[..., Any] = subprocess.run,
+    venv_dir: Path | None = None,
+    model_dir: Path | None = None,
+    downloader: Callable[[str, Path], bool] | None = None,
+) -> dict[str, Any]:
+    """Ensure the preferred local neural TTS stack: Piper binary + voice model."""
+    v_dir = Path(venv_dir) if venv_dir is not None else (DATA_DIR / "voice-venv")
+    v_py = v_dir / "bin" / "python"
+    v_piper = v_dir / "bin" / "piper"
+    m_dir = Path(model_dir) if model_dir is not None else (DATA_DIR / "voice-models")
+    model_name = PIPER_MODEL_FILENAME
+    env_model = os.environ.get("SKYDYVE_PIPER_MODEL", "").strip()
+    model_path = Path(env_model).expanduser() if env_model else (m_dir / model_name)
+
+    candidates: list[str] = []
+    found = which("piper")
+    if found:
+        candidates.append(found)
+    local_piper = Path.home() / ".local" / "bin" / "piper"
+    if local_piper.is_file() and os.access(local_piper, os.X_OK):
+        candidates.append(str(local_piper))
+    if v_piper.is_file() and os.access(v_piper, os.X_OK):
+        candidates.append(str(v_piper))
+    if str(v_piper) not in candidates and v_dir.exists():
+        # In isolated installs the venv shim is the canonical path after installation.
+        pass
+    binary = candidates[0] if candidates else None
+    method: str | None = None
+    needed = False
+    install_errs: list[str] = []
+
+    if not binary:
+        needed = True
+        uv_bin = which("uv")
+        if not uv_bin and which is shutil.which:
+            brew_uv = Path("/home/linuxbrew/.linuxbrew/bin/uv")
+            if brew_uv.is_file() and os.access(brew_uv, os.X_OK):
+                uv_bin = str(brew_uv)
+        if uv_bin:
+            try:
+                v_dir.parent.mkdir(parents=True, exist_ok=True)
+                if not (v_py.is_file() and os.access(v_py, os.X_OK)):
+                    mk = runner([uv_bin, "venv", str(v_dir)], capture_output=True, text=True, timeout=60)
+                    if int(getattr(mk, "returncode", 1)) != 0:
+                        install_errs.append((getattr(mk, "stderr", "") or "").strip() or "uv venv failed")
+                if not install_errs:
+                    inst = runner(
+                        [uv_bin, "pip", "install", "--python", str(v_py), "piper-tts"],
+                        capture_output=True,
+                        text=True,
+                        timeout=300,
+                    )
+                    if int(getattr(inst, "returncode", 1)) == 0:
+                        method = "uv"
+                        binary = str(v_piper)
+                    else:
+                        install_errs.append((getattr(inst, "stderr", "") or "").strip() or "uv pip install piper-tts failed")
+            except Exception as exc:
+                install_errs.append(str(exc))
+        if not binary:
+            try:
+                v_dir.parent.mkdir(parents=True, exist_ok=True)
+                if not (v_py.is_file() and os.access(v_py, os.X_OK)):
+                    mk = runner([sys.executable, "-m", "venv", str(v_dir)], capture_output=True, text=True, timeout=60)
+                    if int(getattr(mk, "returncode", 1)) != 0:
+                        install_errs.append((getattr(mk, "stderr", "") or "").strip() or "python -m venv failed")
+                if not install_errs or (v_py.is_file() and os.access(v_py, os.X_OK)):
+                    v_pip = v_dir / "bin" / "pip"
+                    inst = runner(
+                        [str(v_pip), "install", "--upgrade", "piper-tts"],
+                        capture_output=True,
+                        text=True,
+                        timeout=300,
+                    )
+                    if int(getattr(inst, "returncode", 1)) == 0:
+                        method = "venv"
+                        binary = str(v_piper)
+                    else:
+                        install_errs.append((getattr(inst, "stderr", "") or "").strip() or "pip install piper-tts failed")
+            except Exception as exc:
+                install_errs.append(str(exc))
+
+    model_ok = model_path.is_file() and model_path.stat().st_size > 0
+    config_path = Path(str(model_path) + ".json")
+    config_ok = config_path.is_file() and config_path.stat().st_size > 0
+    if not model_ok or not config_ok:
+        needed = True
+        dl = downloader or _download_to_file
+        base = os.environ.get("SKYDYVE_PIPER_MODEL_BASE_URL", "").strip() or PIPER_MODEL_BASE_URL
+        base = base.rstrip("/") + "/"
+        if not model_ok:
+            url = base + model_path.name
+            try:
+                ok_dl = bool(dl(url, model_path))
+            except Exception:
+                ok_dl = False
+            if not ok_dl:
+                install_errs.append(f"model download failed: {url}")
+            model_ok = model_path.is_file() and model_path.stat().st_size > 0
+        if model_ok and not config_ok:
+            url = base + config_path.name
+            try:
+                ok_cfg = bool(dl(url, config_path))
+            except Exception:
+                ok_cfg = False
+            if not ok_cfg:
+                install_errs.append(f"model config download failed: {url}")
+            config_ok = config_path.is_file() and config_path.stat().st_size > 0
+
+    ok = bool(binary and model_ok and config_ok)
+    out: dict[str, Any] = {
+        "ok": ok,
+        "needed": needed,
+        "installed": ok,
+        "repaired": bool(ok and needed),
+        "engine": "piper",
+        "path": binary,
+        "model": str(model_path),
+        "modelPath": str(model_path),
+        "modelReady": bool(model_ok and config_ok),
+        "method": method,
+    }
+    if install_errs and not ok:
+        out["error"] = "; ".join(install_errs)
+    return out
+
+
 def ensure_neural_tts(
     *,
     which: Callable[[str], str | None] = shutil.which,
@@ -1868,23 +2043,25 @@ def run_install(
     _emit("mcp", "done", f"{len(configured)} agent(s), {len(installed_skills)} skill dir(s)")
 
     tts_res = None
+    local_tts_res = None
     stt_res = None
     if auto_install_deps and include_voice:
-        _emit("voice", "running", "Checking voice module (neural edge-tts + local STT)...")
+        _emit("voice", "running", "Checking voice module (local Piper TTS + local STT + Live ACP)...")
+        local_tts_res = ensure_local_tts()
         tts_res = ensure_neural_tts()
         stt_res = ensure_local_stt()
-        if tts_res.get("ok") and stt_res.get("ok"):
-            tts_lbl = "edge-tts ready" if not tts_res.get("needed") else f"edge-tts via {tts_res.get('method')}"
+        if local_tts_res.get("ok") and stt_res.get("ok"):
+            tts_lbl = "Piper ready" if not local_tts_res.get("needed") else f"Piper via {local_tts_res.get('method') or 'local'}"
             stt_lbl = "local STT ready" if not stt_res.get("needed") else f"local STT via {stt_res.get('method')}"
             _emit("voice", "done", f"{tts_lbl} · {stt_lbl}")
-        elif tts_res.get("ok"):
-            _emit("voice", "warn", "Neural edge-tts ready; local STT unavailable (audio-native agents still work)")
+        elif local_tts_res.get("ok"):
+            _emit("voice", "warn", "Piper TTS ready; local STT unavailable (audio-native ACP agents still hear audio)")
         elif stt_res.get("ok"):
-            _emit("voice", "warn", "Local STT ready; edge-tts fallback active (offline/API voice available)")
+            _emit("voice", "warn", "Local STT ready; local TTS fallback active (eSpeak/edge-tts)")
         else:
             _emit("voice", "warn", "Fallback ready (offline/API voice available)")
     else:
-        _emit("voice", "skip", "Skipped (--no-voice-deps)" if not include_voice else "Skipped (--no-deps)")
+        _emit("voice", "skip", "Skipped (--no-voice-deps)" if not include_voice else "Skipped (--no-voice-install)")
 
     pair_res = None
     required_deps_ok = not deps.get("missingRequired")
@@ -1929,6 +2106,7 @@ def run_install(
         "accessibility": a11y_res,
         "uinput": uinput_res,
         "extension": ext_res,
+        "localTts": local_tts_res,
         "neuralTts": tts_res,
         "localStt": stt_res,
         "configuredAgents": configured,

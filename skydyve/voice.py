@@ -119,8 +119,8 @@ def _which_binary(name: str, which: Callable[[str], str | None] = shutil.which) 
         local_bin = Path.home() / ".local" / "bin" / name
         if local_bin.is_file() and os.access(local_bin, os.X_OK):
             return str(local_bin)
-        if name == "edge-tts":
-            venv_bin = DATA_DIR / "voice-venv" / "bin" / "edge-tts"
+        if name in ("edge-tts", "piper"):
+            venv_bin = DATA_DIR / "voice-venv" / "bin" / name
             if venv_bin.is_file() and os.access(venv_bin, os.X_OK):
                 return str(venv_bin)
     return None
@@ -183,14 +183,55 @@ def _resolve_edge_tts_cmd(which: Callable[[str], str | None] = shutil.which) -> 
     return None, broken_path
 
 
+DEFAULT_PIPER_MODEL_FILENAME = "en_US-lessac-medium.onnx"
+
+
+def _resolve_piper_model(model_override: str | None = None) -> Path | None:
+    """Resolve the local Piper voice model (.onnx) from override, env, or voice-models dir."""
+    candidates: list[Path] = []
+    if model_override:
+        candidates.append(Path(str(model_override)).expanduser())
+    env_model = os.environ.get("SKYDYVE_PIPER_MODEL", "").strip()
+    if env_model:
+        candidates.append(Path(env_model).expanduser())
+    models_dir = DATA_DIR / "voice-models"
+    candidates.append(models_dir / DEFAULT_PIPER_MODEL_FILENAME)
+    for cand in candidates:
+        try:
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand
+        except OSError:
+            continue
+    try:
+        if models_dir.is_dir():
+            for cand in sorted(models_dir.glob("*.onnx")):
+                if cand.is_file() and cand.stat().st_size > 0:
+                    return cand
+    except OSError:
+        pass
+    return None
+
+
+def _resolve_piper_tts(
+    which: Callable[[str], str | None] = shutil.which,
+    model_override: str | None = None,
+) -> tuple[str | None, Path | None]:
+    """Return (piper binary, model path) when both the local engine and a voice model exist."""
+    binary = _which_binary("piper", which)
+    if not binary:
+        return None, None
+    return binary, _resolve_piper_model(model_override)
+
+
 def detect_tts_backends(
     which: Callable[[str], str | None] = shutil.which,
     *,
     tts_command: str | None = None,
     ai_provider: str = "auto",
     secrets_path: Path | None = None,
+    piper_model: str | None = None,
 ) -> dict[str, Any]:
-    """Detect available voice output engines (AI voice -> custom -> verified edge-tts/uvx -> offline fallback)."""
+    """Detect voice output engines (AI voice -> custom -> local Piper -> edge-tts -> offline fallback)."""
     env_cmd = tts_command or os.environ.get("SKYDYVE_TTS_CMD")
     ai_avail = detect_ai_voice_providers(secrets_path=secrets_path)
     available: list[str] = []
@@ -204,12 +245,15 @@ def detect_tts_backends(
                     available.append(tag)
     if env_cmd and "custom" not in available:
         available.append("custom")
+    piper_bin, piper_path = _resolve_piper_tts(which, piper_model)
+    if piper_bin and piper_path:
+        available.append("piper")
     edge_argv, edge_broken = _resolve_edge_tts_cmd(which)
     if edge_broken:
         broken.append("edge-tts")
     if edge_argv:
         available.append("edge-tts")
-    for binary in ("piper", "espeak-ng", "espeak", "spd-say", "festival", "flite"):
+    for binary in ("espeak-ng", "espeak", "spd-say", "festival", "flite"):
         resolved = _which_binary(binary, which)
         if not resolved:
             continue
@@ -221,6 +265,8 @@ def detect_tts_backends(
         "aiProviders": ai_avail,
         "broken": broken,
         "edgeViaUvx": bool(edge_argv and len(edge_argv) > 1),
+        "piperBinary": piper_bin,
+        "piperModel": str(piper_path) if piper_path else None,
         "player": player,
         "hasTts": bool(available),
         "hasAiVoice": bool(ai_avail or env_cmd),
@@ -550,11 +596,12 @@ def synthesize_and_play(
     tts_command: str | None = None,
     tts_voice: str = DEFAULT_TTS_VOICE,
     tts_rate: str = DEFAULT_TTS_RATE,
+    piper_model: str | None = None,
     which: Callable[[str], str | None] = shutil.which,
     stop_event: threading.Event | None = None,
     process_cb: Callable[[subprocess.Popen[Any] | None], None] | None = None,
 ) -> dict[str, Any]:
-    """Speak reply aloud: MCP agent audio -> AI voice API -> custom cmd -> verified edge-tts -> offline fallback."""
+    """Speak reply aloud: MCP audio -> AI voice API -> custom cmd -> local Piper -> edge-tts -> offline fallback."""
     cleaned = " ".join(str(text or "").split()).strip()
     temp_files: list[Path] = []
     errors: list[str] = []
@@ -629,6 +676,40 @@ def synthesize_and_play(
             except Exception as exc:
                 errors.append(f"custom: {exc}")
 
+        # 3b. Preferred local neural TTS: Piper (MIT, CPU-only, fully offline).
+        if allow_offline_fallback:
+            piper_bin, piper_path = _resolve_piper_tts(which, piper_model)
+            if piper_bin and piper_path:
+                ensure_dirs()
+                fd, raw_wav = tempfile.mkstemp(prefix="skydyve-piper-", suffix=".wav", dir=str(VOICE_DIR))
+                os.close(fd)
+                tmp_wav = Path(raw_wav)
+                temp_files.append(tmp_wav)
+                ok, err = _run_tts_process(
+                    [piper_bin, "--model", str(piper_path), "--output_file", str(tmp_wav)],
+                    input_bytes=(cleaned + "\n").encode("utf-8"),
+                    stop_event=stop_event,
+                    process_cb=process_cb,
+                )
+                if ok and tmp_wav.is_file() and tmp_wav.stat().st_size > 0:
+                    play_ok, play_err = _play_audio_file(tmp_wav, which=which, stop_event=stop_event, process_cb=process_cb)
+                    if play_ok:
+                        return {
+                            "ok": True,
+                            "engine": "piper",
+                            "outputMode": "local-neural",
+                            "text": cleaned,
+                            "played": True,
+                            "voice": piper_path.stem,
+                        }
+                    if stop_event is not None and stop_event.is_set():
+                        return {"ok": False, "engine": "piper", "outputMode": "local-neural", "text": cleaned, "played": False, "stopped": True, "error": play_err}
+                    errors.append(f"piper playback: {play_err}")
+                elif stop_event is not None and stop_event.is_set():
+                    return {"ok": False, "engine": "piper", "outputMode": "local-neural", "text": cleaned, "played": False, "stopped": True, "error": err}
+                else:
+                    errors.append(f"piper: {err or 'empty output'}")
+
         # 4. Verified runnable neural edge-tts (with automatic uvx fallback + multi-voice retry on transient drops).
         edge_argv, edge_broken = _resolve_edge_tts_cmd(which)
         if edge_argv:
@@ -694,28 +775,6 @@ def synthesize_and_play(
             }
 
         # 5. Honest last-resort offline local fallbacks (explicitly labeled outputMode='offline-fallback').
-        if which("piper"):
-            model = os.environ.get("SKYDYVE_PIPER_MODEL", "")
-            if model and Path(model).is_file():
-                ensure_dirs()
-                fd, raw_wav = tempfile.mkstemp(prefix="skydyve-piper-", suffix=".wav", dir=str(VOICE_DIR))
-                os.close(fd)
-                tmp_wav = Path(raw_wav)
-                temp_files.append(tmp_wav)
-                ok, err = _run_tts_process(
-                    ["piper", "--model", model, "--output_file", str(tmp_wav)],
-                    input_bytes=(cleaned + "\n").encode("utf-8"),
-                    stop_event=stop_event,
-                    process_cb=process_cb,
-                )
-                if ok and tmp_wav.is_file() and tmp_wav.stat().st_size > 0:
-                    play_ok, play_err = _play_audio_file(tmp_wav, which=which, stop_event=stop_event, process_cb=process_cb)
-                    if play_ok:
-                        return {"ok": True, "engine": "piper", "outputMode": "offline-fallback", "text": cleaned, "played": True}
-                    errors.append(f"piper playback: {play_err}")
-                else:
-                    errors.append(f"piper: {err}")
-
         for binary in ("espeak-ng", "espeak"):
             if which(binary):
                 ok, err = _run_tts_process(
@@ -1193,11 +1252,29 @@ def _reset_cli_probe_cache() -> None:
 class LocalSttWorker:
     """Warm isolated subprocess wrapper around skydyve/_stt_worker.py (faster-whisper)."""
 
-    def __init__(self, *, venv_dir: Path | None = None, timeout: float = 30.0) -> None:
+    def __init__(
+        self,
+        *,
+        venv_dir: Path | None = None,
+        timeout: float = 30.0,
+        model: str | None = None,
+    ) -> None:
         self._venv_dir = venv_dir
         self._timeout = max(5.0, float(timeout))
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
+        self._model = str(model or os.environ.get("SKYDYVE_WHISPER_MODEL", "base.en")).strip() or "base.en"
+
+    @property
+    def model(self) -> str:
+        return self._model
+
+    def set_model(self, model: str | None) -> None:
+        cleaned = str(model or os.environ.get("SKYDYVE_WHISPER_MODEL", "base.en")).strip() or "base.en"
+        with self._lock:
+            if cleaned != self._model:
+                self._model = cleaned
+                self._terminate_locked()
 
     def available(self) -> bool:
         return _resolve_voice_venv_python(self._venv_dir) is not None
@@ -1211,6 +1288,8 @@ class LocalSttWorker:
         script = _stt_worker_script()
         if not script.is_file():
             raise RuntimeError(f"STT worker script missing: {script}")
+        env = dict(os.environ)
+        env["SKYDYVE_WHISPER_MODEL"] = self._model
         self._proc = subprocess.Popen(
             [v_py, str(script)],
             stdin=subprocess.PIPE,
@@ -1218,6 +1297,7 @@ class LocalSttWorker:
             stderr=subprocess.DEVNULL,
             text=True,
             bufsize=1,
+            env=env,
         )
         return self._proc
 
@@ -1351,6 +1431,7 @@ def transcribe_wav(
     api_key: str | None = None,
     which: Callable[[str], str | None] = shutil.which,
     stt_worker: LocalSttWorker | None = None,
+    stt_model: str | None = None,
 ) -> dict[str, Any]:
     """Transcribe a WAV file using the best detected STT backend, or return audio-only fallback."""
     path = Path(wav_path)
@@ -1419,7 +1500,9 @@ def transcribe_wav(
         try:
             from faster_whisper import WhisperModel  # type: ignore
 
-            model_size = os.environ.get("SKYDYVE_WHISPER_MODEL", "tiny.en")
+            model_size = str(
+                stt_model or os.environ.get("SKYDYVE_WHISPER_MODEL", "base.en")
+            ).strip() or "base.en"
             model = WhisperModel(model_size, device="cpu", compute_type="int8")
             segments, _ = model.transcribe(str(path), beam_size=1)
             text = " ".join(seg.text.strip() for seg in segments).strip()
@@ -1445,12 +1528,16 @@ def transcribe_wav(
         script = _stt_worker_script()
         if script.is_file():
             try:
+                env = dict(os.environ)
+                if stt_model:
+                    env["SKYDYVE_WHISPER_MODEL"] = str(stt_model)
                 proc = subprocess.run(
                     [v_py, str(script), "--once", str(path)],
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     timeout=60,
+                    env=env,
                 )
                 if proc.returncode == 0 and proc.stdout.strip():
                     data = json.loads(proc.stdout.strip().splitlines()[-1])
@@ -1709,7 +1796,18 @@ class VoiceManager:
         self._allow_offline_fallback: bool = bool(settings.get("voiceAllowOfflineFallback", True))
         self._agent_bridge_mode: str = str(settings.get("voiceAgentBridge") or "auto").strip().lower()
         self._agent_command: str | None = settings.get("voiceAgentCommand")
-        self._stt_worker = LocalSttWorker()
+        self._agent_live: bool = bool(settings.get("voiceAgentLive", True))
+        self._acp_permission_policy: str = str(settings.get("voiceAcpPermissionPolicy") or "deny").strip().lower()
+        self._acp_cwd: str | None = settings.get("voiceAcpCwd")
+        self._stt_model: str = str(settings.get("voiceSttModel") or "base.en").strip() or "base.en"
+        self._piper_model: str | None = settings.get("voicePiperModel") or None
+        self._follow_up_seconds: float = max(0.0, float(settings.get("voiceFollowUpSeconds", 12.0) or 0.0))
+        self._follow_up_until: float = 0.0
+        self._stream_speak_queue: deque[tuple[str, str]] = deque()
+        self._stream_speak_thread: threading.Thread | None = None
+        self._streamed_uids: deque[str] = deque(maxlen=24)
+        self._finalized_stream_uids: deque[str] = deque(maxlen=24)
+        self._stt_worker = LocalSttWorker(model=self._stt_model)
         self._agent_bridge: AgentVoiceBridge = bridge or AgentVoiceBridge(
             mode=self._agent_bridge_mode,
             agent_command=self._agent_command,
@@ -1724,6 +1822,9 @@ class VoiceManager:
                     stt_url=self._stt_url,
                 ).get("hasLocalTextStt")
             ),
+            enable_live=self._agent_live,
+            permission_policy=self._acp_permission_policy,
+            acp_cwd=self._acp_cwd,
         )
         self._last_output_mode: str = "none"
         self._reminder_enabled: bool = bool(settings.get("voiceReminderEnabled", True))
@@ -1745,9 +1846,18 @@ class VoiceManager:
                 stt_command=self._stt_command,
                 stt_url=self._stt_url,
                 stt_worker=self._stt_worker,
+                stt_model=self._stt_model,
             )
         except TypeError:
-            return self._transcribe_fn(wav_path, stt_command=self._stt_command, stt_url=self._stt_url)
+            try:
+                return self._transcribe_fn(
+                    wav_path,
+                    stt_command=self._stt_command,
+                    stt_url=self._stt_url,
+                    stt_worker=self._stt_worker,
+                )
+            except TypeError:
+                return self._transcribe_fn(wav_path, stt_command=self._stt_command, stt_url=self._stt_url)
 
     def _ensure_transcript_for_item(self, item: dict[str, Any], *, prefer_text: bool = False) -> dict[str, Any]:
         """Populate transcript via fast local STT when prefer_text=True or mark deliveryFormat."""
@@ -1950,6 +2060,7 @@ class VoiceManager:
                 tts_command=self._tts_command,
                 ai_provider=self._ai_provider,
                 secrets_path=self._secrets_path,
+                piper_model=self._piper_model,
             )
             bridge_info = self._agent_bridge.status()
             if not model_info.get("modelConnected") and bridge_info.get("enabled"):
@@ -1978,6 +2089,8 @@ class VoiceManager:
                 "ttsVoice": self._tts_voice,
                 "ttsRate": self._tts_rate,
                 "ttsCommand": self._tts_command,
+                "piperModel": self._piper_model,
+                "sttModel": self._stt_model,
                 "lastTtsEngine": self._last_tts_engine,
                 "mode": self._mode,
                 "poweredBy": powered_by,
@@ -2000,6 +2113,8 @@ class VoiceManager:
                 "autoStart": self._auto_start,
                 "wakeWord": self._wake_word,
                 "autoDispatch": self._auto_dispatch,
+                "followUpSeconds": self._follow_up_seconds,
+                "followUpActive": bool(time.monotonic() <= self._follow_up_until),
                 "inboxCount": len(self._inbox),
                 "reminderEnabled": self._reminder_enabled,
                 "lastUserText": self._last_user_text,
@@ -2024,6 +2139,12 @@ class VoiceManager:
     ) -> dict[str, Any]:
         use_wake = self._wake_word if wake_word is None else wake_word
         use_include = _normalize_include_audio(include_audio) if include_audio is not None else self._include_audio
+        follow_up = bool(
+            not from_ptt
+            and use_wake
+            and self._follow_up_seconds > 0
+            and time.monotonic() <= self._follow_up_until
+        )
         if self._mode == "agent":
             do_exec = bool(auto_dispatch) if auto_dispatch is not None else False
         else:
@@ -2038,6 +2159,10 @@ class VoiceManager:
             "durationMs": duration_ms,
             "includeAudio": use_include,
         }
+        if from_ptt or follow_up:
+            entry["direct"] = True
+            if follow_up:
+                entry["followUp"] = True
         if acoustic is not None:
             entry["acoustic"] = acoustic
             hints = _build_optimization_hints(
@@ -2126,16 +2251,72 @@ class VoiceManager:
         )
         if self._mode in ("agent", "hybrid") and audio_path and self._agent_bridge.is_enabled():
             has_samp = bool(c_info.get("supportsSampling"))
+            # Barge-in: a new utterance interrupts active speech and any in-flight agent turn.
+            if self._speaking or self._stream_speak_queue or self._stream_speak_thread is not None:
+                self.stop_speaking(restore_state=False)
+            try:
+                if self._agent_bridge.is_busy():
+                    self._agent_bridge.cancel_active(reason="barge-in")
+            except Exception:
+                pass
             self._agent_bridge.submit(
                 entry,
                 wake_word=use_wake,
-                require_wake_word=(not from_ptt) and bool(use_wake),
+                require_wake_word=(not (from_ptt or follow_up)) and bool(use_wake),
                 has_sampling_client=has_samp,
                 on_dictate=lambda uid, txt: self.dictate(txt, utterance_id=uid, final=True),
                 on_resolve=self._on_bridge_resolve,
                 on_discard=self._discard_unmatched,
+                on_reply_sentence=self._on_bridge_sentence,
+                from_ptt=from_ptt,
+                follow_up=follow_up,
             )
         return entry
+
+    def _extend_follow_up_window(self) -> None:
+        if self._follow_up_seconds > 0:
+            self._follow_up_until = time.monotonic() + self._follow_up_seconds
+
+    def _on_bridge_sentence(self, utterance_id: str, sentence: str) -> None:
+        """Queue one streamed agent reply sentence for sequential local TTS + HUD display."""
+        text = " ".join(str(sentence or "").split()).strip()
+        if not text or "[[NO_WAKE]]" in text:
+            return
+        with self._lock:
+            if utterance_id not in self._streamed_uids:
+                self._streamed_uids.append(utterance_id)
+            self._stream_speak_queue.append((utterance_id, text))
+            thread = self._stream_speak_thread
+            if thread is None or not thread.is_alive():
+                thread = threading.Thread(
+                    target=self._stream_speak_worker,
+                    name="skydyve-voice-stream-speak",
+                    daemon=True,
+                )
+                self._stream_speak_thread = thread
+                thread.start()
+
+    def _stream_speak_worker(self) -> None:
+        """Speak queued streamed sentences in order until the queue drains."""
+        while True:
+            with self._lock:
+                if not self._stream_speak_queue:
+                    self._stream_speak_thread = None
+                    return
+                uid, sentence = self._stream_speak_queue.popleft()
+                finalized = uid in self._finalized_stream_uids
+            try:
+                self.speak(
+                    sentence,
+                    wait=True,
+                    model=self._primary_model_name() or None,
+                    utterance_id=uid,
+                    _from_stream=True,
+                    _append=not finalized,
+                    _touch_dialogue=not finalized,
+                )
+            except Exception:
+                pass
 
     def _on_bridge_resolve(
         self,
@@ -2146,6 +2327,11 @@ class VoiceManager:
         audio_base64: str,
     ) -> None:
         reply_clean = str(reply or "").strip()
+        with self._lock:
+            streamed = utterance_id in self._streamed_uids
+            if streamed and utterance_id not in self._finalized_stream_uids:
+                self._finalized_stream_uids.append(utterance_id)
+        self._extend_follow_up_window()
         if not reply_clean and not audio_base64 and self._talk_back:
             short_intent = str(intent or "").strip()
             reply_clean = short_intent if (short_intent and len(short_intent) <= 80 and short_intent != transcript) else "Done."
@@ -2170,7 +2356,7 @@ class VoiceManager:
                 transcript=transcript,
                 intent=intent,
                 reply=reply_clean or None,
-                speak=bool(reply_clean and self._talk_back),
+                speak=bool(reply_clean and self._talk_back and not streamed),
             )
 
     def _discard_unmatched(self, utterance_id: str) -> None:
@@ -2369,6 +2555,11 @@ class VoiceManager:
         allow_offline_fallback: bool | None = None,
         agent_bridge: Any = _UNSET,
         agent_command: Any = _UNSET,
+        agent_live: bool | None = None,
+        acp_permission_policy: str | None = None,
+        stt_model: Any = _UNSET,
+        piper_model: Any = _UNSET,
+        follow_up_seconds: float | None = None,
         persist: bool = False,
     ) -> dict[str, Any]:
         """Dynamically tune Voice Mode settings at runtime and optionally persist to settings.json."""
@@ -2461,6 +2652,30 @@ class VoiceManager:
                 self._agent_command = cleaned_ac or None
                 self._agent_bridge.configure(agent_command=self._agent_command)
                 updates["voiceAgentCommand"] = self._agent_command
+            if agent_live is not None:
+                self._agent_live = bool(agent_live)
+                self._agent_bridge.configure(enable_live=self._agent_live)
+                updates["voiceAgentLive"] = self._agent_live
+            if acp_permission_policy is not None:
+                cleaned_pol = "allow" if str(acp_permission_policy).strip().lower() == "allow" else "deny"
+                self._acp_permission_policy = cleaned_pol
+                self._agent_bridge.configure(permission_policy=cleaned_pol)
+                updates["voiceAcpPermissionPolicy"] = cleaned_pol
+            if stt_model is not _UNSET:
+                cleaned_sm = str(stt_model or "base.en").strip() or "base.en"
+                self._stt_model = cleaned_sm
+                self._stt_worker.set_model(cleaned_sm)
+                updates["voiceSttModel"] = self._stt_model
+            if piper_model is not _UNSET:
+                cleaned_pm = str(piper_model).strip() if piper_model is not None else ""
+                self._piper_model = cleaned_pm or None
+                updates["voicePiperModel"] = self._piper_model
+            if follow_up_seconds is not None:
+                val_fu = float(follow_up_seconds)
+                if val_fu < 0:
+                    raise ValueError("followUpSeconds must be >= 0.")
+                self._follow_up_seconds = val_fu
+                updates["voiceFollowUpSeconds"] = self._follow_up_seconds
 
         persisted = False
         if persist and updates:
@@ -2574,26 +2789,58 @@ class VoiceManager:
         wait: bool = False,
         model: str | None = None,
         utterance_id: str | None = None,
+        _from_stream: bool = False,
+        _append: bool = False,
+        _touch_dialogue: bool = True,
     ) -> dict[str, Any]:
         """Speak a model-powered reply aloud and display it in the HUD dialogue bay."""
         cleaned = " ".join(str(text or "").split()).strip()
         if not cleaned and not audio_path and not audio_base64:
             return {"ok": False, "backgroundSafe": True, "error": "Provide `text`, `audioPath`, or `audioBase64` to speak."}
 
-        # Interrupt any active talk-back cleanly before starting the new turn.
-        self._agent_bridge.stop()
-        self.stop_speaking(restore_state=False)
+        # Interrupt any active talk-back cleanly before starting a new (non-streamed) turn.
+        if not _from_stream:
+            self._agent_bridge.stop()
+            self.stop_speaking(restore_state=False)
 
         display_text = cleaned or "[Audio reply]"
+        if _from_stream and _append and utterance_id:
+            with self._lock:
+                for item in reversed(self._dialogue):
+                    if item.get("id") == utterance_id and item.get("role") == "skydyve":
+                        base = str(item.get("text") or "").strip()
+                        if base and cleaned and cleaned in base:
+                            display_text = base
+                        elif base and base != "[Audio reply]" and cleaned:
+                            display_text = f"{base} {cleaned}".strip()
+                        break
         use_model = str(model or self._primary_model_name() or "")
-        entry = self._upsert_dialogue(
-            "skydyve",
-            display_text,
-            entry_id=utterance_id,
-            model=use_model,
-            live=False,
-            speaking=True,
-        )
+        if _touch_dialogue:
+            entry = self._upsert_dialogue(
+                "skydyve",
+                display_text,
+                entry_id=utterance_id,
+                model=use_model,
+                live=False,
+                speaking=True,
+            )
+        else:
+            entry = None
+            with self._lock:
+                for item in reversed(self._dialogue):
+                    if item.get("id") == utterance_id and item.get("role") == "skydyve":
+                        item["speaking"] = True
+                        entry = dict(item)
+                        break
+            if entry is None:
+                entry = self._upsert_dialogue(
+                    "skydyve",
+                    display_text,
+                    entry_id=utterance_id,
+                    model=use_model,
+                    live=False,
+                    speaking=True,
+                )
         use_voice = str(voice or self._tts_voice or DEFAULT_TTS_VOICE)
         use_rate = str(rate or self._tts_rate or DEFAULT_TTS_RATE)
         stop_ev = threading.Event()
@@ -2617,6 +2864,7 @@ class VoiceManager:
                     "tts_command": self._tts_command,
                     "tts_voice": use_voice,
                     "tts_rate": use_rate,
+                    "piper_model": self._piper_model,
                     "which": self._which,
                     "stop_event": stop_ev,
                     "process_cb": self._set_speak_proc,
@@ -2672,8 +2920,8 @@ class VoiceManager:
             "entry": entry,
         }
 
-    def stop_speaking(self, *, restore_state: bool = True) -> dict[str, Any]:
-        """Stop any currently playing talk-back speech immediately."""
+    def stop_speaking(self, *, restore_state: bool = True, cancel_agent: bool = False) -> dict[str, Any]:
+        """Stop any currently playing talk-back speech immediately and clear streamed sentences."""
         with self._lock:
             ev = self._speak_stop_event
             ev.set()
@@ -2681,6 +2929,9 @@ class VoiceManager:
             thread = self._speak_thread
             was_speaking = self._speaking
             self._speak_proc = None
+            if self._stream_speak_queue:
+                self._stream_speak_queue.clear()
+                was_speaking = True
         if proc is not None:
             try:
                 proc.terminate()
@@ -2696,6 +2947,11 @@ class VoiceManager:
         with self._lock:
             self._speaking = False
             self._speak_thread = None
+        if cancel_agent:
+            try:
+                self._agent_bridge.cancel_active(reason="barge-in")
+            except Exception:
+                pass
         if restore_state:
             self._restore_idle_state()
             self._emit_state()
@@ -2753,6 +3009,12 @@ class VoiceManager:
                     entry["audioDeleted"] = False
 
             self._last_heard = entry
+
+        with self._lock:
+            if entry.get("id") in self._streamed_uids and entry.get("id") not in self._finalized_stream_uids:
+                self._finalized_stream_uids.append(str(entry.get("id")))
+        if reply is not None and str(reply).strip():
+            self._extend_follow_up_window()
 
         if transcript is not None and str(transcript).strip():
             self._upsert_dialogue("user", str(transcript).strip(), entry_id=entry["id"], live=False)
@@ -2896,7 +3158,11 @@ class VoiceManager:
 
     def stop(self) -> dict[str, Any]:
         """Stop continuous listening, talk-back speech, and any in-flight push-to-talk capture."""
-        self._agent_bridge.stop()
+        shutdown = getattr(self._agent_bridge, "shutdown", None)
+        if callable(shutdown):
+            shutdown()
+        else:
+            self._agent_bridge.stop()
         self.stop_speaking(restore_state=False)
         self._stop_event.set()
         self._ptt_stop_event.set()
@@ -2964,6 +3230,9 @@ class VoiceManager:
                 return {**self.status(), "alreadyListening": True}
             if self._ptt_running and self._ptt_thread and self._ptt_thread.is_alive():
                 return {**self.status(), "alreadyListening": True}
+        # Push-to-talk is an explicit barge-in: stop talk-back and cancel any in-flight live turn.
+        self.stop_speaking(restore_state=False, cancel_agent=True)
+        with self._lock:
             self._ptt_stop_event = threading.Event()
             self._ptt_running = True
             self._state = "capturing"

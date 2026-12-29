@@ -39,7 +39,7 @@ Options:
   --no-deps           Check dependencies only; do not auto-install missing packages
   --no-ocr-deps       Do not auto-install optional tesseract-ocr when missing
   --no-workspace-deps Do not auto-install optional Xvfb/Openbox background workspace packages
-  --no-voice-deps     Do not auto-install missing voice module packages, neural edge-tts, or local STT
+  --no-voice-deps     Do not auto-install missing voice packages, local Piper TTS, neural edge-tts, or local STT
   --no-a11y           Skip session-wide accessibility setup
   --no-pair           Skip interactive Wayland portal pairing
   --no-skills         Skip installing global SKILL.md files

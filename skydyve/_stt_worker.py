@@ -19,12 +19,12 @@ import time
 from typing import Any
 
 
-def _load_model() -> Any:
+def _load_model(model_size: str | None = None) -> Any:
     from faster_whisper import WhisperModel  # type: ignore[import-not-found]
 
-    model_size = os.environ.get("SKYDYVE_WHISPER_MODEL", "tiny.en").strip() or "tiny.en"
+    chosen = str(model_size or os.environ.get("SKYDYVE_WHISPER_MODEL", "base.en")).strip() or "base.en"
     threads = max(1, min(8, (os.cpu_count() or 2)))
-    return WhisperModel(model_size, device="cpu", compute_type="int8", cpu_threads=threads)
+    return WhisperModel(chosen, device="cpu", compute_type="int8", cpu_threads=threads)
 
 
 def _transcribe(model: Any, wav_path: str) -> dict[str, Any]:
@@ -98,9 +98,14 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.flush()
             return 0
         wav_path = str(req.get("wavPath") or "").strip()
-        if model is None:
+        requested_model = str(req.get("model") or "").strip()
+        if model is None or (requested_model and requested_model != getattr(model, "_skydyve_model", None)):
             try:
-                model = _load_model()
+                model = _load_model(requested_model or None)
+                try:
+                    model._skydyve_model = requested_model or os.environ.get("SKYDYVE_WHISPER_MODEL", "base.en")
+                except Exception:
+                    pass
             except Exception as exc:
                 sys.stdout.write(json.dumps({"ok": False, "error": str(exc), "transcript": ""}) + "\n")
                 sys.stdout.flush()
