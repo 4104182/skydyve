@@ -68,6 +68,7 @@ from skydyve.config import (
     detect_session_type,
     ensure_dirs,
     load_settings,
+    save_settings,
 )
 from skydyve.context.effects import EffectRecorder
 from skydyve.context.engine import ContextEngine
@@ -1263,6 +1264,8 @@ class SkydyveEngine:
             "online": True,
             "overlayEnabled": overlay_enabled,
             "hudOpacity": max(0.15, min(1.0, float(self.settings.get("hudOpacity", 0.50)))),
+            "hudX": self.settings.get("hudX"),
+            "hudY": self.settings.get("hudY"),
             "greetingEnabled": greeting_enabled,
             "greetingVisible": bool(greeting_enabled and not self._greeting_dismissed),
             "greetingSeq": self._greeting_seq,
@@ -1306,6 +1309,24 @@ class SkydyveEngine:
             "zOrderPolicy": str(self.settings.get("zOrderPolicy", "background")),
             "overlayService": "org.skydyve.Overlay",
         }
+
+    def set_overlay_position(self, x: Any, y: Any) -> dict[str, Any]:
+        """Persist a validated HUD drag position (clamped to a sane screen range)."""
+        try:
+            nx = int(round(float(x)))
+            ny = int(round(float(y)))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "HUD position must be numeric (x, y)."}
+        if not (-32768 <= nx <= 32767 and -32768 <= ny <= 32767):
+            return {"ok": False, "error": "HUD position out of range."}
+        self.settings["hudX"] = nx
+        self.settings["hudY"] = ny
+        try:
+            save_settings(self.settings)
+        except OSError as exc:
+            return {"ok": False, "error": f"Could not persist HUD position: {exc}", "hudX": nx, "hudY": ny}
+        self._notify_overlay()
+        return {"ok": True, "hudX": nx, "hudY": ny}
 
     def overlay_action(self, action: str) -> dict[str, Any]:
         """Handle a validated HUD action; never executes arbitrary commands."""

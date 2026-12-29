@@ -139,7 +139,11 @@ class SkydyveDaemon:
     def _start_overlay(self) -> None:
         """Own org.skydyve.Overlay on the user session bus for the HUD."""
         try:
-            overlay = OverlayService(self.engine.overlay_state, self.engine.overlay_action)
+            overlay = OverlayService(
+                self.engine.overlay_state,
+                self.engine.overlay_action,
+                getattr(self.engine, "set_overlay_position", None),
+            )
             setter = getattr(self.engine, "set_overlay_notifier", None)
             if callable(setter):
                 setter(overlay.publish)

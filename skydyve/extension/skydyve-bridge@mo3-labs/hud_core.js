@@ -15,6 +15,7 @@ export const MARGIN_RIGHT = 0;
 // right edge of col=2 sits flush at x = HUD_WIDTH - 1; top peak of row=0 sits flush at y = 1.
 export const HUD_WIDTH = Math.ceil(2.5 * HEX_DX + 2 * HEX_HALF_W + 2);  // 434
 export const HUD_HEIGHT = Math.ceil(2 * HEX_DY + 2 * HEX_RADIUS + 2);   // 356
+export const HUD_DRAG_THRESHOLD = 4;
 export const HEX_CONTENT_W = Math.round(HEX_RADIUS * 1.44);             // 98px safe inscribed width
 export const HEX_CONTROLS_W = 112; // fits inside 2 * HEX_HALF_W (~117.8px) vertical walls so button text never clips
 
@@ -22,6 +23,8 @@ export const DEFAULT_HUD_STATE = Object.freeze({
   online: false,
   overlayEnabled: true,
   hudOpacity: DEFAULT_HUD_OPACITY,
+  hudX: null,
+  hudY: null,
   greetingEnabled: true,
   greetingVisible: false,
   greetingSeq: '',
@@ -136,6 +139,24 @@ export function pointInHex(px, py, cx, cy, r) {
   const halfW = (Math.sqrt(3) / 2) * r;
   if (ax > halfW || ay > r) return false;
   return (r - ay) * Math.sqrt(3) >= ax || ay <= r * 0.5;
+}
+
+// Clamp a dragged HUD position so the full HUD stays inside the monitor work area.
+export function clampHudPosition(x, y, area, width = HUD_WIDTH, height = HUD_HEIGHT) {
+  const w = Math.max(0, Number(width) || HUD_WIDTH);
+  const h = Math.max(0, Number(height) || HUD_HEIGHT);
+  const aw = Number(area && area.width) || 0;
+  const ah = Number(area && area.height) || 0;
+  const ax = Number(area && area.x) || 0;
+  const ay = Number(area && area.y) || 0;
+  const maxX = ax + Math.max(0, aw - w);
+  const maxY = ay + Math.max(0, ah - h);
+  const nx = Number.isFinite(Number(x)) ? Number(x) : ax;
+  const ny = Number.isFinite(Number(y)) ? Number(y) : ay;
+  return {
+    x: Math.round(Math.min(maxX, Math.max(ax, nx))),
+    y: Math.round(Math.min(maxY, Math.max(ay, ny))),
+  };
 }
 
 export function isInteractiveTarget(actor) {
@@ -427,10 +448,19 @@ export function normalizeHudState(prevState, partial) {
     : [];
   const rawOpacity = asNum(merged.hudOpacity, DEFAULT_HUD_OPACITY);
   const hudOpacity = Math.max(0.15, Math.min(1.0, rawOpacity));
+  const parseHudCoord = (val) => {
+    if (val === null || val === undefined || val === '') return null;
+    const n = Number(val);
+    return Number.isFinite(n) ? Math.round(n) : null;
+  };
+  const hudX = parseHudCoord(merged.hudX);
+  const hudY = parseHudCoord(merged.hudY);
   return {
     online: asBool(merged.online, false),
     overlayEnabled: asBool(merged.overlayEnabled, true),
     hudOpacity,
+    hudX,
+    hudY,
     greetingEnabled: asBool(merged.greetingEnabled, true),
     greetingVisible: asBool(merged.greetingVisible, false),
     greetingSeq: asStr(merged.greetingSeq, ''),

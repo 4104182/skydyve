@@ -140,6 +140,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "voiceAgentCommand": None,
     "typeCharDelayMs": 20,
     "hudOpacity": 0.50,
+    "hudX": None,
+    "hudY": None,
     "zOrderPolicy": "background",
     "backgroundPlacement": "below",
     "focusLeaseIdleMs": 1500,

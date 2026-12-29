@@ -24,6 +24,11 @@ OVERLAY_IFACE_XML = """
       <arg type="s" direction="in" name="action"/>
       <arg type="a{sv}" direction="out" name="result"/>
     </method>
+    <method name="SetPosition">
+      <arg type="i" direction="in" name="x"/>
+      <arg type="i" direction="in" name="y"/>
+      <arg type="a{sv}" direction="out" name="result"/>
+    </method>
     <signal name="StateChanged">
       <arg type="a{sv}" name="state"/>
     </signal>
@@ -86,9 +91,11 @@ class OverlayService:
         self,
         state_provider: Callable[[], dict[str, Any]],
         action_handler: Callable[[str], dict[str, Any]],
+        position_handler: Callable[[int, int], dict[str, Any]] | None = None,
     ) -> None:
         self._state_provider = state_provider
         self._action_handler = action_handler
+        self._position_handler = position_handler
         self._lock = threading.RLock()
         self._connection: Any = None
         self._registration: Any = None
@@ -176,6 +183,22 @@ class OverlayService:
                 result = self._action_handler(action)
                 if not isinstance(result, dict):
                     result = {"ok": bool(result)}
+                invocation.return_value(reply_variant(result))
+                self.publish()
+                return
+            if method_name == "SetPosition":
+                values = parameters.unpack()
+                try:
+                    x = int(values[0]) if len(values) > 0 else 0
+                    y = int(values[1]) if len(values) > 1 else 0
+                except (TypeError, ValueError):
+                    x, y = 0, 0
+                if self._position_handler is not None:
+                    result = self._position_handler(x, y)
+                else:
+                    result = {"ok": False, "error": "HUD position handler unavailable"}
+                if not isinstance(result, dict):
+                    result = {"ok": bool(result), "hudX": x, "hudY": y}
                 invocation.return_value(reply_variant(result))
                 self.publish()
                 return

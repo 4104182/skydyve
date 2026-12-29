@@ -332,6 +332,25 @@ class TestOverlayStateAndActions(unittest.TestCase):
         self.assertNotEqual(state["greetingSeq"], first_seq)
         self.assertGreaterEqual(len(notified), 5)
 
+    def test_overlay_set_position_persists_valid_position_and_rejects_bad(self) -> None:
+        eng = _make_engine()
+        notified: list[bool] = []
+        eng.set_overlay_notifier(lambda: notified.append(True))
+        with patch("skydyve.tools.save_settings") as save:
+            res = eng.set_overlay_position(120.4, 240.6)
+            self.assertEqual(res, {"ok": True, "hudX": 120, "hudY": 241})
+            self.assertEqual(eng.settings["hudX"], 120)
+            self.assertEqual(eng.settings["hudY"], 241)
+            save.assert_called_once()
+            self.assertEqual(eng.overlay_state()["hudX"], 120)
+            self.assertEqual(eng.overlay_state()["hudY"], 241)
+            bad = eng.set_overlay_position("nope", 10)
+            self.assertFalse(bad["ok"])
+            far = eng.set_overlay_position(999999, 10)
+            self.assertFalse(far["ok"])
+            self.assertEqual(save.call_count, 1)
+        self.assertGreaterEqual(len(notified), 1)
+
     def test_agent_mode_is_primarily_powered_by_consuming_model(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             calls: list[str] = []
@@ -512,6 +531,13 @@ class TestHudExtensionContract(unittest.TestCase):
         self.assertIn("_skydyveCollapsible", self.overlay_js)
         self.assertIn("_interactiveButtons", self.overlay_js)
         self.assertIn("_eventInHex", self.overlay_js)
+        # Dragging the HUD repositions it and persists via the daemon overlay service.
+        self.assertIn("_attachDragPress", self.overlay_js)
+        self.assertIn("_handleDragEvent", self.overlay_js)
+        self.assertIn("captured-event", self.overlay_js)
+        self.assertIn("clampHudPosition", self.overlay_js)
+        self.assertIn("'SetPosition'", self.overlay_js)
+        self.assertIn('method name="SetPosition"', OVERLAY_IFACE_XML)
         self.assertIn("skydyve-hex-hud", self.css)
         self.assertIn("skydyve-hex-btn", self.css)
         self.assertIn("skydyve-hex-btn-label", self.css)

@@ -847,7 +847,7 @@ class InstallApp:
                 ext = self._result.get("extension") or {}
                 left_rows.append("")
                 if ext.get("needsRelogin"):
-                    left_rows.append(warn_c("  ! Log out/in once for HUD v4"))
+                    left_rows.append(warn_c("  ! Log out/in once for HUD v5"))
                 elif self._worker_err:
                     left_rows.append(err_c(f"  x Error: {self._worker_err[:left_w - 10]}"))
                 else:

@@ -15,10 +15,12 @@ import {
   DEFAULT_HUD_STATE,
   HEX_CONTENT_W,
   HEX_CONTROLS_W,
+  HUD_DRAG_THRESHOLD,
   HUD_HEIGHT,
   HUD_WIDTH,
   MARGIN_RIGHT,
   MARGIN_TOP,
+  clampHudPosition,
   dictFromVariant,
   drawHexTile,
   drawSkydyveLogo,
@@ -114,6 +116,11 @@ export class SkydyveHud {
     this._interactiveButtons = [];
     this._collapsedBox = null;
     this._collapsedLogLabel = null;
+    this._hudPos = null;
+    this._hudX = 0;
+    this._hudY = 0;
+    this._drag = null;
+    this._stageCaptureId = 0;
   }
 
   enable() {
@@ -121,6 +128,7 @@ export class SkydyveHud {
     this._buildWidget();
     this._connectDbus();
     this._connectLayout();
+    this._connectDrag();
     this._applyState(this._state);
     this._refreshState();
     this._pollId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, POLL_MS, () => {
@@ -137,6 +145,13 @@ export class SkydyveHud {
     this._typeTimer = clearSource(this._typeTimer);
     this._autoDismissTimer = clearSource(this._autoDismissTimer);
     this._animTimer = clearSource(this._animTimer);
+    this._drag = null;
+    if (this._stageCaptureId) {
+      try {
+        global.stage.disconnect(this._stageCaptureId);
+      } catch (_e) { /* ignore */ }
+      this._stageCaptureId = 0;
+    }
     if (this._signalId && Gio.DBus.session) {
       try {
         Gio.DBus.session.signal_unsubscribe(this._signalId);
@@ -357,23 +372,127 @@ export class SkydyveHud {
       box.y = py;
     }
     if (collapsible) {
-      try {
-        box.connect('button-press-event', (_actor, event) => {
-          const src = event && typeof event.get_source === 'function' ? event.get_source() : null;
-          if (isInteractiveTarget(src)) {
-            return Clutter.EVENT_PROPAGATE;
-          }
-          const btn = event && typeof event.get_button === 'function' ? event.get_button() : 1;
-          if (btn === 1 && this._eventInHex(event, h)) {
-            this._toggleCollapse();
-            return Clutter.EVENT_STOP;
-          }
-          return Clutter.EVENT_PROPAGATE;
-        });
-      } catch (_e) { /* ignore */ }
+      this._attachDragPress(box, h);
     }
     this._hexSlots.push(box);
     return box;
+  }
+
+  _attachDragPress(box, hex) {
+    try {
+      box.connect('button-press-event', (_actor, event) => {
+        const src = event && typeof event.get_source === 'function' ? event.get_source() : null;
+        if (isInteractiveTarget(src)) {
+          return Clutter.EVENT_PROPAGATE;
+        }
+        const btn = event && typeof event.get_button === 'function' ? event.get_button() : 1;
+        if (btn !== 1 || !this._eventInHex(event, hex)) {
+          return Clutter.EVENT_PROPAGATE;
+        }
+        return this._beginDrag(event);
+      });
+    } catch (_e) { /* ignore */ }
+  }
+
+  _connectDrag() {
+    try {
+      this._stageCaptureId = global.stage.connect('captured-event', (_actor, event) => {
+        if (this._destroyed || !this._drag) return Clutter.EVENT_PROPAGATE;
+        return this._handleDragEvent(event);
+      });
+    } catch (_e) {
+      this._stageCaptureId = 0;
+    }
+  }
+
+  _eventCoords(event) {
+    try {
+      if (event && typeof event.get_coords === 'function') {
+        const coords = event.get_coords();
+        if (coords && coords.length >= 2) return [Number(coords[0]), Number(coords[1])];
+      }
+    } catch (_e) { /* ignore */ }
+    try {
+      const ptr = global.get_pointer();
+      if (ptr && ptr.length >= 2) return [Number(ptr[0]), Number(ptr[1])];
+    } catch (_e) { /* ignore */ }
+    return null;
+  }
+
+  _beginDrag(event) {
+    const coords = this._eventCoords(event);
+    if (!coords) return Clutter.EVENT_PROPAGATE;
+    this._drag = {
+      startX: coords[0],
+      startY: coords[1],
+      offsetX: coords[0] - this._hudX,
+      offsetY: coords[1] - this._hudY,
+      moved: false,
+    };
+    return Clutter.EVENT_STOP;
+  }
+
+  _handleDragEvent(event) {
+    const drag = this._drag;
+    if (!drag) return Clutter.EVENT_PROPAGATE;
+    let etype = null;
+    try {
+      etype = event && typeof event.type === 'function' ? event.type() : null;
+    } catch (_e) { /* ignore */ }
+    if (etype === Clutter.EventType.BUTTON_RELEASE || etype === Clutter.EventType.TOUCH_END) {
+      this._drag = null;
+      if (drag.moved) {
+        this._sendSetPosition(this._hudX, this._hudY);
+      } else {
+        this._toggleCollapse();
+      }
+      return Clutter.EVENT_STOP;
+    }
+    if (etype === Clutter.EventType.BUTTON_PRESS && event && typeof event.get_button === 'function' && event.get_button() !== 1) {
+      return Clutter.EVENT_STOP;
+    }
+    const coords = this._eventCoords(event);
+    if (!coords) return Clutter.EVENT_PROPAGATE;
+    const dx = coords[0] - drag.startX;
+    const dy = coords[1] - drag.startY;
+    if (!drag.moved && Math.hypot(dx, dy) < HUD_DRAG_THRESHOLD) {
+      return Clutter.EVENT_STOP;
+    }
+    drag.moved = true;
+    const area = this._getWorkArea();
+    let nextX = Math.round(coords[0] - drag.offsetX);
+    let nextY = Math.round(coords[1] - drag.offsetY);
+    if (area) {
+      const clamped = clampHudPosition(nextX, nextY, area, HUD_WIDTH, HUD_HEIGHT);
+      nextX = clamped.x;
+      nextY = clamped.y;
+    }
+    this._hudPos = {x: nextX, y: nextY};
+    this._setRootPosition(nextX, nextY);
+    return Clutter.EVENT_STOP;
+  }
+
+  _sendSetPosition(x, y) {
+    if (!Gio.DBus.session) return;
+    try {
+      Gio.DBus.session.call(
+        OVERLAY_BUS,
+        OVERLAY_PATH,
+        OVERLAY_IFACE,
+        'SetPosition',
+        new GLib.Variant('(ii)', [Math.round(x), Math.round(y)]),
+        new GLib.VariantType('(a{sv})'),
+        Gio.DBusCallFlags.NONE,
+        2000,
+        null,
+        (conn, res) => {
+          if (this._destroyed) return;
+          try {
+            conn.call_finish(res);
+          } catch (_e) { /* daemon may be offline */ }
+        }
+      );
+    } catch (_e) { /* ignore */ }
   }
 
   _makeLabel(text, styleClass, {wrap = false} = {}) {
@@ -592,11 +711,10 @@ export class SkydyveHud {
           return Clutter.EVENT_PROPAGATE;
         }
         const btn = event && typeof event.get_button === 'function' ? event.get_button() : 1;
-        if (btn === 1 && this._eventInHex(event, idH)) {
-          this._toggleCollapse();
-          return Clutter.EVENT_STOP;
+        if (btn !== 1 || !this._eventInHex(event, idH)) {
+          return Clutter.EVENT_PROPAGATE;
         }
-        return Clutter.EVENT_PROPAGATE;
+        return this._beginDrag(event);
       });
     } catch (_e) { /* ignore */ }
     this._collapsedBox = collapsedBox;
@@ -740,25 +858,48 @@ export class SkydyveHud {
     }
   }
 
-  // Strictly flush to top-right corner of the work area: ZERO top space, ZERO right space.
-  _reposition() {
-    if (!this._root || this._destroyed) return;
+  _getWorkArea() {
     try {
       const mon = Main.layoutManager.primaryMonitor;
-      if (!mon) return;
-      let area = mon;
+      let area = mon || null;
       const idx = typeof Main.layoutManager.primaryIndex === 'number'
         ? Main.layoutManager.primaryIndex
         : 0;
       const wa = Main.layoutManager.getWorkAreaForMonitor(idx);
       if (wa && wa.width > 0 && wa.height > 0) area = wa;
-      const x = Math.round(area.x + area.width - HUD_WIDTH - MARGIN_RIGHT);
-      const y = Math.round(area.y + MARGIN_TOP);
-      if (typeof this._root.set_position === 'function') this._root.set_position(x, y);
-      else {
-        this._root.x = x;
-        this._root.y = y;
+      if (!area || !area.width || !area.height) return null;
+      return {x: Number(area.x) || 0, y: Number(area.y) || 0, width: Number(area.width), height: Number(area.height)};
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  _setRootPosition(x, y) {
+    if (!this._root) return;
+    this._hudX = Math.round(x);
+    this._hudY = Math.round(y);
+    if (typeof this._root.set_position === 'function') this._root.set_position(this._hudX, this._hudY);
+    else {
+      this._root.x = this._hudX;
+      this._root.y = this._hudY;
+    }
+  }
+
+  // Default: flush to the top-right corner of the work area. After a drag: clamped user position.
+  _reposition() {
+    if (!this._root || this._destroyed) return;
+    try {
+      const area = this._getWorkArea();
+      if (!area) return;
+      let x = Math.round(area.x + area.width - HUD_WIDTH - MARGIN_RIGHT);
+      let y = Math.round(area.y + MARGIN_TOP);
+      if (this._hudPos) {
+        const clamped = clampHudPosition(this._hudPos.x, this._hudPos.y, area, HUD_WIDTH, HUD_HEIGHT);
+        this._hudPos = {x: clamped.x, y: clamped.y};
+        x = clamped.x;
+        y = clamped.y;
       }
+      this._setRootPosition(x, y);
     } catch (_e) { /* best-effort */ }
   }
 
@@ -823,6 +964,16 @@ export class SkydyveHud {
       setLabelText(this._skyText, lastSky ? lastSky.text : 'AI voice ready.');
       const outTag = shortVoiceMode(merged.voiceOutputMode, merged.ttsEngine);
       setLabelText(this._skyStatus, speaking ? `SPEAKING · ${outTag}` : 'READY');
+    }
+
+    // Persisted drag position from the daemon (null resets to flush top-right).
+    if (!this._drag) {
+      const persisted = (merged.hudX !== null && merged.hudX !== undefined && merged.hudY !== null && merged.hudY !== undefined)
+        ? {x: merged.hudX, y: merged.hudY}
+        : null;
+      if (persisted && (!this._hudPos || this._hudPos.x !== persisted.x || this._hudPos.y !== persisted.y)) {
+        this._hudPos = persisted;
+      }
     }
 
     const paintSig = `${merged.hudOpacity}|${vstateRaw}|${speaking}|${muted}|${Math.round(merged.voiceLevel * 20)}`;
