@@ -1,6 +1,6 @@
 # Skydyve
 
-> Current release: **v0.2.0**.
+> Current release: **v0.2.0** · **License:** [MIT](LICENSE) · **Contributing:** [CONTRIBUTING.md](CONTRIBUTING.md)
 
 **Skydyve** (`skydyve`) is a lightweight Linux desktop automation CLI, background daemon, and MCP server that lets AI agents **understand and operate** a real Linux desktop on **Wayland** and **X11** — without stealing focus, raising windows, or interrupting your mouse and keyboard.
 
@@ -366,3 +366,18 @@ Disables and removes the Skydyve Bridge/HUD GNOME extension and daemon login aut
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+## Open Source & Contributing
+
+Skydyve is free and open-source under the [MIT License](LICENSE) (`Copyright (c) 2026 maziofweb3 (MO3 Labs)`).
+
+- Read [CONTRIBUTING.md](CONTRIBUTING.md) for core principles, local dev setup, module map, and PR workflow.
+- Follow the [Code of Conduct](CODE_OF_CONDUCT.md) when participating.
+- Report bugs or propose features using the [issue templates](.github/ISSUE_TEMPLATE/) and [pull request template](.github/PULL_REQUEST_TEMPLATE.md).
+
+High-impact areas looking for contributors right now:
+
+- **Window-manager providers & HUDs** for KDE Plasma, Sway, Hyprland, and XFCE
+- **App-specific background adapters** for Electron, GTK4/libadwaita, Qt6, and Wayland apps
+- **Additional local STT/TTS engines & multilingual wake-word profiles**
+- **Linux packaging** (AUR, `.deb`, Fedora COPR, Nix) and distro QA/docs
