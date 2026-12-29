@@ -49,7 +49,7 @@ python3 -m compileall -q skydyve/
 | Path | Responsibility |
 | --- | --- |
 | `skydyve/tools.py` | MCP/CLI tool schemas, `SkydyveEngine`, focus-free input router, target binding |
-| `skydyve/context.py` | Live OS context engine, sequenced delta events, occlusion & source health |
+| `skydyve/context/` | Live OS context engine, sequenced delta events, occlusion & source health |
 | `skydyve/browser_cdp.py` | Headless Chromium CDP client (RFC 6455 WebSocket, DOM/AX/events, sequential typing) |
 | `skydyve/voice.py` | RMS VAD capture, `LocalSttWorker`, tolerant wake-word matching, streamed Piper/edge-tts talk-back TTS, follow-up window, barge-in & player fallback |
 | `skydyve/voice_bridge.py` | `AgentVoiceBridge`, persistent ACP Live Voice Mode, adaptive speech-or-text routing, connected-client matching, latest-wins queue |
@@ -68,7 +68,15 @@ python3 -m compileall -q skydyve/
 
 ## Good First Contributions
 
-Looking for a concrete place to start? These areas are high-impact and self-contained:
+Looking for a concrete place to start? Pick a [`good first issue`](https://github.com/MO3-Labs/skydyve/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) on GitHub. The current starter issues cover:
+
+- [Malformed JSON and reconnect backoff tests for the ACP client](https://github.com/MO3-Labs/skydyve/issues/1)
+- [A `voice models` action for installed local STT/TTS models](https://github.com/MO3-Labs/skydyve/issues/2)
+- [HUD and window-manager docs for KDE, Sway, Hyprland, and XFCE](https://github.com/MO3-Labs/skydyve/issues/3)
+- [A Piper voice selector in the installer and doctor output](https://github.com/MO3-Labs/skydyve/issues/4)
+- [Configurable wake-word phonetic aliases for non-English users](https://github.com/MO3-Labs/skydyve/issues/5)
+
+Other high-impact, self-contained areas:
 
 - **Window-manager providers & HUDs:** deepen KDE Plasma (KWin), Sway, Hyprland, and XFCE support in `skydyve/wm/` or build lightweight native HUD overlays for non-GNOME compositors.
 - **App-specific background adapters:** clean semantic adapters for Electron, GTK4/libadwaita, Qt6, LibreOffice, or terminal apps where native Wayland surfaces expose sparse AT-SPI2 trees.
