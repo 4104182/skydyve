@@ -707,7 +707,7 @@ def main(argv: list[str] | None = None) -> int:
                         resume_ui=ui.resume,
                     )
 
-                res = app.run(_run, auto_exit_on_yes=bool(ns.non_interactive))
+                res = app.run(_run, auto_exit_on_yes=bool(ns.yes or ns.non_interactive))
                 if res.get("cancelled"):
                     print("Skydyve installation cancelled.")
                     return 0
@@ -750,7 +750,7 @@ def main(argv: list[str] | None = None) -> int:
             use_tui = should_use_tui(json_out=ns.json_out, plain=ns.plain)
             if use_tui:
                 app = UninstallApp(yes=ns.yes)
-                res = app.run(lambda ui: run_uninstall(progress_callback=ui.update))
+                res = app.run(lambda ui: run_uninstall(progress_callback=ui.update), auto_exit_on_yes=bool(ns.yes))
                 if res.get("cancelled"):
                     print("Skydyve uninstall cancelled.")
                     return 0

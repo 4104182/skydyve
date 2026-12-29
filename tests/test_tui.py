@@ -279,6 +279,43 @@ class TestFullScreenAppsInPty(unittest.TestCase):
                 t.join(timeout=2.0)
             p.close()
 
+    def test_80_col_fit_no_black_button_bg_and_yes_auto_exit(self) -> None:
+        from skydyve.tui import _format_button
+
+        # Unselected buttons must NOT hardcode black background ';40'
+        btn_plain = _format_button("INSTALL SKYDYVE", focused=False, hovered=False, primary=True, danger=False, color=True)
+        self.assertNotIn(";40", btn_plain)
+        btn_danger = _format_button("CANCEL", focused=False, hovered=False, primary=False, danger=True, color=True)
+        self.assertNotIn(";40", btn_danger)
+
+        # At 80x24, every toggle label must appear completely unclipped
+        app = InstallApp(options=InstallOptions(), yes=False, term=FullScreenTerm(cols=80, rows=24))
+        app.term.color = False
+        lines, _ = app._build_frame(80, 24)
+        joined = "\n".join(lines)
+        for _id, label, _checked in app._toggle_items():
+            self.assertIn(label, joined)
+
+        # yes=True with auto_exit_on_yes=True exits cleanly without hanging
+        p = _PtyHarness()
+        t: threading.Thread | None = None
+        try:
+            app_y = InstallApp(options=InstallOptions(), yes=True, term=FullScreenTerm(in_fd=p.slave, out_fd=p.slave, cols=80, rows=24))
+            out: dict = {}
+            t = threading.Thread(
+                target=lambda: out.update(app_y.run(lambda _o, _u: {"ok": True}, auto_exit_on_yes=True)),
+                daemon=True,
+            )
+            t.start()
+            t.join(timeout=3.0)
+            self.assertFalse(t.is_alive())
+            self.assertTrue(out.get("ok"))
+        finally:
+            if t is not None and t.is_alive():
+                app_y.term._interrupted = True
+                t.join(timeout=2.0)
+            p.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -478,7 +478,23 @@ class BrowserManager:
         except Exception:
             return False
 
-    def _wait_for_cdp(self, port: int, timeout: float = 10.0) -> dict[str, Any]:
+    def _pick_free_port(self) -> int:
+        import socket
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            return int(sock.getsockname()[1])
+
+    def _port_occupied_by_non_cdp(self, port: int) -> bool:
+        try:
+            ver = self._http_json(f"http://127.0.0.1:{port}/json/version", timeout=1.0)
+            return not (isinstance(ver, dict) and bool(ver.get("Browser") or ver.get("webSocketDebuggerUrl")))
+        except urllib.error.HTTPError:
+            return True
+        except Exception:
+            return False
+
+    def _wait_for_cdp(self, port: int, timeout: float = 10.0, *, stderr_fh: Any = None) -> dict[str, Any]:
         deadline = time.monotonic() + timeout
         last_err: Exception | None = None
         while time.monotonic() < deadline:
@@ -489,7 +505,16 @@ class BrowserManager:
             except Exception as exc:
                 last_err = exc
             time.sleep(0.15)
-        raise CDPError(f"CDP endpoint on port {port} did not become ready within {timeout}s ({last_err})")
+        extra = ""
+        if stderr_fh is not None:
+            try:
+                stderr_fh.seek(0)
+                snippet = stderr_fh.read().decode("utf-8", errors="replace").strip()
+                if snippet:
+                    extra = f"; stderr: {snippet[:240]}"
+            except Exception:
+                pass
+        raise CDPError(f"CDP endpoint on port {port} did not become ready within {timeout}s ({last_err}{extra})")
 
     def start(
         self,
@@ -500,7 +525,10 @@ class BrowserManager:
         url: str | None = None,
         wait_seconds: float = 10.0,
     ) -> dict[str, Any]:
+        import tempfile
+
         with self._lock:
+            explicit_port = port is not None
             target_port = int(port or self._port or self.default_port)
             if self._is_cdp_alive(target_port):
                 self._port = target_port
@@ -508,6 +536,9 @@ class BrowserManager:
                 if url:
                     self.navigate(url)
                 return {**self.status(), "alreadyRunning": True}
+
+            if not explicit_port and self._port_occupied_by_non_cdp(target_port):
+                target_port = self._pick_free_port()
 
             exe = find_browser_binary(binary)
             if not exe:
@@ -530,25 +561,32 @@ class BrowserManager:
                 cmd.append("--headless=new")
             cmd.append(url or "about:blank")
 
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            self._proc = proc
-            self._owned = True
-            self._port = target_port
-            self._headless = bool(headless)
-            self._binary = exe
-            self._active_tab_id = None
-
+            stderr_fh = tempfile.TemporaryFile()
             try:
-                self._wait_for_cdp(target_port, timeout=wait_seconds)
-            except Exception:
-                self.stop()
-                raise
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=stderr_fh,
+                    start_new_session=True,
+                )
+                self._proc = proc
+                self._owned = True
+                self._port = target_port
+                self._headless = bool(headless)
+                self._binary = exe
+                self._active_tab_id = None
+
+                try:
+                    self._wait_for_cdp(target_port, timeout=wait_seconds, stderr_fh=stderr_fh)
+                except Exception:
+                    self.stop()
+                    raise
+            finally:
+                try:
+                    stderr_fh.close()
+                except Exception:
+                    pass
             self._start_event_client()
 
             return {**self.status(), "started": True}

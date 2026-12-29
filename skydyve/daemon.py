@@ -53,8 +53,14 @@ class SkydyveDaemon:
                 meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else None
             return self.engine.dispatch(name, args, meta=meta)
         if method == "register_client":
+            cid = str(params.get("clientId") or "").strip()
+            existing = False
+            clients_map = getattr(self.engine, "_connected_clients", None)
+            if cid and isinstance(clients_map, dict):
+                existing = cid in clients_map
             res = self.engine.register_client(params)
-            self._log.info("MCP client connected: %s (id=%s)", res.get("name"), res.get("clientId"))
+            if not existing:
+                self._log.info("MCP client connected: %s (id=%s)", res.get("name"), res.get("clientId"))
             return res
         if method == "unregister_client":
             cid = str(params.get("clientId") or "")

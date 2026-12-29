@@ -127,6 +127,8 @@ def _which_binary(name: str, which: Callable[[str], str | None] = shutil.which) 
 
 
 _CLI_PROBE_CACHE: dict[str, bool] = {}
+_STT_NEG_CACHE: dict[str, float] = {}
+_STT_NEG_TTL_SECONDS = 10.0
 
 
 def _cli_runnable(path: str, args: tuple[str, ...] = ("--version",), timeout: float = 2.0) -> bool:
@@ -232,52 +234,70 @@ def _play_audio_file(
     stop_event: threading.Event | None = None,
     process_cb: Callable[[subprocess.Popen[Any] | None], None] | None = None,
 ) -> tuple[bool, str | None]:
-    """Play an audio file via ffplay/pw-play/paplay/aplay respecting stop_event."""
+    """Play an audio file trying each available player in order (capturing stderr safely)."""
     ext = path.suffix.lower()
-    candidates: tuple[str, ...]
     if ext in (".mp3", ".ogg", ".opus", ".webm", ".m4a", ".aac"):
-        candidates = ("ffplay", "pw-play", "paplay", "mpv")
+        candidates: tuple[str, ...] = ("ffplay", "pw-play", "paplay", "mpv")
     else:
         candidates = ("pw-play", "paplay", "ffplay", "aplay")
-    chosen = next((c for c in candidates if which(c)), None)
-    if not chosen:
+    available = [c for c in candidates if which(c)]
+    if not available:
         return False, "No audio player found (tried pw-play, paplay, ffplay, aplay)."
-    if chosen == "ffplay":
-        argv = [chosen, "-nodisp", "-autoexit", "-loglevel", "quiet", str(path)]
-    elif chosen == "mpv":
-        argv = [chosen, "--no-video", "--really-quiet", str(path)]
-    elif chosen == "aplay":
-        argv = [chosen, "-q", str(path)]
-    else:
-        argv = [chosen, str(path)]
-    proc: subprocess.Popen[bytes] | None = None
-    try:
-        proc = subprocess.Popen(
-            argv,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if process_cb is not None:
-            process_cb(proc)
-        while proc.poll() is None:
-            if stop_event is not None and stop_event.is_set():
-                proc.terminate()
+
+    errors: list[str] = []
+    for chosen in available:
+        if stop_event is not None and stop_event.is_set():
+            return False, "Speech stopped."
+        if chosen == "ffplay":
+            argv = [chosen, "-nodisp", "-autoexit", "-loglevel", "error", str(path)]
+        elif chosen == "mpv":
+            argv = [chosen, "--no-video", "--really-quiet", str(path)]
+        elif chosen == "aplay":
+            argv = [chosen, "-q", str(path)]
+        else:
+            argv = [chosen, str(path)]
+        proc: subprocess.Popen[bytes] | None = None
+        stderr_fh: Any = None
+        try:
+            stderr_fh = tempfile.TemporaryFile()
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr_fh,
+            )
+            if process_cb is not None:
+                process_cb(proc)
+            while proc.poll() is None:
+                if stop_event is not None and stop_event.is_set():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                    return False, "Speech stopped."
+                time.sleep(0.05)
+            if proc.returncode == 0:
+                return True, None
+            stderr_txt = ""
+            try:
+                stderr_fh.seek(0)
+                stderr_txt = stderr_fh.read().decode("utf-8", errors="replace").strip().splitlines()[0]
+            except Exception:
+                stderr_txt = ""
+            errors.append(f"{chosen} exited with status {proc.returncode}" + (f" ({stderr_txt})" if stderr_txt else ""))
+        except Exception as exc:
+            errors.append(f"{chosen}: {exc}")
+        finally:
+            if stderr_fh is not None:
                 try:
-                    proc.wait(timeout=1.5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=1.0)
-                return False, "Speech stopped."
-            time.sleep(0.05)
-        if proc.returncode != 0:
-            return False, f"{chosen} exited with status {proc.returncode}."
-        return True, None
-    except Exception as exc:
-        return False, str(exc)
-    finally:
-        if process_cb is not None:
-            process_cb(None)
+                    stderr_fh.close()
+                except Exception:
+                    pass
+            if process_cb is not None:
+                process_cb(None)
+    return False, "; ".join(errors) + "."
 
 
 def _run_tts_process(
@@ -1117,15 +1137,23 @@ def _stt_worker_script() -> Path:
 
 
 def _resolve_voice_venv_python(venv_dir: Path | None = None) -> str | None:
-    """Return path to DATA_DIR/voice-venv/bin/python iff faster_whisper imports cleanly."""
+    """Return path to DATA_DIR/voice-venv/bin/python iff faster_whisper imports cleanly.
+
+    Caches positive probes permanently and negative probes only briefly so a running
+    daemon automatically picks up a newly installed voice-venv without a restart.
+    """
     v_dir = Path(venv_dir) if venv_dir is not None else (DATA_DIR / "voice-venv")
     v_py = v_dir / "bin" / "python"
+    cache_key = f"stt-venv:{v_py}"
     if not (v_py.is_file() and os.access(v_py, os.X_OK)):
+        _CLI_PROBE_CACHE.pop(cache_key, None)
+        return None
+    if _CLI_PROBE_CACHE.get(cache_key) is True:
+        return str(v_py)
+    neg_until = _STT_NEG_CACHE.get(cache_key, 0.0)
+    if neg_until > time.monotonic():
         return None
     script = _stt_worker_script()
-    cache_key = f"stt-venv:{v_py}"
-    if cache_key in _CLI_PROBE_CACHE:
-        return str(v_py) if _CLI_PROBE_CACHE[cache_key] else None
     ok = False
     try:
         if script.is_file():
@@ -1148,13 +1176,18 @@ def _resolve_voice_venv_python(venv_dir: Path | None = None) -> str | None:
             ok = proc.returncode == 0
     except Exception:
         ok = False
-    _CLI_PROBE_CACHE[cache_key] = ok
-    return str(v_py) if ok else None
+    if ok:
+        _CLI_PROBE_CACHE[cache_key] = True
+        _STT_NEG_CACHE.pop(cache_key, None)
+        return str(v_py)
+    _STT_NEG_CACHE[cache_key] = time.monotonic() + _STT_NEG_TTL_SECONDS
+    return None
 
 
 def _reset_cli_probe_cache() -> None:
     """Clear cached CLI/venv probe results (used after install or in tests)."""
     _CLI_PROBE_CACHE.clear()
+    _STT_NEG_CACHE.clear()
 
 
 class LocalSttWorker:
@@ -1804,6 +1837,13 @@ class VoiceManager:
                 if item.get("id") == eid and item.get("role") == norm_role:
                     existing = item
                     break
+            if existing is None and norm_role == "user" and live:
+                # Keep at most one active live user placeholder so unresolved noise never piles up.
+                for item in reversed(self._dialogue):
+                    if item.get("role") == "user" and item.get("live"):
+                        existing = item
+                        existing["id"] = eid
+                        break
             if existing is None and norm_role == "user" and not live:
                 # Replace the most recent live placeholder for the user if id matches loosely
                 if self._dialogue and self._dialogue[-1].get("role") == "user" and self._dialogue[-1].get("live"):

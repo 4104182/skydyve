@@ -475,7 +475,7 @@ class FullScreenTerm:
                 pass
             if self._in_fd is not None and self._saved_flags is not None:
                 try:
-                    fcntl.fcntl(self._in_fd, fcntl.F_SETFL, self._saved_flags)
+                    fcntl.fcntl(self._in_fd, fcntl.F_SETFL, self._saved_flags & ~os.O_NONBLOCK)
                 except OSError:
                     pass
                 self._saved_flags = None
@@ -579,11 +579,11 @@ def _format_button(
     if danger:
         if hovered or focused:
             return _sgr("1;30;101", txt, color)
-        return _sgr("1;91;40", f"[{label}]", color)
+        return _sgr("1;91", f"[{label}]", color)
     if primary:
         if hovered or focused:
             return _sgr("1;30;107", txt, color)
-        return _sgr("1;97;40", f"[{label}]", color)
+        return _sgr("1;97", f"[{label}]", color)
     if hovered or focused:
         return _sgr("1;30;47", txt, color)
     return _sgr("37", f"[{label}]", color)
@@ -677,7 +677,7 @@ class InstallApp:
                     self._step_elapsed[step] = now - self._step_started[step]
                 self._step_states[step] = (state, detail)
                 self._selected_step = step
-        icon = {"running": ">", "done": "+", "warn": "!", "error": "x", "skip": "-"}.get(state, ".")
+        icon = {"running": "▸", "done": "✔", "warn": "▲", "error": "✖", "skip": "–"}.get(state, "·")
         label = dict(INSTALL_STEPS).get(step, step)
         self._log(f"{icon} {label}: {detail or state}")
 
@@ -691,15 +691,15 @@ class InstallApp:
     def _toggle_items(self) -> list[tuple[str, str, bool]]:
         o = self.options
         return [
-            ("opt:deps", "System dependencies (missing only)", o.auto_install_deps),
+            ("opt:deps", "System deps (missing only)", o.auto_install_deps),
             ("opt:ocr", "OCR fallback (tesseract)", o.include_ocr),
-            ("opt:workspace", "Hidden workspace (Xvfb/Openbox)", o.include_workspace),
-            ("opt:voice", "Voice module (TTS + local STT)", o.include_voice),
+            ("opt:workspace", "Hidden workspace (Xvfb)", o.include_workspace),
+            ("opt:voice", "Voice (TTS + local STT)", o.include_voice),
             ("opt:a11y", "Silent accessibility bus", not o.no_a11y),
             ("opt:uinput", "/dev/uinput uaccess rule", not o.no_uinput),
-            ("opt:extension", "GNOME Bridge & Honeycomb HUD", not o.no_extension),
+            ("opt:extension", "GNOME Bridge & HUD", not o.no_extension),
             ("opt:skills", "Global SKILL.md files", not o.no_skills),
-            ("opt:pair", "Wayland RemoteDesktop pairing", not o.no_pair),
+            ("opt:pair", "Wayland portal pairing", not o.no_pair),
         ]
 
     def _apply_toggle(self, item_id: str) -> None:
@@ -825,13 +825,13 @@ class InstallApp:
                 st, _detail = states.get(key, ("pending", ""))
                 y = 4 + len(left_rows)
                 icon = {
-                    "pending": dim("o"),
+                    "pending": dim("○"),
                     "running": bold(spin),
-                    "done": ok_c("+"),
-                    "warn": warn_c("!"),
-                    "error": err_c("x"),
-                    "skip": dim("-"),
-                }.get(st, dim("."))
+                    "done": ok_c("✔"),
+                    "warn": warn_c("▲"),
+                    "error": err_c("✖"),
+                    "skip": dim("–"),
+                }.get(st, dim("·"))
                 dt_str = f"{elapsed_map[key]:.1f}s" if key in elapsed_map else ""
                 max_lbl = max(8, left_w - 8 - len(dt_str))
                 short = label[:max_lbl].ljust(max_lbl)
@@ -1122,7 +1122,7 @@ class UninstallApp:
             if step in self._step_states:
                 self._step_states[step] = (state, detail)
             ts = time.strftime("%H:%M:%S")
-            icon = {"running": ">", "done": "+", "warn": "!", "error": "x", "skip": "-"}.get(state, ".")
+            icon = {"running": "▸", "done": "✔", "warn": "▲", "error": "✖", "skip": "–"}.get(state, "·")
             self._logs.append(f"[{ts}] {icon} {dict(UNINSTALL_STEPS).get(step, step)}: {detail or state}")
             self._dirty = True
 
@@ -1166,7 +1166,7 @@ class UninstallApp:
             spin = _SPINNER[self._spin_idx % len(_SPINNER)]
             for key, label in UNINSTALL_STEPS:
                 st, _ = states.get(key, ("pending", ""))
-                icon = {"pending": dim("o"), "running": bold(spin), "done": ok_c("+"), "error": red_b("x")}.get(st, dim("-"))
+                icon = {"pending": dim("○"), "running": bold(spin), "done": ok_c("✔"), "error": red_b("✖")}.get(st, dim("–"))
                 left_rows.append(f"  {icon} {label[: max(8, left_w - 7)]}")
 
         with self._lock:

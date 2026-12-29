@@ -507,6 +507,69 @@ class TestAgentVoiceBridge(unittest.TestCase):
         self.assertEqual(calls[1][:2], ["/usr/bin/opencode", "run"])
         self.assertEqual(o_res["reply"], "Ready.")
 
+    def test_play_audio_file_falls_back_on_ffplay_exit_123(self) -> None:
+        from skydyve.voice import _play_audio_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mp3 = Path(tmp) / "reply.mp3"
+            mp3.write_bytes(b"ID3fake")
+            tried: list[str] = []
+
+            class _FakeProc:
+                def __init__(self, rc: int) -> None:
+                    self.returncode = rc
+
+                def poll(self):
+                    return self.returncode
+
+                def terminate(self) -> None:
+                    pass
+
+                def wait(self, timeout: float = 1.0) -> int:
+                    return self.returncode
+
+                def kill(self) -> None:
+                    pass
+
+            def fake_popen(argv, **_kw):
+                tried.append(argv[0])
+                return _FakeProc(123 if argv[0] == "ffplay" else 0)
+
+            with patch("skydyve.voice.subprocess.Popen", side_effect=fake_popen):
+                ok, err = _play_audio_file(mp3, which=lambda b: f"/usr/bin/{b}" if b in ("ffplay", "pw-play") else None)
+
+            self.assertTrue(ok)
+            self.assertIsNone(err)
+            self.assertEqual(tried, ["ffplay", "pw-play"])
+
+    def test_voice_venv_negative_probe_not_permanently_cached_and_live_placeholder_capped(self) -> None:
+        from skydyve.voice import _reset_cli_probe_cache, _resolve_voice_venv_python
+
+        _reset_cli_probe_cache()
+        with tempfile.TemporaryDirectory() as tmp:
+            vdir = Path(tmp) / "voice-venv"
+            self.assertIsNone(_resolve_voice_venv_python(vdir))
+            vpy = vdir / "bin" / "python"
+            vpy.parent.mkdir(parents=True, exist_ok=True)
+            vpy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            vpy.chmod(0o755)
+            # First probe after creation returns True cleanly because missing dir was NOT permanently cached!
+            self.assertEqual(_resolve_voice_venv_python(vdir), str(vpy))
+
+            vm = VoiceManager(
+                settings_path=Path(tmp) / "settings.json",
+                secrets_path=Path(tmp) / "sec.json",
+                which=lambda b: "/usr/bin/pw-record" if b == "pw-record" else None,
+            )
+            vm._upsert_dialogue("user", "Dictating... (awaiting model transcript)", entry_id="v1", live=True)
+            vm._upsert_dialogue("user", "Dictating... (awaiting model transcript)", entry_id="v2", live=True)
+            vm._upsert_dialogue("user", "Dictating... (awaiting model transcript)", entry_id="v3", live=True)
+            live_user = [d for d in vm._dialogue if d.get("role") == "user" and d.get("live")]
+            self.assertEqual(len(live_user), 1)
+            self.assertEqual(live_user[0]["id"], "v3")
+            vm.stop()
+        _reset_cli_probe_cache()
+
 
 def shutil_which_sentinel():
     import shutil
