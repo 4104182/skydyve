@@ -20,11 +20,15 @@ Background work is now the default: launches stay **below** your windows, action
 
 Run the one-line installer. It checks the target machine and installs **only missing** prerequisites (`git`, `python3`, desktop packages, and optional OCR), installs `~/.local/bin/skydyve`, adds global `SKILL.md` files, configures detected MCP agents, enables silent session accessibility, installs the **Skydyve Bridge + HUD** GNOME Shell extension and single-instance daemon login autostart (`~/.config/autostart/skydyve-daemon.desktop`), and pairs the Wayland portal once. GNOME Shell loads the updated extension/HUD after one logout/login (Skydyve never logs you out automatically):
 
-```bash
-# Interactive install (humans — prompts via /dev/tty even when piped)
-curl -fsSL https://raw.githubusercontent.com/MO3-Labs/skydyve/main/install.sh | bash
+Interactive install (humans — prompts via `/dev/tty` even when piped):
 
-# Non-interactive / agent-friendly install
+```bash
+curl -fsSL https://raw.githubusercontent.com/MO3-Labs/skydyve/main/install.sh | bash
+```
+
+Non-interactive / agent-friendly install:
+
+```bash
 curl -fsSL https://raw.githubusercontent.com/MO3-Labs/skydyve/main/install.sh | bash -s -- -y
 ```
 
@@ -228,99 +232,457 @@ Set `SKYDYVE_BACKEND=wayland` or `SKYDYVE_BACKEND=x11` to override session auto-
 
 ## CLI Usage
 
+### Check & Configure MCP Registration
+
+Preview detected AI clients without modifying configs:
+
 ```bash
-# Check / configure MCP registration
 skydyve mcp-setup --check
+```
+
+Register `skydyve mcp` and refresh global `SKILL.md` files:
+
+```bash
 skydyve mcp-setup
+```
 
-# Inspect state, context, memory, windows, and semantic UI tree
+### Inspect State, Context, Memory, Windows, and Semantic UI Tree
+
+Show live daemon, backend, target, browser, voice, and workspace status:
+
+```bash
 skydyve status
+```
+
+Read the live world model:
+
+```bash
 skydyve context
+```
+
+Read incremental context deltas for specific sections since a cursor:
+
+```bash
 skydyve context --since 42 --include stack,events,dialogs
+```
+
+Inspect session memory summary:
+
+```bash
 skydyve memory
+```
+
+Show the currently bound target window:
+
+```bash
 skydyve memory target
+```
+
+Record the active task and note in session memory:
+
+```bash
 skydyve memory set-task --task "Organize project files" --note "Started scan"
+```
+
+Inspect system power/battery status:
+
+```bash
 skydyve system power
+```
+
+Inspect recent Skydyve unit logs:
+
+```bash
 skydyve system logs --unit skydyve --lines 40
+```
+
+Run environment and dependency diagnostics:
+
+```bash
 skydyve doctor
+```
+
+List top-level windows with stack order, occlusion, and capabilities:
+
+```bash
 skydyve windows
+```
+
+Bind a target window (e.g. `w2`):
+
+```bash
 skydyve windows target w2
+```
+
+Capture a semantic UI snapshot of the bound target:
+
+```bash
 skydyve snapshot
+```
+
+Capture an interactive snapshot filtered by text on a specific window:
+
+```bash
 skydyve snapshot --window w2 --interactive --find "Save"
+```
+
+Capture a diff snapshot against the previous snapshot:
+
+```bash
 skydyve snapshot --window w2 --diff
+```
+
+Capture a snapshot with automatic internal OCR fallback when sparse:
+
+```bash
 skydyve snapshot --ocr auto
+```
 
-# Background launch (below user windows) and explicit foreground when permitted
+### Background Launch & Explicit Foreground
+
+Launch an application below user windows (focus-free default):
+
+```bash
 skydyve launch gedit
+```
+
+Launch an application on an isolated hidden Xvfb workspace:
+
+```bash
 skydyve launch gedit --placement hidden
+```
+
+Explicitly focus and raise a window when permitted:
+
+```bash
 skydyve windows focus w2 --raise
+```
 
-# Background browser control (CDP, never interrupts your mouse/focus)
+### Background Browser Control (CDP)
+
+Start the managed background Chromium browser:
+
+```bash
 skydyve browser start
+```
+
+Navigate the background browser to a URL:
+
+```bash
 skydyve browser navigate https://example.com
+```
+
+Capture a semantic snapshot of the current page:
+
+```bash
 skydyve browser snapshot
+```
+
+Query DOM nodes with specific attributes:
+
+```bash
 skydyve browser dom --selector "#main" --attrs id,class
+```
+
+Inspect interactive nodes in the browser accessibility tree:
+
+```bash
 skydyve browser ax --interactive-only
+```
+
+Read captured browser runtime events:
+
+```bash
 skydyve browser events
+```
+
+Click a browser element ref without stealing focus:
+
+```bash
 skydyve browser click b1
+```
+
+Extract readable page text:
+
+```bash
 skydyve browser text
+```
+
+Stop the managed background browser:
+
+```bash
 skydyve browser stop
+```
 
-# Default-on agent-powered hands-free voice mode (simultaneous operation)
+### Default-On Agent-Powered Hands-Free Voice Mode
+
+Check Voice Mode status and telemetry:
+
+```bash
 skydyve voice status
+```
+
+Mute Voice Mode persistently:
+
+```bash
 skydyve voice mute
+```
+
+Unmute Voice Mode persistently:
+
+```bash
 skydyve voice unmute
+```
+
+Capture one utterance with push-to-talk (works even while muted):
+
+```bash
 skydyve voice push-to-talk
+```
+
+Calibrate ambient microphone energy threshold and persist it:
+
+```bash
 skydyve voice calibrate --duration 2.0 --persist
+```
+
+Configure agent-powered voice mode with automatic audio delivery:
+
+```bash
 skydyve voice configure --mode agent --include-audio auto --persist
+```
+
+Enable persistent ACP live voice mode with local STT and follow-up window:
+
+```bash
 skydyve voice configure --agent-live --acp-permission-policy deny --stt-model base.en --follow-up-seconds 12 --persist
+```
+
+Disable persistent ACP live voice mode:
+
+```bash
 skydyve voice configure --no-agent-live --persist
+```
+
+Disable automatic Voice Mode startup at daemon launch:
+
+```bash
 skydyve voice configure --no-auto-start --persist
+```
+
+Listen for the next voice utterance:
+
+```bash
 skydyve voice listen
+```
+
+Start Voice Mode with a wake word and auto-dispatch:
+
+```bash
 skydyve voice start --wake-word skydyve --auto-dispatch
+```
+
+Resolve a transcript, speak a reply, and execute a tool:
+
+```bash
 skydyve voice resolve --transcript "check skydyve status" --intent "verify daemon" --reply "Skydyve is online and ready." --speak --tool status --execute
+```
+
+Send a live dictation utterance:
+
+```bash
 skydyve voice dictate "open disk usage analyzer"
+```
+
+Speak text aloud and wait for playback to finish:
+
+```bash
 skydyve voice speak "Disk usage analyzer is ready in the background." --wait
+```
+
+Stop active speech playback immediately (barge-in):
+
+```bash
 skydyve voice stop-speaking
+```
+
+Wait for an incoming voice utterance:
+
+```bash
 skydyve voice wait --timeout 30
+```
+
+Fetch recorded audio metadata/payload by utterance ID:
+
+```bash
 skydyve voice get-audio --id v-12345678
+```
+
+Send a text voice command:
+
+```bash
 skydyve voice command "what did you do"
+```
+
+Stop Voice Mode:
+
+```bash
 skydyve voice stop
+```
 
-# Top-right HUD state/controls (org.skydyve.Overlay via daemon)
+### Top-Right HUD State & Controls (`org.skydyve.Overlay` via Daemon)
+
+Inspect current HUD state:
+
+```bash
 skydyve hud state
+```
+
+Mute via HUD control:
+
+```bash
 skydyve hud mute
+```
+
+Unmute via HUD control:
+
+```bash
 skydyve hud unmute
+```
+
+Trigger push-to-talk via HUD control:
+
+```bash
 skydyve hud push-to-talk
+```
+
+Replay the startup visual greeting in the HUD:
+
+```bash
 skydyve hud replay-greeting
+```
+
+Dismiss the HUD greeting:
+
+```bash
 skydyve hud dismiss-greeting
+```
 
-# Interact using e* (AT-SPI2) or o* (internal OCR) refs, or explicit coordinates
+### Interact Using `e*` (AT-SPI2), `o*` (Internal OCR) Refs, or Coordinates
+
+Click a semantic UI ref:
+
+```bash
 skydyve click e3
+```
+
+Click explicit screen coordinates:
+
+```bash
 skydyve click --x 960 --y 540
+```
+
+Fill an input ref sequentially with readback verification:
+
+```bash
 skydyve fill e4 "hello world"
+```
+
+Paste text using clipboard-preserving paste:
+
+```bash
 skydyve type "text" --paste
+```
+
+Press a key combination:
+
+```bash
 skydyve press "Control+s"
+```
 
-# True focus-free background input on a bound/explicit window
-# (AT-SPI2 -> per-tab CDP -> XSendEvent; window-relative coords by default)
+### True Focus-Free Background Input (`window-input`)
+
+> Routes through AT-SPI2 → per-tab CDP → `XSendEvent` using window-relative coordinates by default.
+
+Send a window-relative background click:
+
+```bash
 skydyve window-input click --window w2 --x 40 --y 80
+```
+
+Fill a selector inside a bound background window:
+
+```bash
 skydyve window-input fill --window w2 --selector "#search" --text "skydyve"
+```
+
+Send a key combo directly to a bound background window:
+
+```bash
 skydyve window-input press --window w2 --combo "Control+s"
+```
+
+Click a selector and forbid any foreground or idle-resume fallback:
+
+```bash
 skydyve window-input click --window w2 --selector "#go" --require-background
-# Opt-in idle-resume: wait for 10s user idle, abort if user returns
+```
+
+Opt into idle-resume (wait for 10s of user idle; abort if the user returns):
+
+```bash
 skydyve window-input click --window w2 --x 40 --y 80 --resume-when-idle
+```
 
-# Per-agent/session/run isolation and post-task refocus
+### Per-Agent/Session/Run Isolation & Post-Task Refocus
+
+Query target memory scoped to a specific agent, session, and run:
+
+```bash
 skydyve --agent codex --session s1 --run r1 memory target
-skydyve memory set-origin w1
-skydyve memory complete-task --resume-when-idle
+```
 
-# Event-driven wait, clipboard, handoff, and batched steps
+Set the origin window to return to after task completion:
+
+```bash
+skydyve memory set-origin w1
+```
+
+Complete the task and refocus the origin window once the user is idle:
+
+```bash
+skydyve memory complete-task --resume-when-idle
+```
+
+### Event-Driven Wait, Clipboard, Handoff, and Batched Steps
+
+Wait for a specific context event after a cursor:
+
+```bash
 skydyve wait-for --since 42 --event browser.dialog --timeout 15
+```
+
+Wait for text to appear on the bound target:
+
+```bash
 skydyve wait-for --text "Done" --timeout 15
+```
+
+Copy selection from the focused control via clipboard:
+
+```bash
 skydyve clipboard copy_focused
+```
+
+Notify the user for a human handoff and pause until resumed:
+
+```bash
 skydyve handoff "Please enter your sudo password, then click Continue."
+```
+
+Run a sequence of tool steps in one call:
+
+```bash
 skydyve run-steps '[{"tool":"click","args":{"ref":"e1"}},{"tool":"press","args":{"combo":"Return"}}]'
 ```
 
@@ -364,9 +726,16 @@ Every tool subcommand also accepts `--json '<object>'` and `--json-out`.
 
 ## Uninstall
 
+Interactive uninstall (prompts sci-fi TUI confirmation dialogue, defaults to No):
+
 ```bash
-skydyve uninstall       # prompts sci-fi TUI confirmation dialogue (defaults to No)
-skydyve uninstall -y    # non-interactive / skip confirmation
+skydyve uninstall
+```
+
+Non-interactive uninstall (skip confirmation):
+
+```bash
+skydyve uninstall -y
 ```
 
 Disables and removes the Skydyve Bridge/HUD GNOME extension and daemon login autostart, removes the B&W logo icons/desktop entry, removes Skydyve MCP entries, global `SKILL.md` files, `~/.local/bin/skydyve`, `~/.config/environment.d/90-skydyve-a11y.conf`, reverts `gsettings toolkit-accessibility` and `org.a11y.Status.IsEnabled`, stops the daemon, and deletes Skydyve config/data/runtime files (including `restore-token` and `daemon.log`).
