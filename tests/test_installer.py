@@ -484,7 +484,7 @@ class TestInstaller(unittest.TestCase):
                 "XDG_RUNTIME_DIR": str(home / "run"),
             }
             res = subprocess.run(
-                [str(script), "-y", "--non-interactive", "--no-deps", "--no-a11y", "--no-pair"],
+                [str(script), "-y", "--non-interactive", "--no-deps", "--no-voice-deps", "--no-a11y", "--no-pair"],
                 env=env,
                 capture_output=True,
                 text=True,
@@ -524,6 +524,7 @@ class TestInstaller(unittest.TestCase):
                     "-y",
                     "--non-interactive",
                     "--no-deps",
+                    "--no-voice-deps",
                     "--no-a11y",
                     "--no-pair",
                     "--dir",

@@ -1533,6 +1533,18 @@ def _download_to_file(url: str, dest: Path, timeout: float = 120.0) -> bool:
         return False
 
 
+def _find_uv(which: Callable[[str], str | None]) -> str | None:
+    """Find uv on PATH, with a Homebrew fallback only when that bin dir is on PATH."""
+    uv_bin = which("uv")
+    if not uv_bin and which is shutil.which:
+        brew_dir = Path("/home/linuxbrew/.linuxbrew/bin")
+        if str(brew_dir) in os.environ.get("PATH", "").split(os.pathsep):
+            brew_uv = brew_dir / "uv"
+            if brew_uv.is_file() and os.access(brew_uv, os.X_OK):
+                uv_bin = str(brew_uv)
+    return uv_bin
+
+
 def ensure_local_tts(
     *,
     which: Callable[[str], str | None] = shutil.which,
@@ -1569,11 +1581,7 @@ def ensure_local_tts(
 
     if not binary:
         needed = True
-        uv_bin = which("uv")
-        if not uv_bin and which is shutil.which:
-            brew_uv = Path("/home/linuxbrew/.linuxbrew/bin/uv")
-            if brew_uv.is_file() and os.access(brew_uv, os.X_OK):
-                uv_bin = str(brew_uv)
+        uv_bin = _find_uv(which)
         if uv_bin:
             try:
                 v_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -1699,11 +1707,7 @@ def ensure_neural_tts(
         except Exception:
             pass
 
-    uv_bin = which("uv")
-    if not uv_bin and which is shutil.which:
-        brew_uv = Path("/home/linuxbrew/.linuxbrew/bin/uv")
-        if brew_uv.is_file() and os.access(brew_uv, os.X_OK):
-            uv_bin = str(brew_uv)
+    uv_bin = _find_uv(which)
     if uv_bin:
         try:
             proc = runner(
@@ -1835,11 +1839,7 @@ def ensure_local_stt(
 
     # 4. Install faster-whisper into isolated voice-venv (uv preferred, else stdlib venv + pip).
     uv_err = ""
-    uv_bin = which("uv")
-    if not uv_bin and which is shutil.which:
-        brew_uv = Path("/home/linuxbrew/.linuxbrew/bin/uv")
-        if brew_uv.is_file() and os.access(brew_uv, os.X_OK):
-            uv_bin = str(brew_uv)
+    uv_bin = _find_uv(which)
     if uv_bin:
         try:
             v_dir.parent.mkdir(parents=True, exist_ok=True)
