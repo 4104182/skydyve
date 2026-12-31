@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import signal
 import socket
@@ -114,6 +115,19 @@ def stop_daemon(wait_seconds: float = 3.0) -> bool:
     return not is_daemon_running(timeout=0.2)
 
 
+def _safe_nonneg_float(value: Any, fallback: float) -> float:
+    """Parse a finite non-negative float, rejecting bool/None/NaN/inf/invalid strings."""
+    if isinstance(value, bool) or value is None:
+        return fallback
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(parsed):
+        return fallback
+    return max(0.0, parsed)
+
+
 def compute_tool_timeout(
     tool_name: str,
     args: dict[str, Any] | None = None,
@@ -123,9 +137,9 @@ def compute_tool_timeout(
     params = args or {}
     name = tool_name.replace("-", "_")
     if name == "handoff":
-        return max(default, float(params.get("timeout", 300.0)) + 15.0)
+        return max(default, _safe_nonneg_float(params.get("timeout"), 300.0) + 15.0)
     if name == "wait_for":
-        return max(default, float(params.get("timeout", 10.0)) + 15.0)
+        return max(default, _safe_nonneg_float(params.get("timeout"), 10.0) + 15.0)
     if name == "system":
         return 15.0
     if name in ("type", "fill", "window_input") or (
@@ -133,10 +147,7 @@ def compute_tool_timeout(
     ):
         if not params.get("paste") and params.get("sequential", True) is not False:
             txt_len = len(str(params.get("text") or ""))
-            try:
-                delay_ms = max(0.0, float(params.get("delayMs", 20.0)))
-            except (TypeError, ValueError):
-                delay_ms = 20.0
+            delay_ms = _safe_nonneg_float(params.get("delayMs"), 20.0)
             if txt_len > 0:
                 return max(default, (txt_len * delay_ms / 1000.0) + 30.0)
     if name == "voice":
@@ -144,12 +155,14 @@ def compute_tool_timeout(
         if action == "listen":
             return max(
                 default,
-                float(params.get("timeout", 8.0)) + float(params.get("maxDuration", 15.0)) + 20.0,
+                _safe_nonneg_float(params.get("timeout"), 8.0)
+                + _safe_nonneg_float(params.get("maxDuration"), 15.0)
+                + 20.0,
             )
         if action == "wait":
-            return max(default, float(params.get("timeout", 30.0)) + 15.0)
+            return max(default, _safe_nonneg_float(params.get("timeout"), 30.0) + 15.0)
         if action == "calibrate":
-            return max(default, float(params.get("duration", 2.0)) + 15.0)
+            return max(default, _safe_nonneg_float(params.get("duration"), 2.0) + 15.0)
     if name == "run_steps":
         steps = params.get("steps") or []
         total = 120.0
