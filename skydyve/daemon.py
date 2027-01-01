@@ -25,6 +25,11 @@ except Exception:  # pragma: no cover
     GLib = None
 
 
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant not allowed: {value}")
+
+
 class _UnixJSONRPCServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -192,7 +197,7 @@ class SkydyveDaemon:
                         return
                     req_id = None
                     try:
-                        req = json.loads(raw.decode("utf-8"))
+                        req = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
                         req_id = req.get("id")
                         method = str(req.get("method", ""))
                         params = req.get("params") or {}

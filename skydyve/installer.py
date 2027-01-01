@@ -1119,16 +1119,20 @@ def install_launcher(bin_dir: Path | None = None, repo_root: Path | None = None)
     return launcher
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant not allowed: {value}")
+
+
 def _patch_json_mcp(path: Path, container_key: str, entry: dict[str, Any]) -> bool:
     if not path.parent.exists():
         return False
     data: dict[str, Any] = {}
     if path.exists():
         try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
+            loaded = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
             if isinstance(loaded, dict):
                 data = loaded
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError):
             return False
     servers = data.setdefault(container_key, {})
     if not isinstance(servers, dict):
@@ -1142,8 +1146,8 @@ def _unpatch_json_mcp(path: Path, container_key: str) -> bool:
     if not path.exists():
         return False
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
+        data = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError):
         return False
     servers = data.get(container_key) if isinstance(data, dict) else None
     if isinstance(servers, dict) and "skydyve" in servers:
@@ -1256,8 +1260,8 @@ def _is_agent_mcp_configured(target: dict[str, Any]) -> bool:
     if target["format"] == "toml":
         return bool(_CODEX_SECTION_RE.search(raw))
     try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
+        data = json.loads(raw, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError):
         return False
     servers = data.get(target["key"]) if isinstance(data, dict) else None
     return isinstance(servers, dict) and "skydyve" in servers
@@ -2170,8 +2174,8 @@ def run_uninstall(
         if os.geteuid() == 0:
             try:
                 UDEV_UINPUT_RULE_PATH.unlink()
-                subprocess.run(["udevadm", "control", "--reload-rules"], capture_output=True)
-            except OSError:
+                subprocess.run(["udevadm", "control", "--reload-rules"], capture_output=True, timeout=15)
+            except (OSError, subprocess.SubprocessError):
                 pass
         else:
             uinput_note = f"To remove the uinput udev rule, run: sudo rm -f {UDEV_UINPUT_RULE_PATH} && sudo udevadm control --reload-rules"

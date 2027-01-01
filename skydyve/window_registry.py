@@ -12,6 +12,10 @@ from typing import Any
 from skydyve.config import WINDOW_REGISTRY_PATH, _atomic_write_text
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant not allowed: {value}")
+
+
 @dataclass
 class WindowRecord:
     id: str
@@ -52,7 +56,7 @@ class StableWindowRegistry:
         with self._lock:
             try:
                 if self.path.is_file():
-                    raw = json.loads(self.path.read_text(encoding="utf-8"))
+                    raw = json.loads(self.path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
                     if isinstance(raw, dict):
                         nxt = raw.get("next_id")
                         if isinstance(nxt, int) and nxt >= 1:
