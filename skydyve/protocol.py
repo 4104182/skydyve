@@ -17,6 +17,10 @@ from typing import Any
 from skydyve.config import LOG_PATH, PID_PATH, PROCESS_NAME, SOCKET_PATH, ensure_dirs
 
 
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant not allowed: {value}")
+
 class DaemonError(RuntimeError):
     """Raised when the Skydyve daemon cannot be reached or returns an error."""
 
@@ -208,8 +212,8 @@ def _read_rpc_response(sock: socket.socket, line_buf: bytearray | None = None) -
         buf.extend(chunk)
     line = raw_line.decode("utf-8", errors="replace")
     try:
-        resp = json.loads(line)
-    except json.JSONDecodeError as exc:
+        resp = json.loads(line, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError) as exc:
         raise DaemonError(f"Invalid JSON from daemon: {line[:200]}") from exc
     if resp.get("error"):
         err = resp["error"]

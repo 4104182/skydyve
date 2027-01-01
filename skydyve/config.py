@@ -211,13 +211,17 @@ def _atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
         raise
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant not allowed: {value}")
+
+
 def load_settings(path: Path | None = None) -> dict[str, Any]:
     """Load persisted settings merged with defaults."""
     target = path or SETTINGS_PATH
     data = dict(DEFAULT_SETTINGS)
     try:
         if target.exists():
-            loaded = json.loads(target.read_text(encoding="utf-8"))
+            loaded = json.loads(target.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
             if isinstance(loaded, dict):
                 if "settingsVersion" not in loaded:
                     # Pre-v2 settings treated a null wake word as "always listening";
@@ -227,7 +231,7 @@ def load_settings(path: Path | None = None) -> dict[str, Any]:
                         loaded["voiceWakeWord"] = "skydyve"
                     loaded["settingsVersion"] = 2
                 data.update(loaded)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError, ValueError):
         pass
     return data
 
