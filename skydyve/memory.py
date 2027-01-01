@@ -380,17 +380,17 @@ class SessionMemory:
     def _save_session(self) -> None:
         _atomic_write_text(
             self.session_path,
-            json.dumps(self._session, indent=2) + "\n",
+            json.dumps(self._session, indent=2, allow_nan=False) + "\n",
             mode=0o600,
         )
 
     def _rewrite_history(self) -> None:
-        content = "".join(json.dumps(ev, separators=(",", ":")) + "\n" for ev in self._events)
+        content = "".join(json.dumps(ev, separators=(",", ":"), allow_nan=False) + "\n" for ev in self._events)
         _atomic_write_text(self.history_path, content, mode=0o600)
 
     def _append_history(self, event: dict[str, Any]) -> None:
         self.history_path.parent.mkdir(parents=True, exist_ok=True)
-        line = json.dumps(event, separators=(",", ":")) + "\n"
+        line = json.dumps(event, separators=(",", ":"), allow_nan=False) + "\n"
         flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
         fd = os.open(str(self.history_path), flags, 0o600)
         try:

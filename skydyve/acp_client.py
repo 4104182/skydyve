@@ -343,7 +343,7 @@ class AcpClient:
         proc = self._proc
         if proc is None or proc.stdin is None or proc.poll() is not None:
             raise AcpError("ACP agent is not running")
-        line = json.dumps(payload, separators=(",", ":")) + "\n"
+        line = json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n"
         with self._write_lock:
             try:
                 proc.stdin.write(line)

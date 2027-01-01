@@ -23,12 +23,12 @@ def _reject_json_constant(value: str) -> None:
 
 def _print_result(data: Any, json_out: bool = False, raw_text_key: str | None = None) -> None:
     if json_out:
-        print(json.dumps(data, indent=2))
+        print(json.dumps(data, indent=2, allow_nan=False))
         return
     if raw_text_key and isinstance(data, dict) and raw_text_key in data:
         print(data[raw_text_key])
         return
-    print(json.dumps(data, indent=2))
+    print(json.dumps(data, indent=2, allow_nan=False))
 
 
 _CLI_META: dict[str, Any] | None = None
@@ -637,7 +637,7 @@ def main(argv: list[str] | None = None) -> int:
             from skydyve.tools import TOOL_SCHEMAS
 
             if ns.json_out:
-                print(json.dumps(TOOL_SCHEMAS, indent=2))
+                print(json.dumps(TOOL_SCHEMAS, indent=2, allow_nan=False))
             else:
                 for t in TOOL_SCHEMAS:
                     print(f"  {t['name']:<18} {t['description']}")
@@ -654,12 +654,12 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if cmd == "stop":
             stopped = stop_daemon()
-            print(json.dumps({"stopped": stopped}))
+            print(json.dumps({"stopped": stopped}, allow_nan=False))
             return 0 if stopped else 1
         if cmd == "restart":
             stop_daemon()
             started = start_daemon_background()
-            print(json.dumps({"restarted": started}))
+            print(json.dumps({"restarted": started}, allow_nan=False))
             return 0 if started else 1
         if cmd == "mcp":
             from skydyve.mcp_server import run_stdio_server
@@ -671,10 +671,10 @@ def main(argv: list[str] | None = None) -> int:
 
             if ns.check:
                 res = check_mcp_setup()
-                print(json.dumps(res, indent=2))
+                print(json.dumps(res, indent=2, allow_nan=False))
                 return 0 if res.get("allConfigured") else 1
             res = setup_mcp(agents=ns.agent, install_skill_files=not ns.no_skills)
-            print(json.dumps(res, indent=2))
+            print(json.dumps(res, indent=2, allow_nan=False))
             return 0 if res.get("ok") else 1
         if cmd == "install":
             from skydyve.config import detect_session_type
@@ -725,7 +725,7 @@ def main(argv: list[str] | None = None) -> int:
                     print("Skydyve installation cancelled.")
                     return 0
                 if ns.json_out or ns.plain:
-                    print(json.dumps(res, indent=2))
+                    print(json.dumps(res, indent=2, allow_nan=False))
                 else:
                     ext = res.get("extension") or {}
                     voice_d = (res.get("dependencies") or {}).get("voice") or {}
@@ -753,7 +753,7 @@ def main(argv: list[str] | None = None) -> int:
                     non_interactive=ns.non_interactive,
                     agents=ns.agent,
                 )
-                print(json.dumps(res, indent=2))
+                print(json.dumps(res, indent=2, allow_nan=False))
             dep_res = res.get("dependencyInstall") or {}
             return 0 if dep_res.get("requiredOk", dep_res.get("ok", True)) else 1
         if cmd == "uninstall":
@@ -768,7 +768,7 @@ def main(argv: list[str] | None = None) -> int:
                     print("Skydyve uninstall cancelled.")
                     return 0
                 if ns.json_out or ns.plain:
-                    print(json.dumps(res, indent=2))
+                    print(json.dumps(res, indent=2, allow_nan=False))
                 else:
                     print(f"Skydyve uninstalled (removed {len(res.get('removedAgents') or [])} agent config(s)).")
                     if res.get("uinputNote"):
@@ -784,20 +784,20 @@ def main(argv: list[str] | None = None) -> int:
                     reply = ""
                 if (reply or "").strip().lower() not in ("y", "yes"):
                     if ns.json_out:
-                        print(json.dumps({"cancelled": True}))
+                        print(json.dumps({"cancelled": True}, allow_nan=False))
                     else:
                         print("Skydyve uninstall cancelled.")
                     return 0
             res = run_uninstall()
-            print(json.dumps(res, indent=2))
+            print(json.dumps(res, indent=2, allow_nan=False))
             return 0
         if cmd == "pair":
             res = send_request("pair", {}, timeout=180.0, auto_start=True)
-            print(json.dumps(res, indent=2))
+            print(json.dumps(res, indent=2, allow_nan=False))
             return 0 if isinstance(res, dict) and res.get("connected") else 1
         if cmd == "resume":
             res = send_request("resume", {"id": ns.id}, timeout=10.0, auto_start=False)
-            print(json.dumps(res, indent=2))
+            print(json.dumps(res, indent=2, allow_nan=False))
             return 0
 
         # Tool dispatch

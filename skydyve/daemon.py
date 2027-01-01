@@ -210,7 +210,7 @@ class SkydyveDaemon:
                             "error": {"code": -32000, "message": str(exc)},
                         }
                     try:
-                        self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
+                        self.wfile.write((json.dumps(resp, allow_nan=False) + "\n").encode("utf-8"))
                         self.wfile.flush()
                     except OSError:
                         return

@@ -247,7 +247,7 @@ class _CDPWebSocket:
             msg_id = self._next_id
             self._next_id += 1
             payload = {"id": msg_id, "method": method, "params": params or {}}
-            self._sock.sendall(encode_ws_frame(json.dumps(payload), opcode=0x1))
+            self._sock.sendall(encode_ws_frame(json.dumps(payload, allow_nan=False), opcode=0x1))
 
             while True:
                 raw = self._recv_message()
@@ -942,7 +942,7 @@ class BrowserManager:
         max_items: int = 100,
     ) -> dict[str, Any]:
         with self._lock:
-            expr = f"{_SNAPSHOT_JS}({json.dumps(bool(interactive))}, {json.dumps(find or '')}, {int(max_items)})"
+            expr = f"{_SNAPSHOT_JS}({json.dumps(bool(interactive), allow_nan=False)}, {json.dumps(find or '', allow_nan=False)}, {int(max_items)})"
 
             def _do(ws: Any, page: dict[str, Any]) -> dict[str, Any]:
                 data = self._eval_value(ws, expr)
@@ -967,7 +967,7 @@ class BrowserManager:
 
     def _locate_js_selector(self, ref: str | None, selector: str | None) -> str:
         if ref:
-            return f'[data-skydyve-ref={json.dumps(str(ref))}]'
+            return f'[data-skydyve-ref={json.dumps(str(ref), allow_nan=False)}]'
         if selector:
             return str(selector)
         raise ValueError("Provide `ref`, `selector`, or (`x`, `y`).")
@@ -994,7 +994,7 @@ class BrowserManager:
                     css = self._locate_js_selector(ref, selector)
                     js = (
                         f"(() => {{"
-                        f"  const el = document.querySelector({json.dumps(css)});"
+                        f"  const el = document.querySelector({json.dumps(css, allow_nan=False)});"
                         f"  if (!el) return null;"
                         f"  el.scrollIntoView({{block: 'center', inline: 'center'}});"
                         f"  const r = el.getBoundingClientRect();"
@@ -1094,11 +1094,11 @@ class BrowserManager:
             if sequential and payload:
                 focus_clear_js = (
                     f"(() => {{"
-                    f"  const el = document.querySelector({json.dumps(css)});"
+                    f"  const el = document.querySelector({json.dumps(css, allow_nan=False)});"
                     f"  if (!el) return {{ok: false}};"
                     f"  el.scrollIntoView({{block: 'center'}});"
                     f"  el.focus();"
-                    f"  const shouldClear = {json.dumps(bool(clear))};"
+                    f"  const shouldClear = {json.dumps(bool(clear), allow_nan=False)};"
                     f"  let existing = '';"
                     f"  if (el.isContentEditable) {{"
                     f"    if (shouldClear) el.textContent = '';"
@@ -1134,11 +1134,11 @@ class BrowserManager:
                     self._dispatch_char_sequential(ws, payload, delay_ms=delay_ms)
                     verify_js = (
                         f"(() => {{"
-                        f"  const el = document.querySelector({json.dumps(css)});"
+                        f"  const el = document.querySelector({json.dumps(css, allow_nan=False)});"
                         f"  if (!el) return {{ok: false}};"
                         f"  el.dispatchEvent(new Event('change', {{bubbles: true}}));"
                         f"  const actual = el.isContentEditable ? String(el.textContent || '') : String(el.value || '');"
-                        f"  return {{ok: true, verified: actual === {json.dumps(expected)}, length: actual.length}};"
+                        f"  return {{ok: true, verified: actual === {json.dumps(expected, allow_nan=False)}, length: actual.length}};"
                         f"}})()"
                     )
                     res = self._eval_value(ws, verify_js)
@@ -1159,12 +1159,12 @@ class BrowserManager:
 
             js = (
                 f"(() => {{"
-                f"  const el = document.querySelector({json.dumps(css)});"
+                f"  const el = document.querySelector({json.dumps(css, allow_nan=False)});"
                 f"  if (!el) return {{ok: false}};"
                 f"  el.scrollIntoView({{block: 'center'}});"
                 f"  el.focus();"
-                f"  const val = {json.dumps(payload)};"
-                f"  const shouldClear = {json.dumps(bool(clear))};"
+                f"  const val = {json.dumps(payload, allow_nan=False)};"
+                f"  const shouldClear = {json.dumps(bool(clear), allow_nan=False)};"
                 f"  let expected = val;"
                 f"  let actual = '';"
                 f"  if (el.isContentEditable) {{"
@@ -1297,7 +1297,7 @@ class BrowserManager:
             if ref or selector:
                 css = self._locate_js_selector(ref, selector)
                 js = (
-                    f"(() => {{ const el = document.querySelector({json.dumps(css)});"
+                    f"(() => {{ const el = document.querySelector({json.dumps(css, allow_nan=False)});"
                     f" if (!el) return {{ok: false}}; el.scrollIntoView({{block: 'center'}});"
                     f" const r = el.getBoundingClientRect();"
                     f" return {{ok: true, x: window.scrollX, y: window.scrollY, ex: r.left, ey: r.top}}; }})()"
@@ -1344,7 +1344,7 @@ class BrowserManager:
                 if tx is None or ty is None:
                     css = self._locate_js_selector(ref, selector)
                     js = (
-                        f"(() => {{ const el = document.querySelector({json.dumps(css)}); if (!el) return null;"
+                        f"(() => {{ const el = document.querySelector({json.dumps(css, allow_nan=False)}); if (!el) return null;"
                         f" el.scrollIntoView({{block: 'center', inline: 'center'}}); const r = el.getBoundingClientRect();"
                         f" return {{x: r.left + r.width / 2, y: r.top + r.height / 2}}; }})()"
                     )
@@ -1388,7 +1388,7 @@ class BrowserManager:
                     return float(rx), float(ry)
                 css = self._locate_js_selector(ref, sel)
                 js = (
-                    f"(() => {{ const el = document.querySelector({json.dumps(css)}); if (!el) return null;"
+                    f"(() => {{ const el = document.querySelector({json.dumps(css, allow_nan=False)}); if (!el) return null;"
                     f" el.scrollIntoView({{block: 'center', inline: 'center'}}); const r = el.getBoundingClientRect();"
                     f" return {{x: r.left + r.width / 2, y: r.top + r.height / 2}}; }})()"
                 )
@@ -1750,7 +1750,7 @@ class _CDPEventConnection:
                 self._pending[mid] = (ev, box)
             payload = {"id": mid, "method": method, "params": params or {}}
             try:
-                self._sock.sendall(encode_ws_frame(json.dumps(payload), opcode=0x1))
+                self._sock.sendall(encode_ws_frame(json.dumps(payload, allow_nan=False), opcode=0x1))
             except OSError as exc:
                 with self._pending_lock:
                     self._pending.pop(mid, None)
@@ -2139,8 +2139,8 @@ class _BrowserDomAxMixin:
             raise ValueError("Provide `selector` or `xpath` for browser dom.")
         max_nodes = max(1, min(200, int(max_nodes or 50)))
         expr = _DOM_QUERY_JS + (
-            f"({json.dumps(selector or '')}, {json.dumps(xpath or '')}, {json.dumps(bool(pierce))}, "
-            f"{json.dumps(list(attrs or []))}, {json.dumps(list(styles or []))}, {max_nodes}, {json.dumps(bool(visible_only))})"
+            f"({json.dumps(selector or '', allow_nan=False)}, {json.dumps(xpath or '', allow_nan=False)}, {json.dumps(bool(pierce), allow_nan=False)}, "
+            f"{json.dumps(list(attrs or []), allow_nan=False)}, {json.dumps(list(styles or []), allow_nan=False)}, {max_nodes}, {json.dumps(bool(visible_only), allow_nan=False)})"
         )
         with self._lock:
             def _do(ws: Any, page: dict[str, Any]) -> dict[str, Any]:

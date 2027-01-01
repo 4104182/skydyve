@@ -1307,7 +1307,7 @@ class SkydyveEngine:
             "userDictation": user_dictation,
             "skydyveReply": skydyve_reply,
             "recentLogs": recent_logs,
-            "dialogueJson": json.dumps(trimmed_dialogue, separators=(",", ":")),
+            "dialogueJson": json.dumps(trimmed_dialogue, separators=(",", ":"), allow_nan=False),
             "historyCount": int(mem.get("historyCount") or 0),
             "backgroundInput": "ATSPI/CDP/XSEND",
             "backgroundSafe": True,

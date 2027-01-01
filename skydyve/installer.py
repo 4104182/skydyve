@@ -1138,7 +1138,7 @@ def _patch_json_mcp(path: Path, container_key: str, entry: dict[str, Any]) -> bo
     if not isinstance(servers, dict):
         return False
     servers["skydyve"] = entry
-    _atomic_write(path, json.dumps(data, indent=2) + "\n", mode=0o600)
+    _atomic_write(path, json.dumps(data, indent=2, allow_nan=False) + "\n", mode=0o600)
     return True
 
 
@@ -1152,7 +1152,7 @@ def _unpatch_json_mcp(path: Path, container_key: str) -> bool:
     servers = data.get(container_key) if isinstance(data, dict) else None
     if isinstance(servers, dict) and "skydyve" in servers:
         del servers["skydyve"]
-        _atomic_write(path, json.dumps(data, indent=2) + "\n", mode=0o600)
+        _atomic_write(path, json.dumps(data, indent=2, allow_nan=False) + "\n", mode=0o600)
         return True
     return False
 
@@ -1166,7 +1166,7 @@ def _patch_codex_toml(path: Path, command: str) -> bool:
     if not path.parent.exists():
         return False
     existing = path.read_text(encoding="utf-8") if path.exists() else ""
-    block = f"[mcp_servers.skydyve]\ncommand = {json.dumps(command)}\nargs = [\"mcp\"]\n"
+    block = f"[mcp_servers.skydyve]\ncommand = {json.dumps(command, allow_nan=False)}\nargs = [\"mcp\"]\n"
     if _CODEX_SECTION_RE.search(existing):
         updated = _CODEX_SECTION_RE.sub(block + "\n", existing)
     else:

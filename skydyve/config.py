@@ -241,7 +241,7 @@ def save_settings(settings: dict[str, Any], path: Path | None = None) -> None:
     target = path or SETTINGS_PATH
     payload = dict(settings)
     payload["settingsVersion"] = 2
-    _atomic_write_text(target, json.dumps(payload, indent=2) + "\n", mode=0o600)
+    _atomic_write_text(target, json.dumps(payload, indent=2, allow_nan=False) + "\n", mode=0o600)
 
 
 def load_restore_token(path: Path | None = None) -> str | None:
