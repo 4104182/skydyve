@@ -9,6 +9,10 @@ from __future__ import annotations
 
 import base64
 import json
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant not allowed: {value}")
 import os
 import re
 import shlex
@@ -104,7 +108,7 @@ def load_voice_secrets(path: Path | None = None) -> dict[str, str]:
     if not target.is_file():
         return {}
     try:
-        raw = json.loads(target.read_text(encoding="utf-8"))
+        raw = json.loads(target.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
     except (OSError, json.JSONDecodeError):
         return {}
     if not isinstance(raw, dict):
@@ -230,7 +234,7 @@ def _parse_bridge_json(raw_text: str) -> dict[str, Any]:
         if not cand:
             continue
         try:
-            obj = json.loads(cand)
+            obj = json.loads(cand, parse_constant=_reject_json_constant)
         except json.JSONDecodeError:
             continue
         if isinstance(obj, dict):
@@ -351,7 +355,7 @@ def _run_gemini_audio_turn(
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        parsed = json.loads(resp.read().decode("utf-8"))
+        parsed = json.loads(resp.read().decode("utf-8"), parse_constant=_reject_json_constant)
     parts = parsed.get("candidates", [{}])[0].get("content", {}).get("parts", [])
     txt = " ".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
     return _parse_bridge_json(txt)
@@ -389,7 +393,7 @@ def _run_openai_audio_transcribe(
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+        data = json.loads(resp.read().decode("utf-8"), parse_constant=_reject_json_constant)
     return str(data.get("text") or "").strip()
 
 
@@ -441,7 +445,7 @@ def _run_openai_audio_turn(
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+        data = json.loads(resp.read().decode("utf-8"), parse_constant=_reject_json_constant)
     content = (
         data.get("choices", [{}])[0]
         .get("message", {})
@@ -743,7 +747,7 @@ class AgentVoiceBridge:
     def _load_acp_sessions(self) -> dict[str, str]:
         try:
             if self._acp_session_path.is_file():
-                raw = json.loads(self._acp_session_path.read_text(encoding="utf-8"))
+                raw = json.loads(self._acp_session_path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
                 if isinstance(raw, dict):
                     return {str(k): str(v) for k, v in raw.items() if k and v}
         except (OSError, json.JSONDecodeError):

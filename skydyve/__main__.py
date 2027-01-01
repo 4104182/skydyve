@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant not allowed: {value}")
 import os
 import sys
 from typing import Any
@@ -61,7 +65,7 @@ def _meta_from_ns(ns: argparse.Namespace) -> dict[str, Any] | None:
 def _merge_json_arg(base: dict[str, Any], raw_json: str | None) -> dict[str, Any]:
     if not raw_json:
         return base
-    parsed = json.loads(raw_json)
+    parsed = json.loads(raw_json, parse_constant=_reject_json_constant)
     if not isinstance(parsed, dict):
         raise ValueError("--json must be a JSON object")
     merged = dict(base)
@@ -1168,7 +1172,7 @@ def main(argv: list[str] | None = None) -> int:
         if cmd == "run-steps":
             args = {}
             if ns.steps_json:
-                args["steps"] = json.loads(ns.steps_json)
+                args["steps"] = json.loads(ns.steps_json, parse_constant=_reject_json_constant)
             return _call_tool("run_steps", _merge_json_arg(args, ns.json_arg), ns.json_out)
         if cmd in ("memory", "history"):
             args = {"action": ns.action, "limit": ns.limit}
@@ -1361,7 +1365,7 @@ def main(argv: list[str] | None = None) -> int:
             if ns.tool is not None:
                 args["tool"] = ns.tool
             if ns.tool_args is not None:
-                parsed_args = json.loads(ns.tool_args)
+                parsed_args = json.loads(ns.tool_args, parse_constant=_reject_json_constant)
                 if not isinstance(parsed_args, dict):
                     raise ValueError("--tool-args must be a JSON object.")
                 args["args"] = parsed_args
