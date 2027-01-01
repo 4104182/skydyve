@@ -16,6 +16,10 @@ HARDENED_JSON_FILES = (
     "skydyve/browser_cdp.py",
     "skydyve/__main__.py",
     "skydyve/mcp_server.py",
+    "skydyve/_stt_worker.py",
+    "skydyve/acp_client.py",
+    "skydyve/memory.py",
+    "skydyve/wm/gnome_bridge.py",
 )
 
 

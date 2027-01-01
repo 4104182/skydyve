@@ -17,6 +17,10 @@ from skydyve.config import set_process_name
 from skydyve.protocol import compute_tool_timeout, send_request, start_daemon_background, stop_daemon
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant not allowed: {value}")
+
+
 def _print_result(data: Any, json_out: bool = False, raw_text_key: str | None = None) -> None:
     if json_out:
         print(json.dumps(data, indent=2))

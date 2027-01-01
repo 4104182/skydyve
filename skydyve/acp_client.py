@@ -34,6 +34,10 @@ _DEFAULT_PROMPT_SYSTEM = (
 )
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant not allowed: {value}")
+
+
 def resolve_acp_binary(
     agent: str,
     which: Callable[[str], str | None] = shutil.which,
@@ -424,8 +428,8 @@ class AcpClient:
                 if not line:
                     continue
                 try:
-                    msg = json.loads(line)
-                except json.JSONDecodeError:
+                    msg = json.loads(line, parse_constant=_reject_json_constant)
+                except (json.JSONDecodeError, ValueError):
                     continue
                 if not isinstance(msg, dict):
                     continue
