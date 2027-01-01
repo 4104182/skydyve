@@ -11,6 +11,10 @@ from typing import Any
 from skydyve.wm.base import ProviderError, WmWindow, WindowManagerProvider
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant not allowed: {value}")
+
+
 class SwayProvider(WindowManagerProvider):
     name = "sway"
 
@@ -43,8 +47,8 @@ class SwayProvider(WindowManagerProvider):
         if res.returncode != 0:
             raise ProviderError(f"swaymsg failed: {res.stderr[:120]}")
         try:
-            tree = json.loads(res.stdout or "{}")
-        except json.JSONDecodeError as exc:
+            tree = json.loads(res.stdout or "{}", parse_constant=_reject_json_constant)
+        except (json.JSONDecodeError, ValueError) as exc:
             raise ProviderError(f"Invalid sway tree JSON: {exc}") from exc
         out: list[WmWindow] = []
         idx = 0

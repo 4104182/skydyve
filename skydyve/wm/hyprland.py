@@ -10,6 +10,10 @@ import subprocess
 from skydyve.wm.base import ProviderError, WmWindow, WindowManagerProvider
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant not allowed: {value}")
+
+
 class HyprlandProvider(WindowManagerProvider):
     name = "hyprland"
 
@@ -37,8 +41,8 @@ class HyprlandProvider(WindowManagerProvider):
         if res.returncode != 0:
             raise ProviderError(f"hyprctl failed: {res.stderr[:120]}")
         try:
-            clients = json.loads(res.stdout or "[]")
-        except json.JSONDecodeError as exc:
+            clients = json.loads(res.stdout or "[]", parse_constant=_reject_json_constant)
+        except (json.JSONDecodeError, ValueError) as exc:
             raise ProviderError(f"Invalid hyprctl JSON: {exc}") from exc
         out: list[WmWindow] = []
         for c in clients if isinstance(clients, list) else []:
