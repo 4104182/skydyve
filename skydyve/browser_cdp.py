@@ -31,6 +31,10 @@ _BROWSER_CANDIDATES = (
 )
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant not allowed: {value}")
+
+
 class CDPError(RuntimeError):
     """Raised when CDP connection, WebSocket framing, or browser command execution fails."""
 
@@ -248,8 +252,8 @@ class _CDPWebSocket:
             while True:
                 raw = self._recv_message()
                 try:
-                    msg = json.loads(raw)
-                except json.JSONDecodeError:
+                    msg = json.loads(raw, parse_constant=_reject_json_constant)
+                except (json.JSONDecodeError, ValueError):
                     continue
                 if msg.get("id") != msg_id:
                     continue
@@ -297,8 +301,8 @@ def _default_http_json(url: str, *, method: str = "GET", timeout: float = 5.0) -
         if not raw:
             return None
         try:
-            return json.loads(raw)
-        except json.JSONDecodeError:
+            return json.loads(raw, parse_constant=_reject_json_constant)
+        except (json.JSONDecodeError, ValueError):
             return raw
 
 
@@ -1708,8 +1712,8 @@ class _CDPEventConnection:
             except Exception:
                 break
             try:
-                msg = json.loads(raw)
-            except json.JSONDecodeError:
+                msg = json.loads(raw, parse_constant=_reject_json_constant)
+            except (json.JSONDecodeError, ValueError):
                 continue
             if "id" in msg:
                 mid = msg.get("id")
@@ -2010,8 +2014,8 @@ class BrowserEventClient:
             if params.get("name") == "__skydyveMutation":
                 payload_raw = str(params.get("payload") or "{}")
                 try:
-                    data = json.loads(payload_raw)
-                except json.JSONDecodeError:
+                    data = json.loads(payload_raw, parse_constant=_reject_json_constant)
+                except (json.JSONDecodeError, ValueError):
                     data = {}
                 ev = {
                     "type": "mutation",

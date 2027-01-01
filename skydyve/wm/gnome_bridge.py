@@ -31,6 +31,10 @@ BRIDGE_UUID = "skydyve-bridge@mo3-labs"
 EXTENSION_SOURCE_NAME = "skydyve-bridge@mo3-labs"
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant not allowed: {value}")
+
+
 def _unwrap(value: Any) -> Any:
     """Recursively convert GLib.Variant values into plain Python data."""
     if GLib is not None and isinstance(value, GLib.Variant):
@@ -235,7 +239,7 @@ class GnomeBridgeProvider(WindowManagerProvider):
         meta = self.extension_dir / "metadata.json"
         try:
             if meta.is_file():
-                data = json.loads(meta.read_text(encoding="utf-8"))
+                data = json.loads(meta.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
                 versions = data.get("shell-version") or []
                 if versions:
                     return str(versions[-1])

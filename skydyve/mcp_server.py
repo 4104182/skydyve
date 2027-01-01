@@ -76,6 +76,10 @@ SERVER_INSTRUCTIONS = (
 )
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant not allowed: {value}")
+
+
 def _skill_path() -> Path:
     return Path(__file__).resolve().parent.parent / "SKILL.md"
 
@@ -394,7 +398,7 @@ def _parse_sampling_payload(text: str) -> tuple[str, str, str]:
         lines = [ln for ln in cleaned.splitlines() if not ln.strip().startswith("```")]
         cleaned = "\n".join(lines).strip()
     try:
-        parsed = json.loads(cleaned)
+        parsed = json.loads(cleaned, parse_constant=_reject_json_constant)
         if isinstance(parsed, dict):
             tr = str(parsed.get("transcript") or "").strip()
             rp = str(parsed.get("reply") or "").strip()
@@ -615,8 +619,8 @@ def run_stdio_server(
             if not raw:
                 continue
             try:
-                msg = json.loads(raw)
-            except json.JSONDecodeError as exc:
+                msg = json.loads(raw, parse_constant=_reject_json_constant)
+            except (json.JSONDecodeError, ValueError) as exc:
                 _write_json(
                     {
                         "jsonrpc": "2.0",

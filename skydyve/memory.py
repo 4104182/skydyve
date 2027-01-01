@@ -33,6 +33,10 @@ _MAX_NOTES = 50
 DEFAULT_MAX_ENTRIES = 500
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant not allowed: {value}")
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
@@ -333,11 +337,11 @@ class SessionMemory:
                         if not raw:
                             continue
                         try:
-                            item = json.loads(raw)
+                            item = json.loads(raw, parse_constant=_reject_json_constant)
                             if isinstance(item, dict):
                                 item.setdefault("contextKey", "default")
                                 self._events.append(item)
-                        except json.JSONDecodeError:
+                        except (json.JSONDecodeError, ValueError):
                             continue
                 except OSError:
                     pass
@@ -347,7 +351,7 @@ class SessionMemory:
             self._session = _empty_session()
             if self.session_path.is_file():
                 try:
-                    loaded = json.loads(self.session_path.read_text(encoding="utf-8"))
+                    loaded = json.loads(self.session_path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
                     if isinstance(loaded, dict):
                         if isinstance(loaded.get("contexts"), dict):
                             contexts: dict[str, Any] = {}
@@ -370,7 +374,7 @@ class SessionMemory:
                             if isinstance(launched, dict):
                                 ctx["launchedWindows"] = {str(k): dict(v) for k, v in launched.items() if isinstance(v, dict)}
                             self._session["contexts"] = {"default": ctx}
-                except (OSError, json.JSONDecodeError):
+                except (OSError, json.JSONDecodeError, ValueError):
                     pass
 
     def _save_session(self) -> None:

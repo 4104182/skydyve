@@ -19,6 +19,10 @@ import time
 from typing import Any
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant not allowed: {value}")
+
+
 def _load_model(model_size: str | None = None) -> Any:
     from faster_whisper import WhisperModel  # type: ignore[import-not-found]
 
@@ -88,8 +92,8 @@ def main(argv: list[str] | None = None) -> int:
         if not line:
             continue
         try:
-            req = json.loads(line)
-        except json.JSONDecodeError as exc:
+            req = json.loads(line, parse_constant=_reject_json_constant)
+        except (json.JSONDecodeError, ValueError) as exc:
             sys.stdout.write(json.dumps({"ok": False, "error": f"Invalid JSON: {exc}", "transcript": ""}) + "\n")
             sys.stdout.flush()
             continue
