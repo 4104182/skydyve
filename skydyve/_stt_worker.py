@@ -78,11 +78,11 @@ def main(argv: list[str] | None = None) -> int:
         try:
             model = _load_model()
         except Exception as exc:
-            sys.stdout.write(json.dumps({"ok": False, "error": str(exc), "transcript": ""}) + "\n")
+            sys.stdout.write(json.dumps({"ok": False, "error": str(exc), "transcript": ""}, allow_nan=False) + "\n")
             sys.stdout.flush()
             return 1
         res = _transcribe(model, args[1])
-        sys.stdout.write(json.dumps(res) + "\n")
+        sys.stdout.write(json.dumps(res, allow_nan=False) + "\n")
         sys.stdout.flush()
         return 0 if res.get("ok") else 1
 
@@ -94,11 +94,11 @@ def main(argv: list[str] | None = None) -> int:
         try:
             req = json.loads(line, parse_constant=_reject_json_constant)
         except (json.JSONDecodeError, ValueError) as exc:
-            sys.stdout.write(json.dumps({"ok": False, "error": f"Invalid JSON: {exc}", "transcript": ""}) + "\n")
+            sys.stdout.write(json.dumps({"ok": False, "error": f"Invalid JSON: {exc}", "transcript": ""}, allow_nan=False) + "\n")
             sys.stdout.flush()
             continue
         if req.get("cmd") == "quit":
-            sys.stdout.write(json.dumps({"ok": True, "bye": True}) + "\n")
+            sys.stdout.write(json.dumps({"ok": True, "bye": True}, allow_nan=False) + "\n")
             sys.stdout.flush()
             return 0
         wav_path = str(req.get("wavPath") or "").strip()
@@ -111,11 +111,11 @@ def main(argv: list[str] | None = None) -> int:
                 except Exception:
                     pass
             except Exception as exc:
-                sys.stdout.write(json.dumps({"ok": False, "error": str(exc), "transcript": ""}) + "\n")
+                sys.stdout.write(json.dumps({"ok": False, "error": str(exc), "transcript": ""}, allow_nan=False) + "\n")
                 sys.stdout.flush()
                 continue
         res = _transcribe(model, wav_path)
-        sys.stdout.write(json.dumps(res) + "\n")
+        sys.stdout.write(json.dumps(res, allow_nan=False) + "\n")
         sys.stdout.flush()
     return 0
 

@@ -78,7 +78,7 @@ class StableWindowRegistry:
             "records": {rid: rec.to_dict() for rid, rec in self._records.items()},
         }
         try:
-            _atomic_write_text(self.path, json.dumps(data, indent=2) + "\n", mode=0o600)
+            _atomic_write_text(self.path, json.dumps(data, indent=2, allow_nan=False) + "\n", mode=0o600)
         except OSError:
             pass
 

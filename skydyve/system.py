@@ -33,7 +33,7 @@ def _clip(text: str, limit: int = 200) -> str:
 def _bound(data: Any) -> dict[str, Any]:
     import json
 
-    encoded = json.dumps(data, separators=(",", ":"), default=str)
+    encoded = json.dumps(data, separators=(",", ":"), default=str, allow_nan=False)
     if len(encoded.encode("utf-8")) <= MAX_OUTPUT_BYTES:
         return data
     # Trim lists until under cap, keep structure.
@@ -43,7 +43,7 @@ def _bound(data: Any) -> dict[str, Any]:
         while isinstance(val, list) and val and len(encoded.encode("utf-8")) > MAX_OUTPUT_BYTES:
             val = val[: max(0, len(val) // 2)]
             trimmed[key] = val
-            encoded = json.dumps(trimmed, separators=(",", ":"), default=str)
+            encoded = json.dumps(trimmed, separators=(",", ":"), default=str, allow_nan=False)
     if len(encoded.encode("utf-8")) > MAX_OUTPUT_BYTES:
         trimmed = {"truncated": True, "message": "Output exceeded 50KB limit."}
     return trimmed

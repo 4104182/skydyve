@@ -134,7 +134,7 @@ def save_voice_secrets(
             data.pop(k, None)
         else:
             data[k] = str(v).strip()
-    _atomic_write_text(target, json.dumps(data, indent=2) + "\n", mode=0o600)
+    _atomic_write_text(target, json.dumps(data, indent=2, allow_nan=False) + "\n", mode=0o600)
     return {k: bool(data.get(k)) for k in SECRET_KEYS}
 
 
@@ -303,7 +303,7 @@ def _build_voice_prompt(
         gate = "The user addressed you directly, so treat this utterance as a command. "
     if hint_clean:
         source_line = (
-            f'Local transcript hint: {json.dumps(hint_clean)}. '
+            f'Local transcript hint: {json.dumps(hint_clean, allow_nan=False)}. '
             f"Also listen to the WAV audio file at {wav_path} if needed to confirm exact words. "
         )
     else:
@@ -350,7 +350,7 @@ def _run_gemini_audio_turn(
     }
     req = urllib.request.Request(
         url,
-        data=json.dumps(body).encode("utf-8"),
+        data=json.dumps(body, allow_nan=False).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
@@ -437,7 +437,7 @@ def _run_openai_audio_turn(
     }
     req = urllib.request.Request(
         "https://api.openai.com/v1/chat/completions",
-        data=json.dumps(body).encode("utf-8"),
+        data=json.dumps(body, allow_nan=False).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
@@ -560,7 +560,7 @@ def _run_text_agent_cli_turn(
     prompt = (
         f'The user spoke to Skydyve: "{transcript}". '
         "Respond strictly with compact JSON: "
-        '{"matchedWakeWord": true, "transcript": ' + json.dumps(transcript) + ', "intent": "...", "reply": "<brief spoken reply>"}.'
+        '{"matchedWakeWord": true, "transcript": ' + json.dumps(transcript, allow_nan=False) + ', "intent": "...", "reply": "<brief spoken reply>"}.'
     )
     if cli_name == "claude":
         attempts = [
@@ -762,7 +762,7 @@ class AgentVoiceBridge:
             payload = dict(self._acp_sessions)
         try:
             ensure_dirs()
-            _atomic_write_text(self._acp_session_path, json.dumps(payload, indent=2) + "\n", mode=0o600)
+            _atomic_write_text(self._acp_session_path, json.dumps(payload, indent=2, allow_nan=False) + "\n", mode=0o600)
         except OSError:
             pass
 
@@ -862,7 +862,7 @@ class AgentVoiceBridge:
             "background for desktop actions, then confirm briefly. Never read JSON or tool output aloud.",
         ]
         if clean:
-            lines.append(f"The user's transcribed speech: {json.dumps(clean)}")
+            lines.append(f"The user's transcribed speech: {json.dumps(clean, allow_nan=False)}")
         elif has_audio:
             lines.append("Listen to the attached audio/wav and transcribe it silently.")
         if require_wake_word and not from_ptt:

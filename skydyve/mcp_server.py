@@ -181,7 +181,7 @@ def _format_tool_result(
     if tool_name == "snapshot" and isinstance(result, dict) and "text" in result:
         content.append({"type": "text", "text": result["text"]})
     else:
-        content.append({"type": "text", "text": json.dumps(result, indent=2)})
+        content.append({"type": "text", "text": json.dumps(result, indent=2, allow_nan=False)})
     return {"content": content, "isError": False}
 
 
@@ -294,7 +294,7 @@ def handle_message(
                             {
                                 "uri": VOICE_INBOX_URI,
                                 "mimeType": "application/json",
-                                "text": json.dumps(inbox, indent=2),
+                                "text": json.dumps(inbox, indent=2, allow_nan=False),
                             }
                         ]
                     },
@@ -467,7 +467,7 @@ def run_stdio_server(
 
     def _write_json(obj: dict[str, Any]) -> None:
         with writer_lock:
-            writer.write(json.dumps(obj) + "\n")
+            writer.write(json.dumps(obj, allow_nan=False) + "\n")
             writer.flush()
 
     negotiated_protocol = "2024-11-05"
@@ -556,7 +556,7 @@ def run_stdio_server(
                         prompt_text = (
                             f"Skydyve captured voice utterance {uid} "
                             f"({res.get('durationMs', 0)}ms, audioPath={apath}"
-                            + (f", transcriptHint={json.dumps(tr_hint)}" if tr_hint else "")
+                            + (f", transcriptHint={json.dumps(tr_hint, allow_nan=False)}" if tr_hint else "")
                             + "). "
                             'Respond with compact JSON only: {"transcript":"...","reply":"..."} '
                             "containing the user's exact words and your brief spoken reply."

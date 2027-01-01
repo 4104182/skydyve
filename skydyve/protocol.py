@@ -285,7 +285,7 @@ class DaemonClient:
         if meta:
             payload_params["meta"] = dict(meta)
         raw = (
-            json.dumps({"id": req_id, "method": method, "params": payload_params}) + "\n"
+            json.dumps({"id": req_id, "method": method, "params": payload_params}, allow_nan=False) + "\n"
         ).encode("utf-8")
         with self._lock:
             for attempt in range(2):
@@ -338,7 +338,7 @@ def send_request(
 
     req_id = uuid.uuid4().hex
     raw = (
-        json.dumps({"id": req_id, "method": method, "params": payload_params}) + "\n"
+        json.dumps({"id": req_id, "method": method, "params": payload_params}, allow_nan=False) + "\n"
     ).encode("utf-8")
     try:
         sock.sendall(raw)

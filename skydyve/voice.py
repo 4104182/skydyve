@@ -456,7 +456,7 @@ def _synthesize_ai_voice(
         bridge_url = resolve_voice_credential(("SKYDYVE_VOICE_API_URL",), "voiceApiUrl", secrets_path=secrets_path)
         if bridge_url and prov in ("auto", "custom"):
             try:
-                payload = json.dumps({"text": text, "voice": voice or None}).encode("utf-8")
+                payload = json.dumps({"text": text, "voice": voice or None}, allow_nan=False).encode("utf-8")
                 headers = {"Content-Type": "application/json"}
                 token = resolve_voice_credential(("SKYDYVE_VOICE_API_KEY",), "voiceApiKey", secrets_path=secrets_path)
                 if token:
@@ -502,7 +502,7 @@ def _synthesize_ai_voice(
                 }
                 req = urllib.request.Request(
                     url,
-                    data=json.dumps(body_obj).encode("utf-8"),
+                    data=json.dumps(body_obj, allow_nan=False).encode("utf-8"),
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
@@ -542,7 +542,7 @@ def _synthesize_ai_voice(
                 vname = voice or os.environ.get("SKYDYVE_OPENAI_VOICE", "onyx")
                 req = urllib.request.Request(
                     "https://api.openai.com/v1/audio/speech",
-                    data=json.dumps({"model": model, "voice": vname, "input": text, "response_format": "wav"}).encode("utf-8"),
+                    data=json.dumps({"model": model, "voice": vname, "input": text, "response_format": "wav"}, allow_nan=False).encode("utf-8"),
                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {openai_key}"},
                     method="POST",
                 )
@@ -564,7 +564,7 @@ def _synthesize_ai_voice(
                 vid = voice or os.environ.get("SKYDYVE_ELEVENLABS_VOICE_ID", "EXAVITQu4vr4xnSDxMaL")
                 req = urllib.request.Request(
                     f"https://api.elevenlabs.io/v1/text-to-speech/{vid}",
-                    data=json.dumps({"text": text, "model_id": os.environ.get("SKYDYVE_ELEVENLABS_MODEL", "eleven_turbo_v2_5")}).encode("utf-8"),
+                    data=json.dumps({"text": text, "model_id": os.environ.get("SKYDYVE_ELEVENLABS_MODEL", "eleven_turbo_v2_5")}, allow_nan=False).encode("utf-8"),
                     headers={"Content-Type": "application/json", "xi-api-key": el_key, "Accept": "audio/mpeg"},
                     method="POST",
                 )
@@ -1313,7 +1313,7 @@ class LocalSttWorker:
                 try:
                     proc = self._ensure_started_locked()
                     assert proc.stdin is not None and proc.stdout is not None
-                    proc.stdin.write(json.dumps({"wavPath": path_str}) + "\n")
+                    proc.stdin.write(json.dumps({"wavPath": path_str}, allow_nan=False) + "\n")
                     proc.stdin.flush()
                     import select
 
