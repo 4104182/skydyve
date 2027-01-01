@@ -5,6 +5,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant not allowed: {value}")
 import os
 import shutil
 import socket
@@ -29,10 +33,6 @@ _BROWSER_CANDIDATES = (
     "chromium",
     "chromium-browser",
 )
-
-
-def _reject_json_constant(value: str) -> None:
-    raise ValueError(f"Non-finite JSON constant not allowed: {value}")
 
 
 class CDPError(RuntimeError):
@@ -253,7 +253,7 @@ class _CDPWebSocket:
                 raw = self._recv_message()
                 try:
                     msg = json.loads(raw, parse_constant=_reject_json_constant)
-                except (json.JSONDecodeError, ValueError):
+                except json.JSONDecodeError:
                     continue
                 if msg.get("id") != msg_id:
                     continue
@@ -302,7 +302,7 @@ def _default_http_json(url: str, *, method: str = "GET", timeout: float = 5.0) -
             return None
         try:
             return json.loads(raw, parse_constant=_reject_json_constant)
-        except (json.JSONDecodeError, ValueError):
+        except json.JSONDecodeError:
             return raw
 
 
@@ -1713,7 +1713,7 @@ class _CDPEventConnection:
                 break
             try:
                 msg = json.loads(raw, parse_constant=_reject_json_constant)
-            except (json.JSONDecodeError, ValueError):
+            except json.JSONDecodeError:
                 continue
             if "id" in msg:
                 mid = msg.get("id")
@@ -2015,7 +2015,7 @@ class BrowserEventClient:
                 payload_raw = str(params.get("payload") or "{}")
                 try:
                     data = json.loads(payload_raw, parse_constant=_reject_json_constant)
-                except (json.JSONDecodeError, ValueError):
+                except json.JSONDecodeError:
                     data = {}
                 ev = {
                     "type": "mutation",

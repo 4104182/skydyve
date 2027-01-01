@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant not allowed: {value}")
 import os
 import sys
 from typing import Any

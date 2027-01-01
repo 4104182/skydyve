@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import base64
 import json
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant not allowed: {value}")
 import sys
 import threading
 import uuid
@@ -74,10 +78,6 @@ SERVER_INSTRUCTIONS = (
     "{ action: 'calibrate' }` / `voice { action: 'configure' }`. Keep mode='agent' unless the "
     "user explicitly opts into hybrid/local STT."
 )
-
-
-def _reject_json_constant(value: str) -> None:
-    raise ValueError(f"Non-finite JSON constant not allowed: {value}")
 
 
 def _skill_path() -> Path:
@@ -620,7 +620,7 @@ def run_stdio_server(
                 continue
             try:
                 msg = json.loads(raw, parse_constant=_reject_json_constant)
-            except (json.JSONDecodeError, ValueError) as exc:
+            except json.JSONDecodeError as exc:
                 _write_json(
                     {
                         "jsonrpc": "2.0",

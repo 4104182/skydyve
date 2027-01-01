@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import base64
 import json
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant not allowed: {value}")
 import math
 import os
 import re
@@ -463,7 +467,7 @@ def _synthesize_ai_voice(
                     body = resp.read()
                 suffix = ".mp3" if "mpeg" in ctype or "mp3" in ctype else ".wav"
                 if "json" in ctype:
-                    parsed = json.loads(body.decode("utf-8", errors="replace"))
+                    parsed = json.loads(body.decode("utf-8", errors="replace"), parse_constant=_reject_json_constant)
                     b64 = parsed.get("audioBase64") or parsed.get("audio") or ""
                     mime = str(parsed.get("mimeType") or "").lower()
                     if "mp3" in mime or "mpeg" in mime:
@@ -503,7 +507,7 @@ def _synthesize_ai_voice(
                     method="POST",
                 )
                 with urllib.request.urlopen(req, timeout=25.0) as resp:
-                    parsed = json.loads(resp.read().decode("utf-8"))
+                    parsed = json.loads(resp.read().decode("utf-8"), parse_constant=_reject_json_constant)
                 part = (
                     parsed.get("candidates", [{}])[0]
                     .get("content", {})
@@ -1323,7 +1327,7 @@ class LocalSttWorker:
                         if attempt == 0:
                             continue
                         return {"ok": False, "error": "Local STT worker exited unexpectedly", "transcript": ""}
-                    data = json.loads(line)
+                    data = json.loads(line, parse_constant=_reject_json_constant)
                     if isinstance(data, dict):
                         return data
                     return {"ok": False, "error": "Invalid STT worker response", "transcript": ""}
@@ -1415,7 +1419,7 @@ def _transcribe_http(wav_path: Path, url: str, api_key: str | None = None) -> st
     with urllib.request.urlopen(req, timeout=30.0) as resp:
         raw = resp.read().decode("utf-8", errors="replace").strip()
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(raw, parse_constant=_reject_json_constant)
         if isinstance(parsed, dict) and "text" in parsed:
             return str(parsed["text"]).strip()
     except json.JSONDecodeError:
@@ -1540,7 +1544,7 @@ def transcribe_wav(
                     env=env,
                 )
                 if proc.returncode == 0 and proc.stdout.strip():
-                    data = json.loads(proc.stdout.strip().splitlines()[-1])
+                    data = json.loads(proc.stdout.strip().splitlines()[-1], parse_constant=_reject_json_constant)
                     if isinstance(data, dict) and data.get("ok"):
                         return {
                             "engine": "faster_whisper",
