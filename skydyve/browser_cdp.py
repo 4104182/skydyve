@@ -5,6 +5,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant not allowed: {value}")
 import os
 import shutil
 import socket
@@ -248,7 +252,7 @@ class _CDPWebSocket:
             while True:
                 raw = self._recv_message()
                 try:
-                    msg = json.loads(raw)
+                    msg = json.loads(raw, parse_constant=_reject_json_constant)
                 except json.JSONDecodeError:
                     continue
                 if msg.get("id") != msg_id:
@@ -297,7 +301,7 @@ def _default_http_json(url: str, *, method: str = "GET", timeout: float = 5.0) -
         if not raw:
             return None
         try:
-            return json.loads(raw)
+            return json.loads(raw, parse_constant=_reject_json_constant)
         except json.JSONDecodeError:
             return raw
 
@@ -1708,7 +1712,7 @@ class _CDPEventConnection:
             except Exception:
                 break
             try:
-                msg = json.loads(raw)
+                msg = json.loads(raw, parse_constant=_reject_json_constant)
             except json.JSONDecodeError:
                 continue
             if "id" in msg:
@@ -2010,7 +2014,7 @@ class BrowserEventClient:
             if params.get("name") == "__skydyveMutation":
                 payload_raw = str(params.get("payload") or "{}")
                 try:
-                    data = json.loads(payload_raw)
+                    data = json.loads(payload_raw, parse_constant=_reject_json_constant)
                 except json.JSONDecodeError:
                     data = {}
                 ev = {

@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import base64
 import json
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant not allowed: {value}")
 import sys
 import threading
 import uuid
@@ -394,7 +398,7 @@ def _parse_sampling_payload(text: str) -> tuple[str, str, str]:
         lines = [ln for ln in cleaned.splitlines() if not ln.strip().startswith("```")]
         cleaned = "\n".join(lines).strip()
     try:
-        parsed = json.loads(cleaned)
+        parsed = json.loads(cleaned, parse_constant=_reject_json_constant)
         if isinstance(parsed, dict):
             tr = str(parsed.get("transcript") or "").strip()
             rp = str(parsed.get("reply") or "").strip()
@@ -615,7 +619,7 @@ def run_stdio_server(
             if not raw:
                 continue
             try:
-                msg = json.loads(raw)
+                msg = json.loads(raw, parse_constant=_reject_json_constant)
             except json.JSONDecodeError as exc:
                 _write_json(
                     {

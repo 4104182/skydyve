@@ -11,6 +11,11 @@ HARDENED_JSON_FILES = (
     "skydyve/config.py",
     "skydyve/daemon.py",
     "skydyve/window_registry.py",
+    "skydyve/voice_bridge.py",
+    "skydyve/voice.py",
+    "skydyve/browser_cdp.py",
+    "skydyve/__main__.py",
+    "skydyve/mcp_server.py",
 )
 
 
