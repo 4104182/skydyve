@@ -20,6 +20,8 @@ HARDENED_JSON_FILES = (
     "skydyve/acp_client.py",
     "skydyve/memory.py",
     "skydyve/wm/gnome_bridge.py",
+    "skydyve/wm/hyprland.py",
+    "skydyve/wm/sway.py",
 )
 
 
@@ -98,10 +100,10 @@ class TestC1AstSecurityGuards(unittest.TestCase):
 
         self.assertEqual(violations, [], "AST guard violations:\n" + "\n".join(violations))
 
-    def test_hardened_files_require_json_parse_constant(self):
+    def test_all_active_py_files_require_json_parse_constant(self):
         violations = []
-        for rel in HARDENED_JSON_FILES:
-            path = REPO_ROOT / rel
+        for path in _active_non_test_py_files():
+            rel = path.relative_to(REPO_ROOT).as_posix()
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
             for node in ast.walk(tree):
                 if not isinstance(node, ast.Call):
@@ -109,7 +111,32 @@ class TestC1AstSecurityGuards(unittest.TestCase):
                 name = _call_name(node.func)
                 if name in ("json.loads", "json.load") and not _has_kw(node, "parse_constant"):
                     violations.append(f"{rel}:{node.lineno}: {name} missing parse_constant=")
-        self.assertEqual(violations, [], "Hardened JSON guard violations:\n" + "\n".join(violations))
+        self.assertEqual(violations, [], "JSON parse_constant guard violations:\n" + "\n".join(violations))
+
+    def test_wm_providers_reject_non_finite_json_constants(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from skydyve.wm.base import ProviderError
+        from skydyve.wm.hyprland import HyprlandProvider
+        from skydyve.wm.sway import SwayProvider
+
+        hypr = HyprlandProvider()
+        sway = SwayProvider()
+        for bad in ("[NaN]", "[Infinity]", '{"x": -Infinity}'):
+            fake = SimpleNamespace(returncode=0, stdout=bad, stderr="")
+            with self.subTest(provider="hyprland", stdout=bad):
+                with mock.patch.object(hypr, "available", return_value=True), mock.patch(
+                    "skydyve.wm.hyprland.subprocess.run", return_value=fake
+                ):
+                    with self.assertRaises(ProviderError):
+                        hypr.list_windows()
+            with self.subTest(provider="sway", stdout=bad):
+                with mock.patch.object(sway, "available", return_value=True), mock.patch(
+                    "skydyve.wm.sway.subprocess.run", return_value=fake
+                ):
+                    with self.assertRaises(ProviderError):
+                        sway.list_windows()
 
 
 if __name__ == "__main__":
